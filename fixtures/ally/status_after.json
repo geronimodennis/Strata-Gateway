@@ -1,0 +1,17 @@
+{
+  "status": 200,
+  "elapsed_s": 0.019,
+  "json": {
+    "busy": true,
+    "queued": 0,
+    "phase": "reading the prompt",
+    "prompt_tokens": 148952,
+    "generated": 0,
+    "max_tokens": 32768,
+    "reasoning_recoveries": 0,
+    "thinking_budget": 24576,
+    "tool": null,
+    "tail": "",
+    "elapsed_s": 0.1
+  }
+}

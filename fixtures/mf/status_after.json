@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "elapsed_s": 0.009,
+  "json": {
+    "busy": false,
+    "queued": 0,
+    "phase": "writing a tool call: get_weather",
+    "prompt_tokens": 187,
+    "generated": 26,
+    "max_tokens": 512,
+    "reasoning_recoveries": 0,
+    "thinking_budget": null
+  }
+}

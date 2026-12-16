@@ -1,0 +1,45 @@
+{
+  "status": 200,
+  "elapsed_s": 154.904,
+  "json": {
+    "id": "chatcmpl-890ec0693e114ca9be614055",
+    "object": "chat.completion",
+    "created": 1797424344,
+    "model": "qwen4_iq3_xxs",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "GPUs are highly parallel processors originally built for rendering graphics, now widely used to accelerate machine learning and scientific computing.",
+          "reasoning_content": "The user wants exactly one short sentence about GPUs, no preamble."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 34,
+      "completion_tokens": 38,
+      "total_tokens": 72,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 14
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 34,
+      "prompt_ms": 745.9,
+      "prompt_per_token_ms": 21.938,
+      "prompt_per_second": 45.6,
+      "predicted_n": 38,
+      "predicted_ms": 1336.3,
+      "predicted_per_token_ms": 35.166,
+      "predicted_per_second": 28.4,
+      "draft_n": 28,
+      "draft_n_accepted": 21
+    }
+  }
+}

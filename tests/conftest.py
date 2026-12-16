@@ -1,0 +1,59 @@
+"""Shared fixtures: in-process mock Strata servers on real sockets."""
+from __future__ import annotations
+
+import pytest
+from aiohttp import web
+
+from gateway.mock_server import MockModel, MockState, make_app
+
+
+async def start_mock(state: MockState):
+    """Start a mock server on an ephemeral port. Returns (runner, origin, state)."""
+    app, st = make_app(state)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    addr = runner.addresses[0]
+    port = addr["port"] if isinstance(addr, dict) else addr[1]
+    return runner, f"http://127.0.0.1:{port}", st
+
+
+async def start_broken():
+    """A server whose /v1/models answers with plain text (incompatible)."""
+
+    async def handler(request):
+        return web.Response(text="hello", content_type="text/plain")
+
+    app = web.Application()
+    app.router.add_get("/v1/models", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    addr = runner.addresses[0]
+    port = addr["port"] if isinstance(addr, dict) else addr[1]
+    return runner, f"http://127.0.0.1:{port}"
+
+
+@pytest.fixture
+async def two_servers():
+    """Two mock Strata servers serving different models (duplicate-ID testbed)."""
+    runner_a, origin_a, st_a = await start_mock(
+        MockState(label="alpha", models=[MockModel("qwen4-iq3-s", context=131072, output=131064)]))
+    runner_b, origin_b, st_b = await start_mock(
+        MockState(label="beta", models=[MockModel("qwen4-iq3-s", context=262144, output=262136)]))
+    yield (origin_a, st_a), (origin_b, st_b)
+    await runner_a.cleanup()
+    await runner_b.cleanup()
+
+
+@pytest.fixture
+def make_config():
+    from gateway.config import validate_config
+
+    def _make(servers, **overrides):
+        data = {"api_key": "test-owner-key", "servers": servers, **overrides}
+        return validate_config(data, env={})
+
+    return _make
