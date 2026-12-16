@@ -1,0 +1,2 @@
+# Real gateway configuration stays out of source control (per plan).
+gateway.json
