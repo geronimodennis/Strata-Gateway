@@ -74,6 +74,7 @@ class MockState:
     request_log: list[dict] = field(default_factory=list)
     metrics_requests: list[dict] = field(default_factory=list)
     engine_version: str = "mock-0.1"
+    cancelled: bool = False             # a stalled generation saw its client leave
 
     @property
     def loaded_model(self) -> MockModel | None:
@@ -135,14 +136,23 @@ def _make_app(state: MockState) -> web.Application:
         )
 
     def log_request(request: web.Request, body: dict | None = None) -> None:
+        body = body or {}
+        known = {"model", "stream", "tools", "messages", "temperature", "top_p",
+                 "max_tokens", "reasoning", "reasoning_effort", "tool_choice",
+                 "seed", "stop", "n", "presence_penalty", "frequency_penalty",
+                 "logprobs", "top_logprobs", "response_format", "user"}
         state.request_log.append({
             "time": time.time(),
             "method": request.method,
             "path": request.path,
-            "model": (body or {}).get("model"),
-            "stream": bool((body or {}).get("stream")),
-            "tools": [t.get("function", {}).get("name") for t in (body or {}).get("tools", [])]
-            if isinstance((body or {}).get("tools"), list) else None,
+            "model": body.get("model"),
+            "stream": bool(body.get("stream")),
+            "tools": [t.get("function", {}).get("name") for t in body.get("tools", [])]
+            if isinstance(body.get("tools"), list) else None,
+            "keys": sorted(body.keys()),
+            "temperature": body.get("temperature"),
+            "messages": body.get("messages"),
+            "extra": {k: v for k, v in body.items() if k not in known},
         })
 
     # --- Strata contract endpoints -------------------------------------
@@ -348,14 +358,19 @@ def _make_app(state: MockState) -> web.Application:
         return {"name": name, "arguments": arguments}
 
     async def completions(request: web.Request) -> web.Response:
-        log_request(request)
         if not authed(request):
             return unauthorized_response()
         try:
             body = await request.json()
         except json.JSONDecodeError:
+            log_request(request)
             return web.json_response({"error": {"message": "malformed JSON body",
                                                 "type": "invalid_request_error"}}, status=400)
+        if not isinstance(body, dict):
+            log_request(request)
+            return web.json_response({"error": {"message": "malformed JSON body",
+                                                "type": "invalid_request_error"}}, status=400)
+        log_request(request, body)
         model = state.loaded_model
         if model is None:
             return web.json_response({"error": {"message": "model is not loaded",
@@ -378,7 +393,23 @@ def _make_app(state: MockState) -> web.Application:
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
         if state.stall:
-            await asyncio.sleep(3600)  # hang until the client disconnects
+            # Hang until the client leaves. aiohttp drops request.transport to
+            # None on connection_lost, so None or a closing transport both mean
+            # the client is gone; the framework may also cancel us outright.
+            deadline = time.monotonic() + 3600
+            try:
+                while time.monotonic() < deadline:
+                    transport = getattr(request, "transport", None)
+                    if transport is None or transport.is_closing():
+                        state.cancelled = True
+                        break
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                # The framework cancelled the stalled handler: its client left.
+                state.cancelled = True
+                raise
+            if state.cancelled:
+                return web.Response(status=499)   # client gone; nothing to serve
 
         if stream:
             response = web.StreamResponse(
@@ -406,8 +437,9 @@ def _make_app(state: MockState) -> web.Application:
                 # Comment keep-alives while the request waits, as the real server does.
                 deadline = time.monotonic() + state.latency_s
                 while time.monotonic() < deadline:
-                    if not await response.write(KEEPALIVE.encode("utf-8")):
-                        pass
+                    # StreamResponse.write() returns None in aiohttp 3.14;
+                    # errors surface as exceptions, not a falsy return.
+                    await response.write(KEEPALIVE.encode("utf-8"))
                     await asyncio.sleep(min(0.5, max(0.01, deadline - time.monotonic())))
 
             base = {"id": completion_id, "object": "chat.completion.chunk",
@@ -425,13 +457,13 @@ def _make_app(state: MockState) -> web.Application:
 
             if state.malformed:
                 state.malformed = False
-                if not await response.write(b"data: {oops\n\n"):
-                    return response
+                await response.write(b"data: {oops\n\n")
                 sent += 1
 
-            ok = await response.write(chunk({"role": "assistant", "content": ""}).encode("utf-8"))
-            if ok is False:
-                return response
+            # The role chunk is its own SSE line, exactly as the real server
+            # sends it (verified in fixtures/mf/completion_stream.json).
+            await response.write(
+                (chunk({"role": "assistant", "content": ""}) + "\n\n").encode("utf-8"))
             sent += 1
             if state.disconnect_after is not None and sent > state.disconnect_after:
                 await response.write_eof()

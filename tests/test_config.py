@@ -148,3 +148,15 @@ def test_servers_may_be_empty():
     data["servers"] = []
     cfg = validate_config(data, env=ENV)
     assert cfg.servers == ()
+
+
+def test_example_file_matches_example_config():
+    """gateway.json.example must stay in sync with example_config()."""
+    from pathlib import Path
+
+    example_path = Path(__file__).resolve().parent.parent / "gateway.json.example"
+    on_disk = json.loads(example_path.read_text(encoding="utf-8"))
+    canonical = example_config()
+    assert on_disk == canonical
+    cfg = validate_config(on_disk, env=ENV)
+    assert [s.name for s in cfg.servers] == ["local", "remote"]

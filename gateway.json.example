@@ -1,0 +1,18 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8080,
+  "public_read_only_port": 8085,
+  "metrics_interval_seconds": 1,
+  "history_seconds": 900,
+  "public_requests_per_minute_per_ip": 120,
+  "max_public_streams": 32,
+  "max_streams_per_ip": 3,
+  "api_key": "owner-secret",
+  "discovery_interval_seconds": 10,
+  "probe_timeout_seconds": 3,
+  "servers": [
+    {"name": "local", "origin": "http://127.0.0.1:8081"},
+    {"name": "remote", "origin": "https://worker.example.ts.net",
+     "api_key_env": "STRATA_REMOTE_KEY"}
+  ]
+}

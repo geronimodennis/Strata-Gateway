@@ -7,16 +7,25 @@ from aiohttp import web
 from gateway.mock_server import MockModel, MockState, make_app
 
 
-async def start_mock(state: MockState):
-    """Start a mock server on an ephemeral port. Returns (runner, origin, state)."""
-    app, st = make_app(state)
-    runner = web.AppRunner(app)
+async def start_app(app, handler_cancellation: bool = False):
+    """Start any aiohttp app on an ephemeral port. Returns (runner, origin).
+
+    ``handler_cancellation`` mirrors production: aiohttp cancels a request
+    handler when its client connection is lost.
+    """
+    runner = web.AppRunner(app, handler_cancellation=handler_cancellation)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     addr = runner.addresses[0]
     port = addr["port"] if isinstance(addr, dict) else addr[1]
-    return runner, f"http://127.0.0.1:{port}", st
+    return runner, f"http://127.0.0.1:{port}"
+
+
+async def start_mock(state: MockState):
+    """Start a mock server on an ephemeral port. Returns (runner, origin, state)."""
+    app, st = make_app(state)
+    return await start_app(app) + (st,)
 
 
 async def start_broken():
@@ -27,13 +36,7 @@ async def start_broken():
 
     app = web.Application()
     app.router.add_get("/v1/models", handler)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    addr = runner.addresses[0]
-    port = addr["port"] if isinstance(addr, dict) else addr[1]
-    return runner, f"http://127.0.0.1:{port}"
+    return await start_app(app)
 
 
 @pytest.fixture

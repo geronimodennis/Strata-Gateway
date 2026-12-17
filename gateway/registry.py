@@ -150,6 +150,19 @@ class Registry:
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="gateway-discovery")
 
+    async def apply_config(self, config: GatewayConfig) -> None:
+        """Hot reload: swap the config, rebind server entries and re-probe.
+
+        Only affected components change: the outbound session is kept, the
+        discovery loop picks up the new interval on its next wake-up, and a
+        removed server drops out of routing immediately (new requests for it
+        get 404/503) while in-flight requests keep the server object they were
+        admitted with, so they drain gracefully.
+        """
+        self._config = config
+        self._by_name = {s.name: s for s in config.servers}
+        await self.probe_all()
+
     async def stop(self) -> None:
         self._stop.set()
         if self._task is not None:
@@ -260,7 +273,8 @@ class Registry:
 
         try:
             async with session.get(server.origin + "/v1/models",
-                                   headers=headers, timeout=timeout) as resp:
+                                   headers=headers, timeout=timeout,
+                                   allow_redirects=False) as resp:
                 if resp.status in (401, 403):
                     return ServerInfo(name=server.name, origin=server.origin,
                                       state=ServerState.UNAUTHORIZED,
@@ -307,7 +321,8 @@ class Registry:
             seen_ids.add(pid)
             context, output = _limits_from_model(entry)
             routes.append(Route(public_id=pid, server=server.name, model_id=model_id,
-                                context=context, output_limit=output, published_at=now))
+                                context=context, output_limit=output,
+                                published_at=time.time()))
 
         if not routes:
             return ServerInfo(name=server.name, origin=server.origin,
@@ -319,7 +334,8 @@ class Registry:
         busy = False
         try:
             async with session.get(server.origin + "/status",
-                                   headers=headers, timeout=timeout) as resp:
+                                   headers=headers, timeout=timeout,
+                                   allow_redirects=False) as resp:
                 if resp.status == 200:
                     status_payload = await resp.json(content_type=None)
                     if isinstance(status_payload, dict):

@@ -171,6 +171,42 @@ async def test_incompatible_response(make_config):
         await runner.cleanup()
 
 
+async def test_redirects_are_not_followed(make_config):
+    """Plan: disable redirects. A backend answering 302 on /v1/models must not
+    have its redirect target followed — the models behind it stay undiscovered
+    and the server is reported incompatible with the raw status."""
+    from aiohttp import web
+
+    async def redirecting(request):
+        return web.Response(status=302, headers={"Location": "/real/models"})
+
+    async def real_models(request):
+        return web.json_response({"object": "list", "data": [
+            {"id": "behind-the-redirect", "object": "model"}]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", redirecting)
+    app.router.add_get("/real/models", real_models)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    addr = runner.addresses[0]
+    port = addr["port"] if isinstance(addr, dict) else addr[1]
+
+    cfg = make_config([{"name": "redir", "origin": f"http://127.0.0.1:{port}"}])
+    reg = Registry(cfg)
+    try:
+        snap = await reg.probe_all()
+        info = snap.server("redir")
+        assert info.state == ServerState.INCOMPATIBLE
+        assert "302" in (info.last_error or "")
+        assert "behind-the-redirect" not in snap.routes
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
 async def test_expected_model_guard(two_servers, make_config):
     (origin_a, st_a), (origin_b, _st_b) = two_servers
     cfg = make_config([{"name": "alpha", "origin": origin_a,

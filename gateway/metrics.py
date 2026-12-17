@@ -79,6 +79,7 @@ class ServerMetrics:
     _last_generated: int | None = None
     _baseline: int | None = None
     _last_engine_version: str | None = None
+    _prev_prompt_read: int | None = None
     _request_ids: set = field(default_factory=set, repr=False)
 
 
@@ -119,6 +120,15 @@ class MetricsCollector:
             await self._session.close()
             self._session = None
 
+    def apply_config(self, config: GatewayConfig) -> None:
+        """Hot reload: swap the config (the polling loop reads the new interval
+        on its next wake-up) and drop metrics for removed servers so obsolete
+        buffers and subscriptions are disposed."""
+        self._config = config
+        names = {s.name for s in config.servers}
+        for name in [n for n in self._metrics if n not in names]:
+            del self._metrics[name]
+
     async def _run(self) -> None:
         while not self._stop.is_set():
             try:
@@ -152,7 +162,8 @@ class MetricsCollector:
             total=self._config.probe_timeout_seconds * METRICS_TIMEOUT_FACTOR)
         try:
             async with self._session.get(info.origin + "/metrics",
-                                         headers=headers, timeout=timeout) as resp:
+                                         headers=headers, timeout=timeout,
+                                         allow_redirects=False) as resp:
                 if resp.status != 200:
                     return
                 payload = await resp.json(content_type=None)
@@ -186,14 +197,13 @@ class MetricsCollector:
             m.engine_version = version
 
         state_raw = str(live.get("state") or "")
-        busy = info_state = None  # placeholder; state labelling below
         generated = live.get("generated")
         generated = generated if isinstance(generated, int) else None
 
         # Explicit state labels (plan: idle, cached, warming up, stale).
         if state_raw == "unloaded":
             state = "unloaded"
-        elif state_raw == "generating" or info.busy if False else state_raw == "generating":
+        elif state_raw == "generating":
             state = "generating"
         else:
             state = "idle"
@@ -218,14 +228,16 @@ class MetricsCollector:
                                            "prefill_tok_s_mean", "reused",
                                            "tok_s_window_s", "queued", "state")
                   if k in live}
+        previous_updated = m.last_updated
         m.last_updated = now
 
         # Rolling five-second decode rate from counter deltas.
         if generated is not None and state == "generating":
             if m._baseline is None or (m._last_generated is not None
                                        and generated < m._last_generated):
-                # New request: re-baseline at zero so deltas never go negative.
-                m._baseline = 0
+                # First sample of a request, or a counter reset: baseline at the
+                # current value so no delta is invented across the boundary.
+                m._baseline = generated
             if m._baseline is not None:
                 delta = generated - m._baseline
                 if delta > 0:
@@ -247,20 +259,21 @@ class MetricsCollector:
         # Live prefill rate from prompt_read deltas when the server reports it.
         prompt_read = live.get("prompt_read")
         if isinstance(prompt_read, int) and state == "generating":
-            prev = m.live.get("_prev_prompt_read")
-            # handled through _window-free simple delta below
-            if prev is None or prompt_read < prev:
+            prev = m._prev_prompt_read
+            span = now - previous_updated if previous_updated else 0.0
+            if prev is None or prompt_read < prev or span <= 0:
                 m.live_prefill_tok_s = None
             else:
-                m.live_prefill_tok_s = float(prompt_read - prev) / max(now - m.last_updated, 1e-9)
+                m.live_prefill_tok_s = float(prompt_read - prev) / span
         else:
             m.live_prefill_tok_s = None
-        m.live["_prev_prompt_read"] = prompt_read if isinstance(prompt_read, int) else None
+        m._prev_prompt_read = prompt_read if isinstance(prompt_read, int) else None
 
         # Final per-request phase averages.
         if newest is not None and str(newest.get("id")) not in m._request_ids:
             m._request_ids.add(str(newest.get("id")))
-            del m._request_ids[:] if len(m._request_ids) > 64 else False
+            if len(m._request_ids) > 64:
+                m._request_ids.clear()
             timing = _request_timing(newest)
             m.last_request = timing
             m.metrics_missing = (state == "generating"

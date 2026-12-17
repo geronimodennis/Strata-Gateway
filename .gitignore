@@ -1,2 +1,7 @@
-# Real gateway configuration stays out of source control (per plan).
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Real configuration stays out of source control (per plan).
 gateway.json
