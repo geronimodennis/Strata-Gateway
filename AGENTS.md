@@ -14,7 +14,8 @@
   - `tools/` — `capture.py` (fixture capture), `bench_reload.py` (reload stress/resource
     benchmark; `--cycles N --verbose`).
   - `fixtures/mf/`, `fixtures/ally/` — sanitized captures from the two real tailnet Strata
-    servers. `docs/` — Phase 1 environment and backend-contract records.
+    servers. `docs/` — Phase 1 environment and backend-contract records plus the verified
+    `installation.md` (install/configure/run/operate/troubleshoot).
 - Dependencies: stdlib + aiohttp 3.x only (no LiteLLM, no database, no psutil); dev: pytest +
   pytest-asyncio. Python 3.12+ in `.venv`.
 - Git: remote `origin` → `https://github.com/geronimodennis/Strata-Gateway.git` (public),
