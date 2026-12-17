@@ -43,6 +43,33 @@ Running from source without installing also works:
 .venv\Scripts\python.exe -m gateway --help
 ```
 
+### Dependencies
+
+`pip install .` resolves and installs everything — there is no separate dependency step.
+For reference, the complete set:
+
+| Purpose | Package | Installed by |
+| --- | --- | --- |
+| Runtime (HTTP client/server) | `aiohttp>=3.14,<4` | `pip install .` |
+| Runtime (transitive, automatic) | `aiohappyeyeballs`, `aiosignal`, `attrs`, `frozenlist`, `idna`, `multidict`, `propcache`, `yarl` (+ `typing-extensions` on Python < 3.13) | pulled in by aiohttp |
+| Tests only | `pytest>=9,<10`, `pytest-asyncio>=1.5,<2` | `pip install --group dev .` |
+
+All packages ship prebuilt wheels — no compiler is needed. Manual alternatives:
+
+```powershell
+# runtime only (e.g. running from source without installing the package)
+pip install "aiohttp>=3.14,<4"
+
+# development environment (tests + benchmarks; requires pip 25.1+)
+pip install --group dev .
+# or equivalently
+pip install pytest pytest-asyncio
+```
+
+Not required and deliberately absent: LiteLLM (service, library or registry), any
+database/Redis driver, psutil (the resource benchmark uses Win32 calls via `ctypes`),
+numpy, and any GPU/inference stack.
+
 ## 3. Configure
 
 Copy the sample and edit it — the real config is `gateway.json` and is git-ignored, so it is
