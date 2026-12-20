@@ -24,6 +24,7 @@ import pytest
 from gateway.config import validate_config
 from gateway.reload import (ConfigReloader, _PollingWatcher, _problem_from_exc,
                             ConfigError)
+from tests.conftest import ID_SECRET
 
 
 def base_config(**overrides) -> dict:
@@ -153,6 +154,13 @@ async def test_listener_changes_flag_restart_required(tmp_path):
 
 
 async def test_apply_failure_does_not_break_the_reloader(tmp_path):
+    """P0.1: a VALID config whose runtime apply fails must not publish.
+
+    Validation passed, so the file is fine — but the components rejected it.
+    Nothing advances: previous config stays active, success timestamp and
+    reload counter do not move, the failure is recorded as an apply problem,
+    and the next valid change recovers normally.
+    """
     path = tmp_path / "gateway.json"
     write_json(path, base_config())
 
@@ -160,10 +168,50 @@ async def test_apply_failure_does_not_break_the_reloader(tmp_path):
         raise RuntimeError("component exploded")
 
     reloader = make_reloader(str(path), on_apply=broken_apply)
+    previous = reloader.current()
+    success_before = reloader.status().last_success
+    reloads_before = reloader.status().reloads
+
     write_json(path, base_config(api_key="owner-key-5"))
-    assert await reloader.reload_once() is True        # validation still passed
+    assert await reloader.reload_once() is False       # apply failed -> not applied
+
+    assert reloader.current() is previous              # previous config still active
+    assert reloader.current().api_key == "owner-key-1"
+    status = reloader.status()
+    assert status.status == "apply_failed"
+    assert status.previous_active is True
+    assert status.reloads == reloads_before            # counter did not advance
+    assert status.last_success == success_before       # timestamp did not advance
+    assert status.apply_failures == 1
+    assert status.failures == 0                        # the file itself was valid
+    assert status.last_apply_failure is not None
+    assert any("component exploded" in p.message for p in status.problems)
+
+    # Recovery: repair the apply callback; the next valid change applies.
+    applied: list = []
+    reloader._on_apply = applied.append
+    assert await reloader.reload_once() is True
     assert reloader.current().api_key == "owner-key-5"
-    assert reloader.status().status == "valid"
+    status = reloader.status()
+    assert status.status == "valid"
+    assert status.apply_failures == 1                  # previous failure kept on record
+    assert status.problems == ()
+
+
+async def test_apply_failure_keeps_restart_required_explicit(tmp_path):
+    """P0.1: pending listener changes stay visible while apply is failing."""
+    path = tmp_path / "gateway.json"
+    write_json(path, base_config())
+
+    def broken_apply(_config):
+        raise RuntimeError("registry refused")
+
+    reloader = make_reloader(str(path), on_apply=broken_apply)
+    write_json(path, base_config(port=18081, api_key="owner-key-5"))
+    assert await reloader.reload_once() is False
+    status = reloader.status()
+    assert status.status == "apply_failed"
+    assert status.restart_required == ("port",)        # pending change stays explicit
 
 
 async def test_async_apply_callback_is_awaited(tmp_path):
@@ -298,7 +346,7 @@ async def test_reloader_swap_is_visible_to_registry_and_metrics(tmp_path):
     config = validate_config(base_config(), env={})
 
     session = new_session()
-    registry = Registry(config, session)
+    registry = Registry(config, session, id_secret=ID_SECRET)
     metrics = MetricsCollector(config, registry, session)
     proxy = Proxy(config, registry, session)
 
@@ -318,6 +366,65 @@ async def test_reloader_swap_is_visible_to_registry_and_metrics(tmp_path):
         assert metrics._config.api_key == "rotated"     # applied to components
         assert proxy._config.api_key == "rotated"
         assert metrics._config.metrics_interval_seconds == 2.0
+    finally:
+        await reloader.stop()
+        await session.close()
+
+
+async def test_app_on_apply_rolls_back_all_components_on_failure(tmp_path):
+    """P0.1 acceptance at the app wiring level: force a registry apply failure
+    after valid parsing; metrics and proxy must roll back, the owner-key ring
+    must not be published, and the next valid edit recovers everything."""
+    from gateway.app import CONFIG_KEY, build_private_app, start_hot_reload
+    from gateway.metrics import MetricsCollector
+    from gateway.proxy import Proxy, new_session
+    from gateway.registry import Registry
+
+    path = tmp_path / "gateway.json"
+    write_json(path, base_config())
+    config = validate_config(base_config(), env={})
+
+    session = new_session()
+    registry = Registry(config, session, id_secret=ID_SECRET)
+    metrics = MetricsCollector(config, registry, session)
+    proxy = Proxy(config, registry, session)
+    private = build_private_app(config, registry, metrics, session, proxy)
+
+    real_apply = registry.apply_config
+
+    async def failing_registry_apply(new_config):
+        await real_apply(new_config)
+        if new_config.api_key == "rotated-1":
+            raise RuntimeError("registry refused the change")
+
+    registry.apply_config = failing_registry_apply
+
+    reloader = await start_hot_reload(config, str(path), registry=registry,
+                                      metrics=metrics, proxy=proxy,
+                                      private_app=private, debounce_seconds=0.05)
+    try:
+        # Valid edit whose runtime apply fails.
+        write_json(path, base_config(api_key="rotated-1", metrics_interval_seconds=3.0))
+        assert await reloader.reload_once() is False
+
+        # Previous state stays consistent everywhere: nothing was published.
+        assert metrics._config.api_key == "owner-key-1"
+        assert proxy._config.api_key == "owner-key-1"
+        assert private[CONFIG_KEY].config.api_key == "owner-key-1"  # owner ring untouched
+        assert reloader.current().api_key == "owner-key-1"
+        status = reloader.status()
+        assert status.status == "apply_failed"
+        assert status.previous_active is True
+        assert status.apply_failures >= 1
+        assert any("registry refused" in p.message for p in status.problems)
+
+        # Recovery: the next valid change applies to every component.
+        write_json(path, base_config(api_key="rotated-2"))
+        assert await reloader.reload_once() is True
+        assert private[CONFIG_KEY].config.api_key == "rotated-2"
+        assert metrics._config.api_key == "rotated-2"
+        assert proxy._config.api_key == "rotated-2"
+        assert reloader.status().status == "valid"
     finally:
         await reloader.stop()
         await session.close()

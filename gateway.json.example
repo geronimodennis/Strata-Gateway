@@ -1,7 +1,6 @@
 {
   "listen": "127.0.0.1",
   "port": 8080,
-  "public_read_only_port": 8085,
   "metrics_interval_seconds": 1,
   "history_seconds": 900,
   "public_requests_per_minute_per_ip": 120,

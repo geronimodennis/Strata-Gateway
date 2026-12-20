@@ -1,0 +1,1419 @@
+"use strict";
+// P1.16 regression harness (see tests/test_dashboard.py).
+//
+// Runs a rendered dashboard <script> body inside Node vm against a stub DOM,
+// fetch and timers, then prints the observed state as JSON on stdout. The
+// suite could not see the client-side failure (HTTP 200 + HTML assertions
+// passed while the page stayed on "Loading..."), so this harness exercises
+// the actual emitted JavaScript: first render, empty state, Details/Overview
+// controls, removal of the selected server, failed fetch + recovery, session
+// redirect and the public page.
+//
+//   node dashboard_harness.js <scenario> <script-file>
+//
+// Scenarios:
+//   admin-happy        initial render with one server
+//   admin-quoted       server name containing quotes, angle brackets, &
+//   admin-empty        empty inventory
+//   admin-drilldown    Details click renders detail; Overview clears it
+//   admin-removal      selected server removed -> selection + detail cleared
+//   admin-flaky        first tick fails (visible error, not "Loading"); retry recovers
+//   admin-unauthorized 401 -> window.location.replace("/admin/unlock")
+//   admin-vram         raw byte readings convert to binary GB (VRAM/RAM)
+//   admin-isolation    one broken component fails alone; siblings keep updating
+//   admin-poll-kinds   HTTP/JSON/network failures are classified per endpoint
+//   admin-reading      a reading (prefill) worker matches native's Monitor
+//   admin-speed-parity native Speed-portlet telemetry beats gateway estimates;
+//                      mandated 122-vs-286 prefill regression + extremes
+//                      outside the visible 12 rows
+//   admin-req-status   native finish-reason badges, precision, in-place update
+//   admin-nav-restore  seeded sessionStorage restores selection/tab/disclosures
+//   admin-nav-persist  Details/tab/disclosure/Overview interactions persist;
+//                      Sign out clears the tab's state
+//   admin-nav-removed  saved server permanently removed -> Overview + cleared
+//   admin-nav-replaced saved server replaced (same label, new revision) -> cleared
+//   admin-nav-replaced-live live replacement during polling: same-revision tick
+//                      keeps the selection; a revision change under the same
+//                      label drops it back to Overview
+//   admin-nav-offline  saved server temporarily offline -> selection kept
+//   admin-nav-transient failed first poll keeps the seed; retry restores
+//   admin-nav-expired  confirmed session expiry clears the saved state
+//   public-happy       public page renders the sanitized snapshot
+//   public-fail        public page shows "reconnecting..." and keeps polling
+//
+// P1.5 nav scenarios read SG_NAV_SEED (the raw sessionStorage value for the
+// nav key — seed a refresh) and SG_NAV_NO_STORAGE=1 (unavailable storage).
+
+const fs = require("fs");
+const vm = require("vm");
+
+const scenario = process.argv[2];
+const scriptText = fs.readFileSync(process.argv[3], "utf8");
+
+// ---- mini DOM (P1.5) ------------------------------------------------------
+// The dashboard now patches mounted nodes in place, so the harness needs a
+// real (small) DOM: element identity across polls, parent/child wiring,
+// attribute and class handling, an HTML parser for innerHTML, a selector
+// engine for querySelector/querySelectorAll/closest, and focus tracking.
+// The ids the page expects pre-exist like the static markup; dynamically
+// created ids (fleet-cards, settings-shared, ...) are found by walking the
+// mounted trees.
+
+const VOID_TAGS = { input: 1, br: 1, img: 1, hr: 1, meta: 1, link: 1 };
+// Real browsers expose SVGElement.className as a getter-only
+// SVGAnimatedString: assigning to it throws a TypeError (P1.5 review defect:
+// "Cannot set property className of #<SVGElement> which has only a getter").
+// The harness reproduces that fidelity so the dashboard's SVG-safe class
+// updates are actually exercised.
+const SVG_TAGS = {
+  svg: 1, g: 1, path: 1, circle: 1, polyline: 1, rect: 1, line: 1,
+  text: 1, tspan: 1, ellipse: 1, polygon: 1, image: 1, use: 1,
+  animate: 1, stop: 1, marker: 1, pattern: 1, defs: 1, symbol: 1,
+};
+const ENTITIES = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'",
+  middot: "\u00b7", mdash: "\u2014", ndash: "\u2013", hellip: "\u2026",
+  times: "\u00d7",
+};
+
+function decodeEntities(s) {
+  return String(s).replace(/&(#?[a-zA-Z0-9]+);/g, function (whole, ent) {
+    if (ent.charAt(0) === "#") {
+      const n = ent.charAt(1) === "x"
+        ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      return isNaN(n) ? whole : String.fromCharCode(n);
+    }
+    return Object.prototype.hasOwnProperty.call(ENTITIES, ent)
+      ? ENTITIES[ent] : whole;
+  });
+}
+
+function encodeText(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function encodeAttr(s) {
+  return encodeText(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function findTagEnd(html, start) {
+  let quote = null;
+  for (let j = start + 1; j < html.length; j++) {
+    const c = html[j];
+    if (quote) { if (c === quote) { quote = null; } continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === ">") { return j; }
+  }
+  return html.length;
+}
+
+function parseAttributes(body) {
+  const attrs = [];
+  const re = /([a-zA-Z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  let m;
+  while ((m = re.exec(body))) {
+    const raw = m[2] !== undefined ? m[2]
+      : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+    attrs.push({ name: m[1].toLowerCase(), value: decodeEntities(raw) });
+  }
+  return attrs;
+}
+
+function parseHtml(html, parent) {
+  let i = 0;
+  const stack = [parent];
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) {
+      const text = decodeEntities(html.slice(i));
+      if (text) { stack[stack.length - 1].appendChild(new TextNode(text)); }
+      break;
+    }
+    if (lt > i) {
+      const text = decodeEntities(html.slice(i, lt));
+      if (text) { stack[stack.length - 1].appendChild(new TextNode(text)); }
+    }
+    const gt = findTagEnd(html, lt);
+    const raw = html.slice(lt + 1, gt);
+    i = gt + 1;
+    if (raw.charAt(0) === "/") {
+      if (stack.length > 1) { stack.pop(); }   // well-formed emitted markup
+      continue;
+    }
+    const selfClose = raw.endsWith("/");
+    const body = (selfClose ? raw.slice(0, -1) : raw).trim();
+    const m = body.match(/^([a-zA-Z][a-zA-Z0-9]*)/);
+    if (!m) { continue; }
+    const node = new Element(m[1].toLowerCase());
+    for (const a of parseAttributes(body.slice(m[1].length))) {
+      node.attributes.push(a);
+      if (a.name === "value") { node._value = a.value; }
+    }
+    stack[stack.length - 1].appendChild(node);
+    if (!selfClose && !VOID_TAGS[node.tagName.toLowerCase()]) {
+      stack.push(node);
+    }
+  }
+}
+
+class TextNode {
+  constructor(data) { this.data = data; this.parentNode = null; }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = String(v); }
+}
+
+function* walkElements(root) {
+  for (const c of root.childNodes) {
+    if (c instanceof Element) { yield c; yield* walkElements(c); }
+  }
+}
+
+class Element {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.childNodes = [];
+    this.parentNode = null;
+    this.attributes = [];
+    this.style = {};
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.checked = false;
+    this.disabled = false;
+    this._value = undefined;
+    this._listeners = {};
+  }
+  get id() { const a = this.getAttribute("id"); return a === null ? "" : a; }
+  set id(v) { this.setAttribute("id", v); }
+  getAttribute(name) {
+    for (const a of this.attributes) { if (a.name === name) { return a.value; } }
+    return null;
+  }
+  setAttribute(name, value) {
+    for (const a of this.attributes) {
+      if (a.name === name) { a.value = String(value); return; }
+    }
+    this.attributes.push({ name, value: String(value) });
+  }
+  hasAttribute(name) {
+    return this.attributes.some((a) => a.name === name);
+  }
+  removeAttribute(name) {
+    this.attributes = this.attributes.filter((a) => a.name !== name);
+  }
+  get className() { return this.getAttribute("class") || ""; }
+  set className(v) {
+    // SVG elements: getter-only className in real browsers — assignment
+    // throws, exactly like the browser defect that broke the hardware cards.
+    if (SVG_TAGS[this.tagName.toLowerCase()]) {
+      throw new TypeError("Cannot set property className of #"
+        + this.tagName.toLowerCase() + " which has only a getter");
+    }
+    this.setAttribute("class", v);
+  }
+  get classList() {
+    const el = this;
+    return {
+      contains(name) {
+        return (" " + el.className + " ").indexOf(" " + name + " ") >= 0;
+      },
+    };
+  }
+  get hidden() { return this.hasAttribute("hidden"); }
+  set hidden(v) {
+    if (v) { this.setAttribute("hidden", ""); }
+    else { this.removeAttribute("hidden"); }
+  }
+  get value() {
+    if (this._value !== undefined) { return this._value; }
+    const a = this.getAttribute("value");
+    return a === null ? "" : a;
+  }
+  set value(v) { this._value = String(v); }
+  get textContent() {
+    let out = "";
+    for (const c of this.childNodes) {
+      out += c instanceof TextNode ? c.data : c.textContent;
+    }
+    return out;
+  }
+  set textContent(v) {
+    this.childNodes = [];
+    if (v !== "") { this.appendChild(new TextNode(String(v))); }
+  }
+  get innerHTML() {
+    let out = "";
+    for (const c of this.childNodes) {
+      if (c instanceof TextNode) { out += encodeText(c.data); continue; }
+      const lower = c.tagName.toLowerCase();
+      const attrs = c.attributes
+        .map((a) => " " + a.name + '="' + encodeAttr(a.value) + '"').join("");
+      if (VOID_TAGS[lower]) { out += "<" + lower + attrs + ">"; continue; }
+      out += "<" + lower + attrs + ">" + c.innerHTML + "</" + lower + ">";
+    }
+    return out;
+  }
+  set innerHTML(html) {
+    this.childNodes = [];
+    parseHtml(String(html), this);
+  }
+  appendChild(node) {
+    if (node.parentNode) { node.parentNode.removeChild(node); }
+    node.parentNode = this;
+    this.childNodes.push(node);
+    return node;
+  }
+  removeChild(node) {
+    const i = this.childNodes.indexOf(node);
+    if (i >= 0) { this.childNodes.splice(i, 1); node.parentNode = null; }
+    return node;
+  }
+  get firstElementChild() {
+    for (const c of this.childNodes) { if (c instanceof Element) { return c; } }
+    return null;
+  }
+  get previousElementSibling() {
+    if (!this.parentNode) { return null; }
+    const sibs = this.parentNode.childNodes.filter((c) => c instanceof Element);
+    const i = sibs.indexOf(this);
+    return i > 0 ? sibs[i - 1] : null;
+  }
+  focus() { documentStub.activeElement = this; }
+  blur() {
+    if (documentStub.activeElement === this) { documentStub.activeElement = null; }
+  }
+  addEventListener(type, fn) {
+    (this._listeners[type] = this._listeners[type] || []).push(fn);
+  }
+  dispatch(type, event) {
+    (this._listeners[type] || []).forEach((fn) => fn(event));
+  }
+  matches(selector) { return matchSelector(this, selector); }
+  closest(selector) {
+    let node = this;
+    while (node instanceof Element) {
+      if (node.matches(selector)) { return node; }
+      node = node.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    for (const n of walkElements(this)) {
+      if (n.matches(selector)) { out.push(n); }
+    }
+    return out;
+  }
+  querySelector(selector) {
+    for (const n of walkElements(this)) {
+      if (n.matches(selector)) { return n; }
+    }
+    return null;
+  }
+}
+
+// ---- selector engine -------------------------------------------------------
+function parseCompound(part) {
+  const comp = { tag: null, id: null, classes: [], attrs: [] };
+  const re = /([a-zA-Z][a-zA-Z0-9]*)|\.([\w-]+)|#([\w-]+)|\[([\w:.-]+)(?:=\s*(?:"([^"]*)"|'([^']*)'|[^\]]*))?\]/g;
+  let m;
+  while ((m = re.exec(part))) {
+    if (m[1]) { comp.tag = m[1].toLowerCase(); }
+    else if (m[2]) { comp.classes.push(m[2]); }
+    else if (m[3]) { comp.id = m[3]; }
+    else if (m[4]) {
+      const value = m[5] !== undefined ? m[5]
+        : m[6] !== undefined ? m[6] : null;
+      comp.attrs.push({ name: m[4].toLowerCase(), value });
+    }
+  }
+  return comp;
+}
+
+function matchCompound(el, comp) {
+  if (comp.tag && el.tagName !== comp.tag.toUpperCase()) { return false; }
+  if (comp.id !== null && el.id !== comp.id) { return false; }
+  for (const c of comp.classes) {
+    if (!(" " + el.className + " ").includes(" " + c + " ")) { return false; }
+  }
+  for (const a of comp.attrs) {
+    const v = el.getAttribute(a.name);
+    if (v === null) { return false; }
+    if (a.value !== null && v !== a.value) { return false; }
+  }
+  return true;
+}
+
+function matchDesc(el, parts, idx) {
+  if (!matchCompound(el, parts[idx])) { return false; }
+  if (idx === 0) { return true; }
+  let node = el.parentNode;
+  while (node instanceof Element) {
+    if (matchDesc(node, parts, idx - 1)) { return true; }
+    node = node.parentNode;
+  }
+  return false;
+}
+
+function matchSelector(el, selector) {
+  const parts = String(selector).trim().split(/\s+/).map(parseCompound);
+  if (!parts.length) { return false; }
+  return matchDesc(el, parts, parts.length - 1);
+}
+
+const elements = Object.create(null);
+function el(id) {
+  if (!elements[id]) {
+    const node = new Element("div");
+    node.setAttribute("id", id);
+    elements[id] = node;
+  }
+  return elements[id];
+}
+
+// Mirror the rendered markup: the banner starts on "Loading...".
+el("banner").textContent = "Loading\u2026";
+el("banner").className = "banner reloading";
+// P1.5 nav persistence: mirror the static topbar (the real page renders
+// ".session" with the Sign out link in ADMIN_HTML) so the harness can click
+// it and prove logout clears the persisted navigation state.
+const sessionBar = new Element("div");
+sessionBar.setAttribute("class", "session");
+const signOutLink = new Element("a");
+signOutLink.setAttribute("href", "/admin/logout");
+signOutLink.appendChild(new TextNode("Sign out"));
+sessionBar.appendChild(signOutLink);
+elements["session"] = sessionBar;
+
+// P1.5 nav persistence: one in-memory sessionStorage per harness process —
+// each process mirrors one browser tab, so every run has an independent
+// store. SG_NAV_SEED (raw string) pre-populates the nav key to simulate a
+// refresh whose state carried over from the previous page load;
+// SG_NAV_NO_STORAGE=1 removes storage entirely to exercise the graceful
+// fallback (unavailable storage degrades to in-memory-only navigation).
+const NAV_KEY = "strata-gateway.nav.v1";
+function makeStorageStub(initialValue) {
+  const map = Object.create(null);
+  if (initialValue !== undefined && initialValue !== null) {
+    map[NAV_KEY] = String(initialValue);
+  }
+  return {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null),
+    setItem: (k, v) => { map[k] = String(v); },
+    removeItem: (k) => { delete map[k]; },
+    dump: () => Object.assign(Object.create(null), map),
+  };
+}
+const sessionStorageStub =
+  makeStorageStub(process.env.SG_NAV_SEED === undefined ? null
+    : process.env.SG_NAV_SEED);
+const storageAvailable = !process.env.SG_NAV_NO_STORAGE;
+
+const documentStub = {
+  activeElement: null,
+  createElement(tag) { return new Element(tag); },
+  getElementById(id) {
+    for (const key in elements) {
+      if (elements[key].getAttribute("id") === id) { return elements[key]; }
+    }
+    for (const key in elements) {
+      for (const n of walkElements(elements[key])) {
+        if (n.getAttribute("id") === id) { return n; }
+      }
+    }
+    // The static page markup supplies every container id; anything else is
+    // created on demand exactly as the old stub did.
+    return el(id);
+  },
+  querySelector(selector) {
+    for (const key in elements) {
+      for (const n of walkElements(elements[key])) {
+        if (n.matches(selector)) { return n; }
+      }
+    }
+    return null;
+  },
+};
+
+// ---- fetch plan ---------------------------------------------------------
+const redirects = [];
+const clipboardWrites = [];
+const fetchCalls = [];
+const consoleErrors = [];
+let plan = Object.create(null);   // url -> array of steps
+const planIndex = Object.create(null);
+
+function ok(body) { return { status: 200, body }; }
+function fail() { return { reject: true }; }
+function httpFail(status) { return { status, body: {} }; }
+function badJson() { return { status: 200, badJson: true }; }
+
+function fetchStub(url) {
+  fetchCalls.push(url);
+  const steps = plan[url] || [{ status: 500, body: {} }];
+  const i = planIndex[url] || 0;
+  planIndex[url] = i + 1;
+  const step = steps[Math.min(i, steps.length - 1)];
+  if (step.reject) {
+    return Promise.reject(new Error("network failure"));
+  }
+  return Promise.resolve({
+    ok: step.status >= 200 && step.status < 300,
+    status: step.status,
+    json: async () => {
+      if (step.badJson) { throw new SyntaxError("Unexpected token < in JSON"); }
+      return step.body;
+    },
+  });
+}
+
+// ---- timers -------------------------------------------------------------
+let intervalFn = null;
+function setIntervalStub(fn) { intervalFn = fn; return 1; }
+function fireTick() {
+  if (!intervalFn) { throw new Error("setInterval(tick, ...) never registered"); }
+  intervalFn();
+}
+
+// ---- payloads -----------------------------------------------------------
+const CFG_OK = {
+  status: "valid", config_path: "gateway.json", reloads: 3, failures: 0,
+  apply_failures: 0, last_success: 1734500000, last_failure: null,
+  last_apply_failure: null, restart_required: [], problems: [],
+};
+
+// P1.5: the real /admin/servers payload carries the opaque public label
+// (s_ token), the opaque worker revision (w_ token, derived from name+origin
+// exactly as the gateway does) and the origin per worker — the nav
+// persistence keys on the label and the revision, never the raw origin.
+const NAV_LABELS = { alpha: "s_alphaopaque0001", beta: "s_betaopaque0002" };
+function revFor(name, origin) {
+  let h = 0;
+  const s = name + "|" + origin;
+  for (let i = 0; i < s.length; i++) { h = (h * 31 + s.charCodeAt(i)) >>> 0; }
+  return "w_" + h.toString(36);
+}
+function serversWith(name, models, origin) {
+  const o = origin || ("http://" + name + ".example:8080");
+  return {
+    servers: [{
+      name, state: "ready", models, last_error: null,
+      label: NAV_LABELS[name] || null,
+      rev: revFor(name, o),
+      origin: o,
+    }],
+    active_streams: 0,
+  };
+}
+const MODELS = [{ public_id: "m_alpha", context: 4096, output_limit: 1024 }];
+
+function metricsWith(name) {
+  return {
+    servers: [{
+      server: name, state: "idle",
+      live_decode_tok_s: 10.5, live_prefill_tok_s: 220.0,
+      engine_version: "mock-0.1", metrics_missing: false, restarts: 0,
+      live: { phase: "idle", queued: 0, prompt_tokens: 0, generated: 0,
+              max_tokens: 0, elapsed_s: 0 },
+      last_request: null, history: [],
+      last_updated: Math.floor(Date.now() / 1000),
+    }],
+  };
+}
+
+// A worker actively reading (prefilling) a prompt. The native engine reports
+// live.state "reading" (fixtures/ally/metrics_after.json); the state card must
+// light Reading and show the prompt-read progress, never collapse to idle.
+// prompt_read / prompt_total mirror the owner's screenshot (40,192/54,338).
+function readingMetrics(name) {
+  return {
+    servers: [{
+      server: name, state: "reading",
+      live_decode_tok_s: null, live_prefill_tok_s: 287.0,
+      engine_version: "mock-0.1", metrics_missing: false, restarts: 0,
+      live: { state: "reading", phase: "reading the prompt", queued: 0,
+              prompt_tokens: 54338, prompt_read: 40192, prompt_total: 54338,
+              generated: 0, max_tokens: 32768, elapsed_s: 5.2,
+              tok_s: null, tok_s_mean: null, prefill_tok_s_mean: 287.0,
+              reused: 0, tok_s_window_s: null },
+      last_request: null, history: [],
+      last_updated: Math.floor(Date.now() / 1000),
+    }],
+  };
+}
+
+const PUB_OVERVIEW = {
+  servers: [{
+    server: "s_abcdefghijklmnop", health: "ready",
+    models: [{ id: "m_abcdefghijklmnop" }],
+    decode_tok_s: 10.0, prefill_tok_s: 200.0,
+  }],
+  uptime_s: 120, active_streams: 0,
+};
+
+function adminPlan(cfg, servers, metrics) {
+  return {
+    "/admin/config": [ok(cfg)],
+    "/admin/servers": [ok(servers)],
+    "/admin/metrics": [ok(metrics)],
+  };
+}
+
+// ---- P1.5 silent-update scenario -----------------------------------------
+// The settings endpoints carry ?server=NAME; the plan keys must match the
+// full URL the page fetches.
+function settingsPlan() {
+  const p = Object.create(null);
+  ["alpha", "beta"].forEach((name) => {
+    p["/admin/worker/settings?server=" + name] = [ok({
+      revision: 1, fields: { defaults: { temperature: 0.7 } }, undo: true,
+    })];
+    p["/admin/worker/config?server=" + name] = [ok({
+      revision: 2,
+      fields: { keys: [{ key: "model_path", value: "/models/" + name + ".gguf",
+                         help: "Model file path" }], note: "" },
+    })];
+  });
+  return p;
+}
+
+function silentPlan() {
+  return Object.assign(
+    adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha")),
+    settingsPlan());
+}
+
+function twoWorkerPlan() {
+  return Object.assign(adminPlan(CFG_OK, {
+    servers: [
+      { name: "alpha", state: "ready", models: MODELS, last_error: null },
+      { name: "beta", state: "ready", models: MODELS, last_error: null },
+    ],
+    active_streams: 0,
+  }, {
+    servers: [metricsWith("alpha").servers[0], metricsWith("beta").servers[0]],
+  }), settingsPlan());
+}
+
+// Changed telemetry: a richer sample exercising every updater — live rates,
+// engine facts, totals, hardware, series, cache, a request row and history.
+function changedMetrics(name) {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    servers: [{
+      server: name, state: "idle",
+      live_decode_tok_s: 25.5, live_prefill_tok_s: 310.0,
+      engine_version: "mock-0.2", metrics_missing: false, restarts: 0,
+      live: { phase: "idle", queued: 0, prompt_tokens: 1200, generated: 300,
+              max_tokens: 0, elapsed_s: 0 },
+      engine: { version: "mock-0.2", model: "qwen4-iq3-s", max_context: 4096,
+                kv: "q8", kv_resident: true, expert_cache_mib: 2048,
+                expert_slots: 4, spec: "mtp", drafting: true, mtp_max: 2,
+                lookup: 0, images: true, gen: false, cvec: false },
+      totals: { since: now - 600, requests: 3, prompt_tokens: 3000,
+                reused: 500, output_tokens: 900, prompt_ms: 12000,
+                decode_ms: 36000 },
+      hardware: { gpu_util: 42, gpu_mem_used: 6979321856, gpu_mem_total: 8589934592,
+                  gpu_temp: 63, gpu_power: 120, gpu_power_limit: 200,
+                  gpu_pcie_gen: 4, gpu_pcie_width: 16, gpu_pcie_rx_mb: 2.5,
+                  cpu: 18, ram_used: 13099650253, ram_total: 34359738368,
+                  disk_read_mb: 0.5 },
+      hardware_static: { gpu_name: "RX 780M", gpu_count: 1, cpu_name: "Ryzen",
+                         cores: 8, threads: 16, psutil: true },
+      series: { tok_s: [10, 20, 15], prefill_tok_s_mean: [100, 200],
+                gpu_util: [30, 40], gpu_mem_used: [4294967296, 6442450944],
+                gpu_temp: [60, 63], gpu_power: [100, 120],
+                gpu_pcie_rx_mb: [1, 2], cpu: [15, 18],
+                ram_used: [10737418240, 12884901888], disk_read_mb: [0, 1] },
+      conversation_cache: { enabled: true, last_at: now - 30,
+                            reused_tokens: 500, requests_reused: 2,
+                            requests: 3, restores: 2, evictions: 1 },
+      last_request: { id: "req-9", finish: "stop", time: now - 10,
+                      prompt_tokens: 1000, reused: 200, output_tokens: 300,
+                      prompt_ms: 2000, decode_ms: 12000, decode_tok_s: 25.0,
+                      first_token_s: 0.4, drafts_offered: 30,
+                      drafts_accepted: 18 },
+      requests: [{ id: "req-9", finish: "stop", time: now - 10,
+                  prompt_tokens: 1000, reused: 200, output_tokens: 300,
+                  prompt_ms: 2000, decode_ms: 12000, decode_tok_s: 25.0 }],
+      requests_kept: 1,
+      history: [{ wall: now - 100, state: "idle", prompt_tokens: 10,
+                 generated: 5 }],
+      last_updated: now,
+    }],
+  };
+}
+
+// P1.5 review fixtures: the gateway stores raw byte readings (metrics.py
+// keeps gpu_mem_used / ram_used as _int), so the fixtures carry bytes —
+// 21.5 GiB VRAM used of 24 GiB, 14 GiB RAM of 32 GiB — and the page must
+// convert them to binary GB before display. brokenGpuUtil makes the gpu_util
+// series a non-list, so the GPU-load card's updater throws (component
+// failure isolation check).
+const GB = 1073741824;
+function hwMetrics(name, brokenGpuUtil) {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    servers: [{
+      server: name, state: "idle",
+      live_decode_tok_s: 10.5, live_prefill_tok_s: 220.0,
+      engine_version: "mock-0.1", metrics_missing: false, restarts: 0,
+      live: { phase: "idle", queued: 0, prompt_tokens: 0, generated: 0,
+              max_tokens: 0, elapsed_s: 0 },
+      engine: { expert_slots: 0 },
+      hardware: {
+        gpu_util: 12, gpu_temp: 63, gpu_power: 120, gpu_power_limit: 200,
+        gpu_mem_used: Math.round(21.5 * GB), gpu_mem_total: 24 * GB,
+        gpu_pcie_gen: 4, gpu_pcie_width: 16, gpu_pcie_rx_mb: 3.2,
+        cpu: 25, ram_used: 14 * GB, ram_total: 32 * GB,
+        disk_read_mb: 1.5,
+      },
+      hardware_static: { gpu_name: "RX 780M", gpu_count: 1, cpu_name: "Ryzen",
+                         cores: 8, threads: 16, psutil: true },
+      series: {
+        gpu_util: brokenGpuUtil ? { 0: 12 } : [10, 12, 11],
+        gpu_mem_used: [20 * GB, Math.round(21.5 * GB)],
+        gpu_temp: [60, 63], gpu_power: [100, 120],
+        gpu_pcie_rx_mb: [2, 3.2], cpu: [20, 25],
+        ram_used: [13 * GB, 14 * GB], disk_read_mb: [1, 1.5],
+      },
+      totals: {}, conversation_cache: {},
+      last_request: null, requests: [], requests_kept: 0, history: [],
+      last_updated: now,
+    }],
+  };
+}
+
+// ---- P1.5 telemetry parity fixtures (owner directive, 20 December) ---------
+// Native Strata's Speed portlet (terminal/serve/web/app.js:641-657) reads the
+// worker's OWN live measurements: live.tok_s for decode while generating,
+// live.prefill_tok_s_mean for prefill on every non-idle state, and the
+// token-weighted run averages from totals as the idle fallback. The mandated
+// regression: current-request prefill 122 t/s against a session average of
+// 286 t/s — the Speed portlet must show 122 while generating and the Model
+// portlet must show 286 as its run average. Totals below: prompt 28,600 over
+// 100 s -> avgPrefill 286 t/s; output 3,000 over 100 s -> avgDecode 30 t/s
+// (3,000 > max(1, 10) requests, so the #8545 guard passes).
+function parityTotals(now) {
+  return { since: now - 600, requests: 10, prompt_tokens: 28600, reused: 0,
+           output_tokens: 3000, prompt_ms: 100000, decode_ms: 100000 };
+}
+
+// Fifteen retained requests; the decode extremes (min 5.0 and max 60.0 t/s)
+// sit in the two OLDEST rows, outside the newest 12 the table shows, so the
+// min/max window is proven to read the retained history, not the visible rows.
+function parityRequests(now) {
+  const rows = [];
+  for (let i = 0; i < 15; i++) {
+    rows.push({
+      id: "pr-" + i, time: now - 300 + i * 20, finish: "stop",
+      prompt_tokens: 1000, reused: 0, output_tokens: 100,
+      prompt_ms: 1000, decode_ms: 2000, decode_tok_s: 10 + i,
+    });
+  }
+  rows[0].decode_tok_s = 5.0;     // min, oldest
+  rows[1].decode_tok_s = 60.0;    // max, second-oldest
+  return rows;
+}
+
+function speedParityMetrics(name, variant) {
+  const now = Math.floor(Date.now() / 1000);
+  const base = {
+    server: name, state: "idle", engine_version: "mock-0.1",
+    metrics_missing: false, restarts: 0,
+    engine: { model: "qwen4-iq3-s", max_context: 4096 },
+    totals: parityTotals(now),
+    hardware: {}, hardware_static: {}, conversation_cache: {},
+    last_request: { id: "pr-14", finish: "stop", time: now - 20,
+                    prompt_tokens: 1000, reused: 0, output_tokens: 100,
+                    prompt_ms: 1000, decode_ms: 2000, decode_tok_s: 24.0 },
+    requests: parityRequests(now), requests_kept: 15, history: [],
+    last_updated: now,
+    live_decode_tok_s: null, live_prefill_tok_s: null,
+    live: { state: "idle", phase: "idle", queued: 0, prompt_tokens: 0,
+            generated: 0, max_tokens: 0, elapsed_s: 0, tok_s: null,
+            tok_s_mean: null, prefill_tok_s_mean: null, reused: 0,
+            tok_s_window_s: null },
+  };
+  if (variant === "gen-native") {
+    // Worker reports its own measurements; the gateway estimates must lose.
+    base.state = "generating";
+    base.live.state = "generating";
+    base.live.phase = "generating";
+    base.live.tok_s = 41.5;
+    base.live.prefill_tok_s_mean = 122.0;
+    base.live_decode_tok_s = 39.0;
+    base.live_prefill_tok_s = 130.0;
+  } else if (variant === "gen-gateway") {
+    // Worker silent: the gateway estimates fill in, clearly labelled.
+    base.state = "generating";
+    base.live.state = "generating";
+    base.live.phase = "generating";
+    base.live_decode_tok_s = 39.0;
+    base.live_prefill_tok_s = 130.0;
+  } else if (variant === "gen-bare") {
+    // Neither source: en dash under the live labels — never a session
+    // average dressed as a live measurement.
+    base.state = "generating";
+    base.live.state = "generating";
+    base.live.phase = "generating";
+  } else if (variant === "idle") {
+    // Native idle fallback: token-weighted run averages (30 / 286).
+    base.state = "idle";
+  } else if (variant === "reading") {
+    // Prompt reading: native prefill drives "Prefill now"; the decode
+    // gateway estimate must NOT apply (native keys it on "generating").
+    base.state = "reading";
+    base.live.state = "reading";
+    base.live.phase = "reading the prompt";
+    base.live.prefill_tok_s_mean = 122.0;
+    base.live_decode_tok_s = 31.0;
+  }
+  return { servers: [base] };
+}
+
+// ---- P1.5 request-status fixture (owner directive) ------------------------
+// Native Strata maps finish reasons to human-readable badges
+// (terminal/serve/web/app.js:767-771). One row per reason, plus a missing
+// reason and an unknown one. Prefill renders as an integer (1,000+) and
+// decode with one decimal (25.5+), matching fmt()'s native precision.
+function reqStatusMetrics(name) {
+  const now = Math.floor(Date.now() / 1000);
+  const finishes = ["stop", "length", "cancel", "disconnect", "error",
+                    "timeout", null, "weird"];
+  const requests = finishes.map((finish, i) => ({
+    id: "rs-" + i, time: now - 200 + i * 25, finish,
+    prompt_tokens: 1000 + i, reused: 0, output_tokens: 100,
+    prompt_ms: 1000, decode_ms: 2000, decode_tok_s: 25.5 + i,
+  }));
+  return {
+    servers: [{
+      server: name, state: "idle",
+      live_decode_tok_s: null, live_prefill_tok_s: null,
+      engine_version: "mock-0.1", metrics_missing: false, restarts: 0,
+      live: { state: "idle", phase: "idle", queued: 0, prompt_tokens: 0,
+              generated: 0, max_tokens: 0, elapsed_s: 0 },
+      totals: {}, hardware: {}, hardware_static: {}, conversation_cache: {},
+      last_request: null, history: [],
+      requests, requests_kept: requests.length,
+      last_updated: now,
+    }],
+  };
+}
+
+// ---- interaction helpers ------------------------------------------------
+// Clicks go through the real rendered nodes: the harness finds the actual
+// button element and dispatches a click event carrying it as the target, so
+// the page's delegated handlers receive a real element with a working
+// closest()/getAttribute() — proving the markup binds the exact names.
+function clickIn(containerId, selector) {
+  const container = elements[containerId];
+  const btn = container.querySelector(selector);
+  if (!btn) {
+    throw new Error("no " + selector + " rendered in #" + containerId);
+  }
+  container.dispatch("click", { target: btn });
+  return btn;
+}
+
+function clickDetails() {
+  const btn = clickIn("servers", '[data-action="details"]');
+  return btn.getAttribute("data-server");
+}
+
+function clickOverview() {
+  clickIn("detail", '[data-action="overview"]');
+}
+
+function clickTab(name) {
+  clickIn("detail", '[data-tab="' + name + '"]');
+}
+
+function typeInDetail(input, value) {
+  input.value = value;
+  elements["detail"].dispatch("input", { target: input });
+}
+
+function snapshot() {
+  const banner = elements["banner"];
+  const servers = elements["servers"];
+  const metrics = elements["metrics"];
+  const detail = elements["detail"];
+  const meta = elements["meta"];
+  return {
+    banner: banner ? { class: banner.className, text: banner.textContent } : null,
+    servers: servers ? servers.innerHTML : "",
+    metrics: metrics ? metrics.innerHTML : "",
+    detail: detail ? detail.innerHTML : "",
+    meta: meta ? meta.textContent : "",
+    redirects: redirects.slice(),
+    fetch_calls: fetchCalls.slice(),
+    console_errors: consoleErrors.slice(),
+  };
+}
+
+const drain = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// P1.5 nav persistence: read the navigation-restore state after the page's
+// own first render — which worker skeleton is mounted (a truthy value proves
+// the selection was restored BEFORE any render, i.e. no Overview flash),
+// which tab pane is hidden, the disclosure states, and what this tab's
+// sessionStorage holds.
+function navRestoreSnapshot() {
+  const detail = elements["detail"];
+  const worker = detail.querySelector(".detail-worker");
+  const panes = {};
+  const paneEls = detail.querySelectorAll("[data-pane]");
+  for (let i = 0; i < paneEls.length; i++) {
+    panes[paneEls[i].getAttribute("data-pane")] = paneEls[i].hidden;
+  }
+  const diags = detail.querySelectorAll("details.diag");
+  const rates = elements["metrics"].querySelector("details.fleet-rates");
+  return {
+    restored: !!worker,
+    who: worker ? worker.querySelector(".detail-who").textContent : null,
+    panes_hidden: panes,
+    diag_open: diags.length > 0 ? !!diags[0].open : null,
+    hist_open: diags.length > 1 ? !!diags[1].open : null,
+    rates_open: rates ? !!rates.open : null,
+    session_storage: sessionStorageStub.dump(),
+    console_errors: consoleErrors.slice(),
+  };
+}
+
+// P1.5: silent-update regression. Select alpha, open Settings, type a draft,
+// then poll repeatedly with changed telemetry. Mounted nodes must be patched
+// in place — DOM identity, focus, selection, scroll, the active tab and the
+// per-worker draft all survive; only values, classes, attributes and chart
+// paths change. admin-silent-fail interleaves a failed poll and a recovery.
+async function runSilentScenario() {
+  clickDetails();
+  await drain();
+  // P1.5 follow-up: Monitor is the default detail tab, so this poll renders
+  // the native "Experts in VRAM" row — changedMetrics reports expert_slots: 4
+  // with expert_cache_mib: 512 and NO gpu_vram_total_mib (the real servers'
+  // shape), so the row must read "4 · 0.5 GB" and never be gated on the GPU
+  // total. Capture it here: the Settings tab below detaches monitor updates
+  // by design, so the row would stay frozen after the switch.
+  plan = Object.assign(adminPlan(CFG_OK, serversWith("alpha", MODELS),
+    changedMetrics("alpha")), settingsPlan());
+  fireTick(); await drain();
+  const barRow = (key) => {
+    const bar = elements["detail"].querySelector('[data-bar="' + key + '"]');
+    if (!bar) { return null; }
+    const fill = bar.querySelector(".bar-fill");
+    return {
+      hidden: bar.hidden,
+      name: bar.querySelector(".bar-name").textContent,
+      val: bar.querySelector(".bar-val").textContent,
+      tone: fill.getAttribute("data-tone"),
+      width: fill.style.width,
+    };
+  };
+  const expertsRow = barRow("experts");
+  const ramRow = barRow("ram");
+  clickTab("settings");
+  await drain();
+  await drain();
+  const tempInput = elements["detail"]
+    .querySelector('[data-field="temperature"]');
+  if (!tempInput) { throw new Error("settings group did not render"); }
+  tempInput.focus();
+  typeInDetail(tempInput, "0.9");
+  const reqScroll = elements["detail"].querySelector('[data-ref="req-scroll"]');
+  reqScroll.scrollTop = 42;
+  const cardBefore = elements["servers"].querySelector('[data-server="alpha"]');
+  const detailsBtn = cardBefore.querySelector('[data-action="details"]');
+  const detailRoot = elements["detail"].firstElementChild;
+  const settingsGroup = elements["detail"]
+    .querySelector('[data-scope="settings"]');
+
+  // Changed telemetry, polled four times (the fail variant interleaves one
+  // failed poll between polls two and three, then recovers).
+  plan = Object.assign(adminPlan(CFG_OK, serversWith("alpha", MODELS),
+    changedMetrics("alpha")), settingsPlan());
+  fireTick(); await drain();
+  if (scenario === "admin-silent-fail") {
+    plan = { "/admin/config": [fail()], "/admin/servers": [fail()],
+             "/admin/metrics": [fail()] };
+    fireTick(); await drain();
+    pre = snapshot();                      // failed poll: everything intact
+    plan = Object.assign(adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      changedMetrics("alpha")), settingsPlan());
+  }
+  fireTick(); await drain();
+  fireTick(); await drain();
+
+  const cardAfter = elements["servers"].querySelector('[data-server="alpha"]');
+  const inputAfter = elements["detail"]
+    .querySelector('[data-field="temperature"]');
+  const scrollAfter = elements["detail"].querySelector('[data-ref="req-scroll"]');
+  const settingsTabBtn = elements["detail"].querySelector('[data-tab="settings"]');
+  const settingsPane = elements["detail"].querySelector('[data-pane="settings"]');
+  const monitorPane = elements["detail"].querySelector('[data-pane="monitor"]');
+  silentOut = {
+    cycles: 4,
+    card_identity: cardAfter === cardBefore,
+    details_identity: !!cardAfter
+      && cardAfter.querySelector('[data-action="details"]') === detailsBtn,
+    detail_identity: elements["detail"].firstElementChild === detailRoot,
+    group_identity: elements["detail"]
+      .querySelector('[data-scope="settings"]') === settingsGroup,
+    input_identity: inputAfter === tempInput,
+    input_value: inputAfter ? inputAfter.value : null,
+    focus_preserved: documentStub.activeElement === tempInput,
+    scroll_preserved: scrollAfter === reqScroll && scrollAfter.scrollTop === 42,
+    tab_preserved: !!settingsTabBtn && settingsTabBtn.classList.contains("active")
+      && !!settingsPane && !settingsPane.hidden
+      && !!monitorPane && monitorPane.hidden,
+    selection_preserved:
+      elements["detail"].textContent.indexOf("Server: alpha") >= 0,
+    values_updated: elements["metrics"].innerHTML.indexOf("25.5") >= 0,
+    experts_row: expertsRow,
+    ram_row: ramRow,
+  };
+
+  // Worker switch round trip: beta appears and is selected, then alpha again.
+  // Alpha's draft, tab and pane identity survive the round trip; beta keeps
+  // its own independent draft.
+  plan = twoWorkerPlan();
+  fireTick(); await drain();
+  clickIn("servers", '[data-server="beta"] [data-action="details"]');
+  await drain();
+  const betaInput = elements["detail"]
+    .querySelector('[data-field="temperature"]');
+  if (betaInput) { betaInput.focus(); typeInDetail(betaInput, "0.4"); }
+  fireTick(); await drain();
+  clickIn("servers", '[data-server="alpha"] [data-action="details"]');
+  await drain();
+  const alphaInputBack = elements["detail"]
+    .querySelector('[data-field="temperature"]');
+  silentOut.worker_switch = {
+    alpha_draft_survived: !!alphaInputBack && alphaInputBack.value === "0.9",
+    beta_draft_kept: !!betaInput && betaInput.value === "0.4",
+    alpha_selection:
+      elements["detail"].textContent.indexOf("Server: alpha") >= 0,
+  };
+}
+
+// ---- run ----------------------------------------------------------------
+let pre = null;
+let silentOut = null;
+let isoOut = null;
+let kindsOut = null;
+let readOut = null;
+let parityOut = null;
+let reqOut = null;
+let navOut = null;
+
+(async function main() {
+  let quotedName = null;
+
+  if (scenario === "admin-happy" || scenario === "admin-quoted"
+      || scenario === "admin-empty" || scenario === "admin-drilldown"
+      || scenario === "admin-removal") {
+    if (scenario === "admin-quoted") {
+      quotedName = 'bob\'s "lab" <x>&y';
+      plan = adminPlan(CFG_OK,
+        serversWith(quotedName, MODELS), metricsWith(quotedName));
+    } else if (scenario === "admin-empty") {
+      plan = adminPlan(CFG_OK, { servers: [], active_streams: 0 },
+        { servers: [] });
+    } else {
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+        metricsWith("alpha"));
+    }
+  } else if (scenario === "admin-flaky") {
+    plan = {
+      "/admin/config": [fail()],
+      "/admin/servers": [fail()],
+      "/admin/metrics": [fail()],
+    };
+  } else if (scenario === "admin-unauthorized") {
+    plan = {
+      "/admin/config": [{ status: 401, body: {} }],
+      "/admin/servers": [{ status: 401, body: {} }],
+      "/admin/metrics": [{ status: 401, body: {} }],
+    };
+  } else if (scenario === "admin-silent" || scenario === "admin-silent-fail") {
+    plan = silentPlan();
+  } else if (scenario === "admin-reading") {
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      readingMetrics("alpha"));
+  } else if (scenario === "admin-speed-parity") {
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      speedParityMetrics("alpha", "gen-native"));
+  } else if (scenario === "admin-req-status") {
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      reqStatusMetrics("alpha"));
+  } else if (scenario === "admin-vram" || scenario === "admin-isolation") {
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      hwMetrics("alpha", false));
+  } else if (scenario === "admin-poll-kinds") {
+    plan = {
+      "/admin/config": [httpFail(503)],
+      "/admin/servers": [badJson()],
+      "/admin/metrics": [fail()],
+    };
+  } else if (scenario === "admin-nav-restore" || scenario === "admin-nav-persist"
+              || scenario === "admin-nav-removed" || scenario === "admin-nav-replaced"
+              || scenario === "admin-nav-replaced-live"
+              || scenario === "admin-nav-offline" || scenario === "admin-nav-transient"
+              || scenario === "admin-nav-expired") {
+    // P1.5 navigation-state persistence scenarios. sessionStorage arrives
+    // seeded (or empty) via SG_NAV_SEED / SG_NAV_NO_STORAGE; each run is an
+    // independent tab. The restore scenarios let the page's own first tick
+    // render — the post-run flow then reads the already-restored DOM.
+    if (scenario === "admin-nav-removed") {
+      // The saved label names alpha; the fleet now only has beta.
+      plan = adminPlan(CFG_OK, serversWith("beta", MODELS), metricsWith("beta"));
+    } else if (scenario === "admin-nav-replaced") {
+      // Same label as alpha, but the worker revision differs (the seeded
+      // record carries the old origin's revision) -> replaced worker.
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha"));
+    } else if (scenario === "admin-nav-replaced-live") {
+      // Live replacement: first tick renders alpha at its original origin;
+      // the post-run flow selects it, then the test swaps the plan to a
+      // different origin (a different worker revision under the SAME opaque
+      // label) and re-polls, proving the revision token catches a replaced
+      // worker that keeps its label.
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha"));
+    } else if (scenario === "admin-nav-offline") {
+      const payload = serversWith("alpha", MODELS);
+      payload.servers[0].state = "offline";
+      plan = adminPlan(CFG_OK, payload, metricsWith("alpha"));
+    } else if (scenario === "admin-nav-transient") {
+      // The first poll fails entirely (transient API failure); the post-run
+      // flow re-plans and fires the retry tick.
+      plan = {
+        "/admin/config": [fail()],
+        "/admin/servers": [fail()],
+        "/admin/metrics": [fail()],
+      };
+    } else if (scenario === "admin-nav-expired") {
+      plan = {
+        "/admin/config": [{ status: 401, body: {} }],
+        "/admin/servers": [{ status: 401, body: {} }],
+        "/admin/metrics": [{ status: 401, body: {} }],
+      };
+    } else if (scenario === "admin-nav-persist") {
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+        metricsWith("alpha"));
+    } else {
+      // admin-nav-restore: a two-server fleet so two independent tabs can
+      // each restore a DIFFERENT server (per-tab independence).
+      const both = serversWith("alpha", MODELS).servers
+        .concat(serversWith("beta", MODELS).servers);
+      const bothMetrics = metricsWith("alpha").servers
+        .concat(metricsWith("beta").servers);
+      plan = adminPlan(CFG_OK, { servers: both, active_streams: 0 },
+        { servers: bothMetrics });
+    }
+  } else if (scenario === "public-happy" || scenario === "public-fail") {
+    plan = { "/public/overview": scenario === "public-happy"
+      ? [ok(PUB_OVERVIEW)] : [fail()] };
+  } else {
+    throw new Error("unknown scenario: " + scenario);
+  }
+
+  const sandbox = {
+    document: documentStub,
+    fetch: fetchStub,
+    setInterval: setIntervalStub,
+    window: {
+      location: {
+        replace: (u) => redirects.push(u),
+        origin: "http://gw.example",
+        pathname: "/admin/dashboard",
+      },
+      // P1.5 nav persistence: per-tab sessionStorage, unless the scenario
+      // simulates an unavailable store.
+      ...(storageAvailable ? { sessionStorage: sessionStorageStub } : {}),
+    },
+    navigator: { clipboard: { writeText: (t) => {
+      clipboardWrites.push(t);
+      return Promise.resolve();
+    } } },
+    console: {
+      // P1.5 review: capture what the page logs so tests can prove a render
+      // failure is reported once per distinct error and a poll failure is
+      // reported once per distinct signature.
+      error: function () {
+        consoleErrors.push(Array.prototype.slice.call(arguments).join(" "));
+      },
+      warn: function () {},
+      log: function () {},
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(scriptText, sandbox);
+  await drain();
+
+  if (scenario === "admin-quoted") {
+    clickDetails();
+    await drain();
+  } else if (scenario === "admin-drilldown") {
+    clickDetails();
+    await drain();
+    pre = snapshot();                      // detail visible after Details click
+    clickOverview();
+    await drain();
+  } else if (scenario === "admin-removal") {
+    clickDetails();
+    await drain();
+    pre = snapshot();
+    // The selected server is removed and a different one appears.
+    plan = adminPlan(CFG_OK, serversWith("beta", MODELS), metricsWith("beta"));
+    fireTick();
+    await drain();
+  } else if (scenario === "admin-flaky") {
+    pre = snapshot();                      // failed initial fetch state
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha"));
+    fireTick();                            // the retry tick
+    await drain();
+  } else if (scenario === "admin-silent" || scenario === "admin-silent-fail") {
+    await runSilentScenario();
+  } else if (scenario === "admin-reading") {
+    // The reading worker's state card must match native Strata's Monitor: the
+    // Reading badge lit, "Reading prompt" label, prompt-read progress, info tone.
+    clickDetails();
+    await drain();
+    const card = elements["detail"].querySelector('[data-ref="state-card"]');
+    const lit = [];
+    const badges = card.querySelectorAll(".st-badge");
+    for (let bi = 0; bi < badges.length; bi++) {
+      const cls = badges[bi].getAttribute("class") || "";
+      if ((" " + cls + " ").indexOf(" on ") >= 0) {
+        lit.push(badges[bi].getAttribute("data-state"));
+      }
+    }
+    readOut = {
+      label: card.querySelector(".state-label").textContent,
+      detail: card.querySelector(".state-detail").textContent,
+      lit: lit,
+      barWidth: card.querySelector(".st-progress__bar").style.width,
+      barTone: card.querySelector(".st-progress").getAttribute("data-tone"),
+      queuedHidden: card.querySelector(".queue-count").hidden,
+    };
+  } else if (scenario === "admin-speed-parity") {
+    // P1.5 telemetry parity: the same worker, model and totals across five
+    // ticks; only the reported measurements change. Deterministic replay —
+    // no polling-time differences — of generating with native measurements,
+    // generating with only gateway estimates, generating with neither, idle,
+    // and reading.
+    clickDetails();
+    await drain();
+    const capture = () => {
+      const detail = elements["detail"];
+      const text = (selector) => {
+        const node = detail.querySelector(selector);
+        return node ? node.textContent : null;
+      };
+      let modelPrefill = null;
+      const rows = detail.querySelectorAll(".mf-row");
+      for (let i = 0; i < rows.length; i++) {
+        const k = rows[i].querySelector(".mf-k");
+        if (k && k.textContent === "Prefill avg") {
+          const v = rows[i].querySelector(".mf-v");
+          modelPrefill = v ? v.textContent : null;
+        }
+      }
+      return {
+        decode: text('[data-speed="decode"]'),
+        decodeSub: text('[data-speed-sub="decode"]'),
+        prefill: text('[data-speed="prefill"]'),
+        prefillSub: text('[data-speed-sub="prefill"]'),
+        decodeRange: text('[data-speed-range="decode"]'),
+        prefillRange: text('[data-speed-range="prefill"]'),
+        modelPrefill,
+      };
+    };
+    parityOut = {};
+    const variants = ["gen-native", "gen-gateway", "gen-bare", "idle",
+                      "reading"];
+    for (let vi = 0; vi < variants.length; vi++) {
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+        speedParityMetrics("alpha", variants[vi]));
+      fireTick(); await drain();
+      parityOut[variants[vi]] = capture();
+    }
+  } else if (scenario === "admin-req-status") {
+    // P1.5 status parity: every native finish reason, a missing reason and an
+    // unknown one; then the same request changes finish between polls so the
+    // badge is proven to update in place without a stale colour.
+    clickDetails();
+    await drain();
+    const readRows = () => {
+      const body = elements["detail"].querySelector('[data-ref="req-body"]');
+      const trs = body.querySelectorAll("tr");
+      const out = [];
+      for (let i = 0; i < trs.length; i++) {
+        const tds = trs[i].querySelectorAll("td");
+        if (tds.length < 8) { continue; }        // the empty-state row
+        const badge = tds[1].querySelector(".req-status");
+        out.push({
+          tr: trs[i],
+          row: {
+            status: badge ? badge.textContent : tds[1].textContent,
+            badgeClass: badge ? badge.getAttribute("class") : null,
+            prompt: tds[2].textContent,
+            prefill: tds[5].textContent,
+            decode: tds[6].textContent,
+          },
+        });
+      }
+      return out;
+    };
+    const first = readRows();
+    const payload = reqStatusMetrics("alpha");
+    // The oldest request (rs-0, "stop", decode 25.5) turns into an error on
+    // the next poll: the row element is reused and its badge rewritten.
+    for (let i = 0; i < payload.servers[0].requests.length; i++) {
+      if (payload.servers[0].requests[i].id === "rs-0") {
+        payload.servers[0].requests[i].finish = "error";
+      }
+    }
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), payload);
+    fireTick(); await drain();
+    const second = readRows();
+    let doneTr = null;
+    for (let i = 0; i < first.length; i++) {
+      if (first[i].row.status === "Done") { doneTr = first[i].tr; }
+    }
+    let errorRow = null;
+    for (let i = 0; i < second.length; i++) {
+      if (second[i].row.decode === "25.5") { errorRow = second[i]; }
+    }
+    reqOut = {
+      rows: first.map((entry) => entry.row),
+      reused_tr: !!doneTr && !!errorRow && errorRow.tr === doneTr,
+      after_change: errorRow ? errorRow.row : null,
+      console_errors: consoleErrors.slice(),
+    };
+  } else if (scenario === "admin-vram") {
+    clickDetails();
+    await drain();
+  } else if (scenario === "admin-isolation") {
+    clickDetails();
+    await drain();
+    // A non-list gpu_util series makes the GPU-load updater throw: the guard
+    // marks that card, logs once, and every sibling keeps updating. The
+    // retrieval itself succeeded, so the meta line must NOT say "poll failed".
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      hwMetrics("alpha", true));
+    fireTick(); await drain();
+    const brokenHtml = elements["detail"].innerHTML;
+    isoOut = {
+      marker: brokenHtml.indexOf('data-render-failed="gpu-load"') >= 0,
+      meta: elements["meta"].textContent,
+      console_errors: consoleErrors.slice(),
+      sibling_updated: brokenHtml.indexOf("21.5") >= 0
+        && brokenHtml.indexOf("Gen4") >= 0,
+      poll_not_failed:
+        elements["meta"].textContent.indexOf("poll failed") < 0,
+    };
+    // Recovery: the next good sample clears the marker automatically.
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      hwMetrics("alpha", false));
+    fireTick(); await drain();
+    isoOut.recovered = {
+      marker_cleared:
+        elements["detail"].innerHTML.indexOf("data-render-failed") < 0,
+      meta: elements["meta"].textContent,
+    };
+  } else if (scenario === "admin-poll-kinds") {
+    kindsOut = {
+      meta: elements["meta"].textContent,
+      banner: { class: elements["banner"].className,
+                text: elements["banner"].textContent },
+      console_errors: consoleErrors.slice(),
+    };
+    // Recovery: one good tick clears the classification.
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      metricsWith("alpha"));
+    fireTick(); await drain();
+    kindsOut.recovered_meta = elements["meta"].textContent;
+    kindsOut.recovered_banner_class = elements["banner"].className;
+  } else if (scenario === "admin-nav-restore" || scenario === "admin-nav-removed"
+             || scenario === "admin-nav-replaced" || scenario === "admin-nav-offline") {
+    // The page's own first tick already rendered (and restored) during the
+    // initial drain above; read the restored state.
+    navOut = navRestoreSnapshot();
+  } else if (scenario === "admin-nav-replaced-live") {
+    // Live replacement during polling (no seed): select alpha at its
+    // original revision, prove a same-revision tick keeps the selection,
+    // then swap the fleet entry to a different revision under the SAME
+    // opaque label and re-poll — the revision token must drop the selection
+    // back to Overview and clear the saved state.
+    clickDetails();
+    await drain();
+    const afterSelect = navRestoreSnapshot();
+    fireTick(); await drain();                    // same origin: selection kept
+    const afterSameOrigin = navRestoreSnapshot();
+    plan = adminPlan(CFG_OK,
+                     serversWith("alpha", MODELS, "http://alpha.example:9999"),
+                     metricsWith("alpha"));
+    fireTick(); await drain();                    // replaced: selection dropped
+    const afterReplaced = navRestoreSnapshot();
+    navOut = { after_select: afterSelect,
+               after_same_origin_tick: afterSameOrigin,
+               after_replaced_tick: afterReplaced };
+  } else if (scenario === "admin-nav-transient") {
+    // The seeded selection must survive the failed first poll (kept, not
+    // cleared), then restore on the retry tick.
+    const before = sessionStorageStub.dump();
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha"));
+    fireTick(); await drain();
+    navOut = { seed_kept_after_failed_poll: before, recovered: navRestoreSnapshot() };
+  } else if (scenario === "admin-nav-expired") {
+    // A confirmed session expiry (401 on every endpoint) clears the saved
+    // navigation state and redirects to the unlock page.
+    navOut = {
+      session_storage: sessionStorageStub.dump(),
+      redirects: redirects.slice(),
+      console_errors: consoleErrors.slice(),
+    };
+  } else if (scenario === "admin-nav-persist") {
+    // No seed: drive the real interactions and prove each one persists.
+    const steps = {};
+    clickDetails();
+    await drain();
+    steps.after_details = sessionStorageStub.dump();
+    clickTab("settings");
+    await drain();
+    steps.after_tab = sessionStorageStub.dump();
+    // Open the disclosures exactly like a user click: the browser fires
+    // "toggle" when <details> opens.
+    const detail = elements["detail"];
+    const diags = detail.querySelectorAll("details.diag");
+    for (let i = 0; i < diags.length; i++) {
+      diags[i].open = true;
+      diags[i].dispatch("toggle", {});
+    }
+    const rates = elements["metrics"].querySelector("details.fleet-rates");
+    if (rates) { rates.open = true; rates.dispatch("toggle", {}); }
+    steps.after_disclosures = sessionStorageStub.dump();
+    clickOverview();
+    await drain();
+    steps.after_overview = sessionStorageStub.dump();
+    // Sign out clears the tab's navigation state.
+    const signOut = documentStub.querySelector('.session a[href="/admin/logout"]');
+    if (signOut) { signOut.dispatch("click", { target: signOut }); }
+    steps.after_signout = sessionStorageStub.dump();
+    navOut = { steps: steps, console_errors: consoleErrors.slice() };
+  }
+
+  const out = snapshot();
+  if (pre !== null) { out.pre = pre; }
+  if (quotedName !== null) { out.queried = quotedName; }
+  if (silentOut !== null) { out.silent = silentOut; }
+  if (isoOut !== null) { out.iso = isoOut; }
+  if (kindsOut !== null) { out.kinds = kindsOut; }
+  if (readOut !== null) { out.reading = readOut; }
+  if (parityOut !== null) { out.parity = parityOut; }
+  if (reqOut !== null) { out.req = reqOut; }
+  if (navOut !== null) { out.nav = navOut; }
+  process.stdout.write(JSON.stringify(out));
+})().catch((err) => {
+  console.error(String(err && err.stack || err));
+  process.exitCode = 1;
+});

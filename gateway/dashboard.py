@@ -1,17 +1,122 @@
-"""Embedded admin dashboard: one HTML page, no external assets or scripts.
+"""Embedded dashboards: HTML pages, no external assets or scripts.
 
-Served on the private listener behind the owner key at ``GET /admin``. It
-polls the admin endpoints every two seconds and renders:
+Private listener (``GET /admin``, behind the owner key) — polls the admin
+endpoints every second (M09: one shared upstream monitoring sample per worker
+per second) and renders the P1.5 monitor layout (MONITOR-REQUIREMENTS.md
+L01–L08, M01–M10) against the native Strata Monitor as the visual and
+calculation reference:
 
-- the configuration banner (Valid / Invalid / Reloading) with human-readable
-  validation errors, JSON property paths and line/column numbers, plus the
-  "Restart required" fields. The banner persists until a successful reload
-  clears it automatically.
-- server states, registered models and active stream count.
+- L01: gateway title, session indicator and Sign out; a full-width
+  configuration banner that distinguishes configuration validity, last
+  reload, dashboard refresh and worker sample time (a valid configuration
+  never implies fresh telemetry).
+- L02/M01: one equal-width card per worker (name and phase at top, model
+  below, prominent current tok/s next to Details, then health and model
+  count); the chosen card is marked Selected; an idle worker shows no current
+  generation rate. The active gateway stream count and a collapsed Fleet
+  rates overview sit beneath the cards.
+- L03: the selected worker and its sample timestamp on the left, Monitor /
+  About / Settings / Overview controls on the right, and a retained-request
+  checkbox underneath. Monitor is the default tab; Overview clears the
+  selection and detail pane; each worker's unsaved settings edits survive
+  switching away and back. P1.5 navigation state (owner directive, 20
+  December): the selected server (stable opaque label + opaque worker
+  revision token — never the raw origin), the active tab and the
+  Request-diagnostics / Sample-History / Fleet-rates disclosures persist across refreshes and hard reloads via this tab's
+  sessionStorage — per-tab independent, restored before the first render, and
+  cleared on removal/replacement, logout and confirmed session expiry; only
+  navigation state is stored (no keys, raw origins, telemetry or unsaved
+  settings).
+- L04/M02: a full-width Model state card with six labeled color indicators
+  (Idle and Unloaded neutral, Reading blue, Generating green, Queued amber,
+  Error red), phase text, a right-aligned queue count and a horizontal
+  progress bar; queue depth is distinguished from active work; unknown totals
+  show indeterminate progress; no private reasoning text is shown.
+- L05/M03: metric cards (Model, Speed, GPU load, VRAM, GPU temperature, Power,
+  then CPU, System RAM, Disk read, PCIe receive) with real history sparklines,
+  units, session averages, min/max for the displayed window and explicit
+  unavailable states; zero is a valid reading; missing samples make gaps in
+  the traces.
+- L06/M04–M05: an open-bottom segmented context gauge (cached mint, reading
+  dark green, answer blue, free charcoal) with a centered percent and
+  used/capacity, experts/RAM/temperature bars beneath it, and the recent
+  requests table (newest first, sticky header, default 12 rows, expansion to
+  the retained window, scroll and focus preserved through refresh).
+- L07/M07: Conversation cache and Session totals summary cards with collapsed
+  Request diagnostics and Sample history beneath; expansion survives polling.
+- L08/M10: dark responsive layout, reading-order reflow, no page-wide
+  horizontal scrolling, keyboard-accessible controls, labels readable without
+  color.
 
-Public listeners expose no dashboard route, and the page never shows API
-keys, the raw configuration or backend addresses beyond what the owner-keyed
-admin endpoints already return.
+M06 About shows engine version, model, context, KV cache and residency,
+experts, speculation, vision, GPU, CPU, RAM and copyable gateway connection
+details that use the gateway's routable model ID and external URL. M07/M08
+Settings separate shared defaults (subsequent requests) from persisted
+configuration (next model start), distinguish unavailable/read-only/inherited
+values, confirm before writing, reject stale revisions and never restart a
+model as part of a save (worker_settings.py).
+
+Public listener (``GET /dashboard`` and ``GET /``) — the anonymous read-only
+page: it polls the sanitized ``/public/overview`` snapshot and shows server
+health, model ids and rates only. No keys, addresses, versions or prompts,
+and no credentials are ever required.
+
+Single-port mode (P1.7): with ``public_read_only_port`` omitted there is one
+listener. ``GET /dashboard`` (and ``/``) is the same endpoint for everyone —
+anonymous clients get the public page above (with an unlock link), and
+authenticated clients (bearer or a valid session) get the full admin
+dashboard. The choice is made server-side per request; the pages carry
+``{{MODE_NOTE}}`` / ``{{HEADER}}`` / ``{{PAGE_TITLE}}`` slots filled by
+gateway.app (the page title comes from the ``pageTitle`` config field).
+
+Authentication (P0.3): the private page itself carries no credentials. A
+browser that reaches the private listener without a session is shown the
+unlock page (``/admin/unlock``); submitting the owner key starts a
+server-side session behind an HttpOnly cookie — the key never reaches browser
+storage. Sessions expire (12 h), can be signed out via the "Sign out" link,
+and are bound to the key they were created with. API clients keep using the
+bearer header. Public listeners never expose an unlock or admin route, and
+the pages never show API keys or the raw configuration.
+"""
+
+UNLOCK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{PAGE_TITLE}} &mdash; unlock</title>
+<style>
+  body { font-family: Consolas, Cascadia Mono, monospace; background: #14161a;
+         color: #d7dae0; margin: 4rem auto; max-width: 26rem; padding: 0 1rem; }
+  h1 { font-size: 1.15rem; margin-bottom: 0.2rem; }
+  .muted { color: #8a919e; font-size: 0.85rem; }
+  .error { background: #2d1517; border: 1px solid #c62828; border-radius: 4px;
+           padding: 0.5rem 0.8rem; margin: 1rem 0; font-size: 0.85rem;
+           color: #ef9a9a; }
+  input { width: 100%; padding: 0.55rem; margin: 1rem 0; background: #1d2026;
+          color: #d7dae0; border: 1px solid #2a2e36; border-radius: 4px;
+          font-family: inherit; box-sizing: border-box; }
+  input:focus { outline: 1px solid #8ab4f8; }
+  button { padding: 0.5rem 1.4rem; background: #1d2026; color: #d7dae0;
+           border: 1px solid #2a2e36; border-radius: 4px; cursor: pointer;
+           font-family: inherit; }
+  button:hover { border-color: #8a919e; }
+  footer { margin-top: 1.4rem; }
+</style>
+</head>
+<body>
+<h1>{{PAGE_TITLE}}</h1>
+<div class="muted">Private admin listener &mdash; enter the owner key from gateway.json.</div>
+{{ERROR}}
+<form method="post" action="/admin/unlock">
+  <input type="password" name="api_key" placeholder="Owner key" autofocus required>
+  <button type="submit">Unlock</button>
+</form>
+<footer class="muted">The key is validated once and kept in an HttpOnly session
+cookie &mdash; never in browser storage. API clients keep using the bearer
+header. Sessions expire after 12 hours.</footer>
+</body>
+</html>
 """
 
 DASHBOARD_HTML = """<!doctype html>
@@ -19,54 +124,493 @@ DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata Gateway</title>
+<title>{{PAGE_TITLE}}</title>
 <style>
-  body { font-family: Consolas, Cascadia Mono, monospace; background: #14161a;
-         color: #d7dae0; margin: 2rem; }
-  h1 { font-size: 1.15rem; margin-bottom: 0.2rem; }
-  .muted { color: #8a919e; font-size: 0.85rem; }
-  .banner { padding: 0.6rem 1rem; border-radius: 4px; margin: 1rem 0;
-            white-space: pre-wrap; font-size: 0.9rem; }
-  .valid { background: #12291a; border: 1px solid #2e7d32; }
-  .invalid { background: #2d1517; border: 1px solid #c62828; }
-  .reloading { background: #2d2a12; border: 1px solid #f9a825; }
-  section { margin-top: 1.2rem; }
-  table { border-collapse: collapse; width: 100%; margin-top: 0.4rem; }
-  th, td { text-align: left; padding: 0.25rem 0.6rem; border-bottom: 1px solid #2a2e36;
+  :root {
+    --bg: #14161a; --surface: #1a1e24; --surface-2: #22262d; --line: #2a2e36;
+    --line-soft: #22262d; --ink: #e8eaee; --muted: #8a919e;
+    --mint: #34d399; --mint-dark: #1f7a5a; --blue: #3aa9ff; --amber: #f5b53d;
+    --red: #ff5a6e; --charcoal: #3a4048;
+    /* P1.5 follow-up: readable sans-serif for general UI, monospace reserved
+       for identifiers and technical values (native Strata's type hierarchy). */
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+            Arial, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", Consolas, "Courier New",
+                 monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
+  body { font-family: var(--font); background: var(--bg);
+         color: var(--ink); margin: 0; padding: 1rem clamp(12px, 2vw, 24px);
+         font-size: 14px; }
+  /* P1.5 bounded layout (owner directive, 20 Dec): native Strata's
+     .monitor/.about container — fluid up to 1920 CSS px and centred.
+     Beyond the maximum the extra viewport space becomes outer margin,
+     never stretched portlets. */
+  main { max-width: min(100%, 1920px); margin: 0 auto; }
+  a { color: var(--blue); }
+  .muted { color: var(--muted); font-size: 0.85rem; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+  /* L01 header + banner */
+  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: baseline;
+            border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
+  .topbar h1 { font-size: 1.2rem; margin: 0; }
+  .session { color: var(--muted); font-size: 0.85rem; }
+  .banner { padding: 0.6rem 1rem; border-radius: 6px; margin: 0.9rem 0 0.4rem;
+            white-space: pre-wrap; font-size: 0.9rem; border: 1px solid transparent; }
+  .valid { background: #12291a; border-color: #2e7d32; }
+  .invalid { background: #2d1517; border-color: #c62828; }
+  .reloading { background: #2d2a12; border-color: #f9a825; }
+  .metabar { margin: 0.2rem 0 1rem; }
+
+  /* cards — native Strata proportions: roomy padding, 10px radius, dark
+     theme preserved. */
+  .card { background: var(--surface); border: 1px solid var(--line);
+          border-radius: 10px; padding: 0.8rem 1rem; min-width: 0; }
+  .card-title { font-weight: 700; font-size: 0.95rem; margin-bottom: 0.5rem; }
+
+  /* L02 worker cards — responsive auto-fit (owner directive): the column
+     count follows the available width; each card keeps its own maximum so a
+     single worker never stretches across the bounded container. */
+  .cards { display: grid;
+           grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+           gap: 0.8rem; }
+  .worker-card { position: relative; cursor: default; max-width: 760px; }
+  .worker-card.selected { border-color: var(--mint);
+                          box-shadow: 0 0 0 1px var(--mint); }
+  .wc-selected { position: absolute; top: 0.5rem; right: 0.7rem; color: var(--mint);
+                 font-size: 0.72rem; font-weight: 700; }
+  .wc-top { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.3rem; }
+  .wc-name { font-weight: 700; }
+  .wc-model { color: var(--muted); font-size: 0.82rem; margin-bottom: 0.5rem;
+              word-break: break-all; }
+  .wc-rate-row { display: flex; align-items: center; justify-content: space-between;
+                 gap: 0.6rem; margin-bottom: 0.5rem; }
+  .wc-rate { font-size: 1.35rem; font-weight: 700; color: var(--ink); }
+  .wc-rate.none { color: var(--muted); font-size: 1rem; }
+  .wc-meta { color: var(--muted); font-size: 0.8rem; }
+  .fleet-line { margin: 0.8rem 0 0.3rem; color: var(--muted); font-size: 0.85rem; }
+  details.fleet-rates { margin-top: 0.4rem; }
+  details summary { cursor: pointer; color: var(--blue); font-size: 0.85rem;
+                    padding: 0.3rem 0; }
+
+  /* tables */
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 0.3rem 0.6rem; border-bottom: 1px solid var(--line);
            font-size: 0.85rem; }
+  th { color: var(--muted); font-weight: 600; }
+  .table-wrap { overflow-x: auto; }
+
+  /* L03 detail head + tabs */
+  .detail-head { display: flex; flex-wrap: wrap; gap: 0.6rem 1rem;
+                 align-items: center; justify-content: space-between;
+                 background: var(--surface); border: 1px solid var(--line);
+                 border-radius: 10px; padding: 0.7rem 1rem; margin: 1rem 0 0.5rem; }
+  .detail-who { font-size: 0.95rem; }
+  .detail-tabs { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+  .tab { padding: 0.35rem 0.9rem; background: var(--surface-2); color: var(--ink);
+         border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+         font-family: inherit; font-size: 0.85rem; }
+  .tab:hover { border-color: var(--muted); }
+  .tab.active { border-color: var(--mint); color: var(--mint); }
+  .tab:focus-visible, button:focus-visible, input:focus-visible,
+  summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .retain-line { display: flex; align-items: center; gap: 0.4rem; margin: 0.3rem 0 0.8rem;
+                 color: var(--muted); font-size: 0.85rem; }
+  button { padding: 0.2rem 0.7rem; background: var(--surface-2); color: var(--ink);
+           border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+           font-family: inherit; font-size: 0.82rem; }
+  button:hover { border-color: var(--muted); }
+
+  /* L04/M02 model state */
+  .state-card { margin-bottom: 0.9rem; }
+  .state-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.6rem; }
+  .st-badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+              border-radius: 999px; font-size: 0.78rem; opacity: 0.38;
+              border: 1px solid var(--line); }
+  .st-badge.on { opacity: 1; }
+  .st-badge .dot { width: 7px; height: 7px; border-radius: 50%;
+                   background: currentColor; display: inline-block; }
+  .st-badge--neutral { color: var(--muted); }
+  .st-badge--info { color: var(--blue); }
+  .st-badge--mint { color: var(--mint); }
+  .st-badge--warn { color: var(--amber); }
+  .st-badge--danger { color: var(--red); }
+  .state-row { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; align-items: baseline; }
+  .state-label { font-weight: 700; }
+  .state-detail { color: var(--muted); font-size: 0.85rem; }
+  .queue-count { margin-left: auto; text-align: right; font-size: 0.85rem;
+                 color: var(--muted); }
+  .st-progress { height: 8px; border-radius: 999px; background: var(--surface-2);
+                border: 1px solid var(--line-soft); overflow: hidden; margin-top: 0.5rem; }
+  .st-progress__bar { height: 100%; border-radius: inherit; background: var(--mint);
+                      transition: width 400ms ease; }
+  .st-progress[data-tone="info"] .st-progress__bar { background: var(--blue); }
+  .st-progress[data-tone="warn"] .st-progress__bar { background: var(--amber); }
+  .st-progress[data-tone="danger"] .st-progress__bar { background: var(--red); }
+  .st-progress.indeterminate .st-progress__bar { width: 35%;
+      animation: indet 1.4s ease-in-out infinite; background: var(--muted); }
+  @keyframes indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+
+  /* L05/M03 metric cards — native Strata's .metrics grid (owner directive):
+     auto-fit with a 280px mobile-safe floor, so the column count is chosen by
+     the available width (six columns at the 1920px bound), incomplete rows
+     align with the preceding ones, and no portlet stretches past its track.
+     Prominent tabular values, units adjacent to their values and hidden when
+     the value is missing; one en dash for every missing metric. */
+  .metrics { display: grid;
+             grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+             gap: 0.8rem; margin-bottom: 0.9rem; }
+  .metric-card { display: flex; flex-direction: column; gap: 0.35rem;
+                 min-width: 0; }
+  .metric-label { display: flex; align-items: center; gap: 8px;
+                  color: var(--muted); font-size: 0.8rem; font-weight: 500;
+                  min-width: 0; }
+  .st-icon { width: 16px; height: 16px; flex: none; color: inherit; }
+  .metric-value { font-size: 1.45rem; font-weight: 800; color: var(--ink);
+                  font-variant-numeric: tabular-nums; line-height: 1.15;
+                  letter-spacing: -0.01em; white-space: nowrap; overflow: hidden;
+                  text-overflow: ellipsis; }
+  .metric-value small { font-size: 0.8rem; font-weight: 500; color: var(--muted);
+                        margin-left: 4px; }
+  .metric-value .none { color: var(--muted); }
+  .metric-sub { color: var(--muted); font-size: 0.76rem; min-height: 1em;
+                font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  /* Model portlet: the name stays on one line (tooltip carries the full
+     name); native-style facts grid, labels left and values right. */
+  .model-name { font-family: var(--font-mono); font-size: 0.95rem;
+                font-weight: 700; }
+  .model-facts { display: grid; gap: 3px; margin-top: 0.35rem;
+                 font-size: 0.76rem; }
+  .mf-row { display: flex; justify-content: space-between; gap: 0.8rem; }
+  .mf-k { color: var(--muted); }
+  .mf-v { text-align: right; font-variant-numeric: tabular-nums; }
+  .model-nofacts { color: var(--muted); font-size: 0.76rem; margin-top: 0.35rem; }
+  .spark-wrap { margin-top: 0.3rem; }
+  .spark { display: block; width: 100%; height: 32px; }
+  .spark--mint { color: var(--mint); }
+  .spark--blue { color: var(--blue); }
+  .spark--amber { color: var(--amber); }
+  .spark--danger { color: var(--red); }
+  /* Speed portlet: Decode left, Prefill right (native Strata layout);
+     min/max belong under their own number. */
+  .speed-row { display: flex; justify-content: space-between; gap: 12px; }
+  .speed-row > div { display: flex; flex-direction: column; gap: 4px;
+                     min-width: 0; }
+  .speed-row > div:last-child { text-align: right; }
+  .speed-row .metric-value { font-size: clamp(20px, 2.2vw, 1.75rem); }
+  .speed-range { color: var(--muted); font-size: 0.7rem; margin-top: -2px;
+                min-height: 1em; }
+
+  /* L06 context gauge + requests */
+  .ctx-row { display: grid; grid-template-columns: minmax(230px, 28%) minmax(0, 1fr);
+             gap: 0.8rem; margin-bottom: 0.9rem; align-items: start; }
+  .ctx-card { text-align: center; }
+  .ctx-gauge { position: relative; width: 150px; margin: 0.3rem auto; }
+  .ctx-gauge svg { width: 100%; height: auto; display: block; }
+  .ctx-label { position: absolute; inset: 0; display: flex; flex-direction: column;
+               align-items: center; justify-content: center; pointer-events: none; }
+  .ctx-pct { font-size: 1.3rem; font-weight: 700; }
+  .ctx-pct.warn { color: var(--amber); }
+  .ctx-pct.danger { color: var(--red); }
+  .ctx-sub { color: var(--muted); font-size: 0.75rem; }
+  .ctx-legend { display: flex; flex-wrap: wrap; gap: 0.4rem 0.8rem; justify-content: center;
+                margin-top: 0.5rem; font-size: 0.75rem; color: var(--muted); }
+  .ctx-legend .sw { display: inline-block; width: 10px; height: 10px;
+                    border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .sw--mint { background: var(--mint); }
+  .sw--darkgreen { background: var(--mint-dark); }
+  .sw--blue { background: var(--blue); }
+  .sw--charcoal { background: var(--charcoal); }
+  .ctx-legend .is-now { color: var(--ink); font-weight: 700; }
+  .ctx-overflow { color: var(--red); font-size: 0.78rem; margin-top: 0.4rem; }
+  .ctx-bars { margin-top: 0.7rem; text-align: left; }
+  .ctx-bar { margin-bottom: 0.5rem; }
+  .ctx-bar .bar-label { display: flex; justify-content: space-between;
+                        font-size: 0.75rem; color: var(--muted); margin-bottom: 2px; }
+  .bar-track { height: 7px; border-radius: 999px; background: var(--surface-2);
+               border: 1px solid var(--line-soft); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: inherit; background: var(--mint); }
+  .bar-fill[data-tone="danger"] { background: var(--red); }
+  .bar-fill[data-tone="warn"] { background: var(--amber); }
+
+  .req-card { min-width: 0; }
+  .req-scroll { max-height: 23rem; overflow-y: auto; overflow-x: auto;
+                border: 1px solid var(--line-soft); border-radius: 6px; }
+  .req-table thead th { position: sticky; top: 0; background: var(--surface);
+                        z-index: 1; }
+  .req-foot { display: flex; justify-content: space-between; align-items: center;
+              gap: 0.6rem; margin-top: 0.5rem; }
+  .empty { padding: 0.8rem 0.2rem; }
+  /* P1.5 status parity (owner directive): native Strata's rounded status
+     badges (components.css .st-badge) — Done and Max tokens neutral, Stopped,
+     Closed and Timeout warning, Error error, each with the small coloured
+     dot. Tints and text tones are the native dark-theme tokens verbatim. */
+  .req-status { display: inline-flex; align-items: center; gap: 6px;
+                height: 24px; padding: 0 10px; border-radius: 999px;
+                font-size: 0.72rem; font-weight: 700; white-space: nowrap;
+                background: var(--surface-2); color: var(--muted);
+                border: 1px solid var(--line); }
+  .req-status::before { content: ""; width: 6px; height: 6px;
+                        border-radius: 50%; background: currentColor; }
+  .req-status--warn { background: rgba(245, 181, 61, 0.12); color: #f8c96a;
+                      border-color: transparent; }
+  .req-status--danger { background: rgba(255, 90, 110, 0.12); color: #ff8a98;
+                        border-color: transparent; }
+  /* Timestamps and AM/PM stay on one line; headings stay on one line too. */
+  .req-table th { white-space: nowrap; }
+  .req-table td:first-child { white-space: nowrap; }
+
+  /* L07 summaries */
+  .summary-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem;
+                 margin-bottom: 0.9rem; }
+  .summary-card dl { margin: 0; display: grid; grid-template-columns: auto 1fr;
+                     gap: 0.25rem 0.8rem; font-size: 0.83rem; }
+  .summary-card dt { color: var(--muted); }
+  .summary-card dd { margin: 0; font-variant-numeric: tabular-nums; }
+  details.diag { margin-bottom: 0.5rem; }
+  details.diag .inner { padding: 0.5rem 0.2rem; }
+
+  /* M07 settings */
+  .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; }
+  .settings-group { min-width: 0; }
+  .settings-note { font-size: 0.78rem; margin-bottom: 0.6rem; }
+  .field-row { display: grid; grid-template-columns: minmax(9rem, 1fr) minmax(6rem, 1fr) auto;
+               gap: 0.4rem 0.6rem; align-items: center; margin-bottom: 0.5rem; }
+  .field-row label { font-size: 0.82rem; }
+  .field-row .help { grid-column: 1 / -1; color: var(--muted); font-size: 0.72rem;
+                     margin-top: -0.2rem; }
+  .field-row input, .field-row select { width: 100%; padding: 0.3rem 0.5rem;
+      background: var(--surface-2); color: var(--ink); border: 1px solid var(--line);
+      border-radius: 5px; font-family: inherit; font-size: 0.82rem; }
+  .field-row input[readonly] { color: var(--muted); }
+  .inherit-tag { color: var(--muted); font-size: 0.72rem; }
+  .settings-foot { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.7rem;
+                   align-items: center; }
+  .confirm-panel { border: 1px solid var(--amber); border-radius: 8px;
+                   padding: 0.6rem 0.8rem; margin-top: 0.6rem; font-size: 0.82rem; }
+  .confirm-panel table { margin: 0.4rem 0; }
+  .msg { font-size: 0.8rem; margin-top: 0.5rem; }
+  .msg.ok { color: var(--mint); }
+  .msg.err { color: var(--red); }
+
+  /* L08 responsive reflow (reading order preserved by DOM order). The metric
+     and worker grids are auto-fit (owner directive): the column count follows
+     the width, so 50% browser zoom or a 390px phone reflows without forcing
+     a fixed column count or shrinking typography. Only the proportional
+     splits — context gauge beside the request table, the two summary cards
+     and the settings groups — need an explicit narrow-screen collapse. */
+  @media (max-width: 800px) {
+    .ctx-row { grid-template-columns: minmax(0, 1fr); }
+    .summary-row { grid-template-columns: minmax(0, 1fr); }
+    .settings-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 560px) {
+    .detail-head { flex-direction: column; align-items: stretch; }
+  }
 </style>
 </head>
 <body>
-<h1>Strata Gateway</h1>
-<div class="muted">Private admin listener &mdash; owner key required.</div>
-<div id="banner" class="banner reloading">Loading&hellip;</div>
-<section><div class="muted" id="meta"></div><div id="servers"></div></section>
-<section><div class="muted">Metrics</div><div id="metrics"></div></section>
+<main>
+  <header class="topbar">
+    <h1>{{PAGE_TITLE}}</h1>
+    <div class="session">{{MODE_NOTE}} &mdash; signed in via session cookie.
+      <a href="/admin/logout">Sign out</a></div>
+  </header>
+  <div id="banner" class="banner reloading">Loading&hellip;</div>
+  <div class="metabar"><span id="meta" class="muted"></span></div>
+  <section id="fleet" aria-label="Fleet overview">
+    <div id="servers"></div>
+    <div id="metrics"></div>
+  </section>
+  <section id="detail-section" aria-label="Selected worker">
+    <div id="detail"></div>
+  </section>
+</main>
 <script>
 (function () {
   "use strict";
-  var KEY_NAME = "strata-gateway-key";
-
+  // ---- escaping ---------------------------------------------------------
   function esc(value) {
     return String(value === null || value === undefined ? "" : value)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   }
 
-  function fetchJson(url) {
-    var key = "";
-    try { key = sessionStorage.getItem(KEY_NAME) || ""; } catch (e) {}
-    return fetch(url, { headers: { "Authorization": "Bearer " + key } })
-      .then(function (resp) {
-        if (resp.status === 401) {
-          var entered = window.prompt("Gateway API key:");
-          if (entered !== null) {
-            try { sessionStorage.setItem(KEY_NAME, entered); } catch (e) {}
-          }
-          throw new Error("unauthorized");
+  // P1.16: attribute-context escaping for data-server values. A server name
+  // may contain quotes, ampersands or angle brackets; escaping here keeps the
+  // rendered markup valid for any name (regression-tested).
+  function attr(value) {
+    return esc(value).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  // ---- formatting -------------------------------------------------------
+  // P1.5 follow-up: every missing metric value renders as a single en dash
+  // (U+2013), matching native Strata; a valid zero keeps its value and its
+  // unit. Units are hidden whenever their value is missing. fnum is the
+  // native formatter: locale thousands grouping at the requested precision.
+  var DASH = "\u2013";
+
+  function num(value, digits) {
+    return (value === null || value === undefined)
+      ? "N/A" : Number(value).toFixed(digits);
+  }
+
+  function fnum(value, digits) {
+    if (value === null || value === undefined || !isFinite(value)) { return DASH; }
+    var d = digits === undefined ? 0 : digits;
+    return Number(value).toLocaleString(undefined,
+      { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+
+  function fmt(value, digits) {
+    if (value === null || value === undefined || !isFinite(value)) { return null; }
+    return Number(value).toFixed(digits === undefined ? 0 : digits);
+  }
+
+  function kfmt(n) {
+    if (n === null || n === undefined || !isFinite(n)) { return DASH; }
+    if (n >= 1000) { return fnum(n / 1000, n >= 10000 ? 0 : 1) + "k"; }
+    return fnum(n, 0);
+  }
+
+  // Native Strata's ctxfmt: an exact 1024 multiple renders as "256K".
+  function ctxfmt(n) {
+    if (n === null || n === undefined || !isFinite(n) || !n) { return kfmt(n); }
+    return n % 1024 === 0 ? fnum(n / 1024) + "K" : kfmt(n);
+  }
+
+  function gb(bytes, digits) {
+    if (bytes === null || bytes === undefined || !isFinite(bytes)) { return null; }
+    return (bytes / 1073741824).toFixed(digits === undefined ? 1 : digits);
+  }
+
+  // The same binary-GB basis (1024^3, as Windows shows it) as a number, so
+  // callers format it with fnum and keep the raw byte measurement for
+  // ratios and sparkline maxima (P1.5 review: VRAM and RAM displayed raw
+  // bytes with a GB suffix — 22,655,533,056.0 GB instead of 21.1 GB).
+  function gbNum(bytes) {
+    if (bytes === null || bytes === undefined || !isFinite(bytes)) { return null; }
+    return bytes / 1073741824;
+  }
+
+  // ---- silent-update primitives (P1.5 follow-up) -------------------------
+  // Routine polling never rebuilds a mounted section. It patches text,
+  // classes, attributes and chart paths in place through these guarded
+  // setters, so DOM identity, input focus, caret position, text selection,
+  // scroll offsets, expanded sections and unsaved drafts all survive
+  // untouched. Listeners are attached once to stable containers (wireEvents)
+  // and never re-registered.
+  function $(id) { return document.getElementById(id); }
+
+  function setText(el, text) {
+    if (el && el.textContent !== text) { el.textContent = text; }
+  }
+
+  function setHTML(el, html) {
+    if (el && el.innerHTML !== html) { el.innerHTML = html; }
+  }
+
+  function setAttr(el, name, value) {
+    if (!el) { return; }
+    if (value === null || value === undefined) {
+      if (el.removeAttribute && el.hasAttribute(name)) { el.removeAttribute(name); }
+      return;
+    }
+    if (el.getAttribute(name) !== value) { el.setAttribute(name, value); }
+  }
+
+  // SVG elements expose a getter-only className in real browsers, so the
+  // class always changes through the attribute — which reflects className
+  // in both element namespaces (P1.5 review: direct assignment threw).
+  function setCls(el, cls) {
+    if (!el) { return; }
+    if (el.getAttribute) {
+      if (el.getAttribute("class") !== cls) { el.setAttribute("class", cls); }
+      return;
+    }
+    if (el.className !== cls) { el.className = cls; }
+  }
+
+  function setHidden(el, hidden) {
+    if (el && !!el.hidden !== !!hidden) { el.hidden = !!hidden; }
+  }
+
+  function setWidth(el, pct) {
+    if (!el || !el.style) { return; }
+    var w = pct === null || pct === undefined
+      ? "0%" : Math.max(0, Math.min(100, pct)).toFixed(1) + "%";
+    if (el.style.width !== w) { el.style.width = w; }
+  }
+
+  // P1.5 review: per-component failure isolation. Every independent
+  // component update runs under this guard: one failure is recorded, marked
+  // on its own card (tooltip + data attribute) and logged once per distinct
+  // error. It never interrupts sibling components, never replaces the last
+  // valid value, and never masquerades as a failed poll. The next successful
+  // update clears the marker automatically.
+  var componentFail = Object.create(null);   // component -> current error
+  var componentLogged = Object.create(null); // component -> logged message
+
+  function guard(name, marker, fn) {
+    try {
+      fn();
+      if (componentFail[name] !== undefined) {
+        delete componentFail[name];
+        if (marker) {
+          setAttr(marker, "data-render-failed", null);
+          setAttr(marker, "title", null);
         }
-        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
-        return resp.json();
-      });
+      }
+    } catch (err) {
+      var msg = (err && err.message) || String(err);
+      componentFail[name] = msg;
+      if (componentLogged[name] !== msg) {
+        componentLogged[name] = msg;
+        if (typeof console !== "undefined" && console.error) {
+          console.error("dashboard: '" + name + "' render failed: " + msg);
+        }
+      }
+      if (marker) {
+        setAttr(marker, "data-render-failed", name);
+        setAttr(marker, "title", "Render failed - showing the last good value");
+      }
+    }
+  }
+
+  function failedComponents() {
+    var out = [];
+    for (var key in componentFail) { out.push(key); }
+    return out;
+  }
+
+  // Inline metric icons (no external assets): small stroke glyphs beside the
+  // native Strata portlet labels.
+  var ICONS = {
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v4h1"/>',
+    gauge: '<path d="M4 14a8 8 0 1 1 16 0"/><path d="M12 14l4-4"/>',
+    gpu: '<rect x="5" y="7" width="14" height="10" rx="2"/>'
+      + '<path d="M9 7V4M15 7V4M8 17v3M16 17v3"/>',
+    layers: '<path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="M3 13l9 5 9-5"/>',
+    thermo: '<path d="M10 5a2 2 0 0 1 4 0v9a4 4 0 1 1-4 0z"/>'
+      + '<path d="M12 9v6"/>',
+    bolt: '<path d="M13 2 4 14h6l-1 8 9-12h-6z"/>',
+    link: '<path d="M9 15l6-6"/><path d="M7 12l-2 2a3 3 0 1 0 4 4l2-2"/>'
+      + '<path d="M17 12l2-2a3 3 0 1 0-4-4l-2 2"/>',
+    cpu: '<rect x="7" y="7" width="10" height="10" rx="1"/>'
+      + '<path d="M10 2v3M14 2v3M10 19v3M14 19v3M2 10h3M2 14h3'
+      + 'M19 10h3M19 14h3"/>',
+    disk: '<rect x="3" y="5" width="18" height="14" rx="2"/>'
+      + '<circle cx="12" cy="12" r="4"/><path d="M12 12h.01"/>',
+    memory: '<rect x="4" y="8" width="16" height="8" rx="1"/>'
+      + '<path d="M8 16v3M12 16v3M16 16v3"/>'
+  };
+
+  function icon(name) {
+    return '<svg class="st-icon" viewBox="0 0 24 24" fill="none" '
+      + 'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
+      + 'stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || "")
+      + "</svg>";
   }
 
   function stamp(seconds) {
@@ -74,6 +618,54 @@ DASHBOARD_HTML = """<!doctype html>
     return new Date(seconds * 1000).toLocaleString();
   }
 
+  function clock(seconds) {
+    if (!seconds) { return "\u2013"; }
+    return new Date(seconds * 1000).toLocaleTimeString();
+  }
+
+  function ago(seconds) {
+    if (!seconds) { return "never"; }
+    var s = Math.max(0, Math.round(Date.now() / 1000 - seconds));
+    if (s < 60) { return s + "s ago"; }
+    if (s < 3600) { return Math.floor(s / 60) + "m ago"; }
+    return Math.floor(s / 3600) + "h ago";
+  }
+
+  function cap(text) {
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+  }
+  // No credentials in browser storage: the HttpOnly session cookie rides
+  // along automatically. A 401 means the session expired (or the owner key
+  // was rotated, revoking this session) — go back to the unlock page.
+  function fetchJson(url) {
+    return fetch(url, { credentials: "same-origin" })
+      .then(function (resp) {
+        if (resp.status === 401) {
+          window.location.replace("/admin/unlock");
+          throw new Error("unauthorized");
+        }
+        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
+        return resp.json();
+      });
+  }
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(function (resp) {
+      if (resp.status === 401) {
+        window.location.replace("/admin/unlock");
+        throw new Error("unauthorized");
+      }
+      return resp.json().catch(function () { return {}; });
+    });
+  }
+
+  // L01: the configuration banner. It reports configuration validity and the
+  // last reload only — dashboard refresh and worker sample time live on the
+  // meta line, so a valid configuration never implies fresh telemetry.
   function renderConfig(cfg) {
     var banner = document.getElementById("banner");
     var lines = [];
@@ -88,6 +680,15 @@ DASHBOARD_HTML = """<!doctype html>
       if (cfg.previous_active) {
         lines.push("[INFO] Previous configuration remains active.");
       }
+    } else if (cfg.status === "apply_failed") {
+      banner.className = "banner invalid";
+      lines.push("[CONFIG] Reload failed \u2014 configuration valid but apply failed.");
+      (cfg.problems || []).forEach(function (p) {
+        lines.push("[ERROR] " + p.message);
+      });
+      if (cfg.previous_active) {
+        lines.push("[INFO] Previous configuration remains active.");
+      }
     } else if (cfg.status === "reloading") {
       banner.className = "banner reloading";
       lines.push("[CONFIG] Reloading configuration\u2026");
@@ -98,44 +699,2467 @@ DASHBOARD_HTML = """<!doctype html>
     if ((cfg.restart_required || []).length) {
       lines.push("[INFO] Restart required for: " + cfg.restart_required.join(", ") + ".");
     }
-    banner.textContent = lines.join("\n");
-    document.getElementById("meta").textContent =
-      "Configuration: " + cfg.config_path +
-      " | reloads: " + cfg.reloads +
-      " | failures: " + cfg.failures +
-      " | last failure: " + stamp(cfg.last_failure);
+    // The JavaScript string literal must contain a backslash-n: the Python
+    // string doubles the escape so the emitted script parses (P1.16).
+    banner.textContent = lines.join("\\n");
   }
 
-  function renderServers(data) {
-    var rows = (data.servers || []).map(function (s) {
-      return "<tr><td>" + esc(s.name) + "</td><td>" + esc(s.state) + "</td><td>" +
-        s.models.length + "</td><td>" + esc(s.last_error || "") + "</td></tr>";
-    }).join("");
-    document.getElementById("servers").innerHTML =
-      "<table><tr><th>Server</th><th>State</th><th>Models</th><th>Last error</th></tr>" +
-      rows + "</table><div class='muted'>Active streams: " + data.active_streams + "</div>";
+  // L01: dashboard refresh time and, separately, the newest worker sample
+  // time (M09: sample age is always shown). A failed poll says so — with its
+  // category (P1.5 review: a network failure, an HTTP status, an expired
+  // session, an invalid JSON body and an unusable payload are different
+  // states) — and the next tick retries. A rendering failure is NOT a poll
+  // failure: the meta line keeps reporting the successful retrieval and the
+  // broken components are named by the guard instead.
+  function indicator() {
+    var el = document.getElementById("meta");
+    if (pollError) {
+      el.textContent = "poll failed (" + pollErrorKinds.join(", ")
+        + ") - retrying...";
+      return;
+    }
+    var text = "updated " + (lastTelemetryAt
+      ? new Date(lastTelemetryAt).toLocaleTimeString() : "never");
+    var newest = 0;
+    if (lastMetrics) {
+      (lastMetrics.servers || []).forEach(function (m) {
+        if (m.last_updated && m.last_updated > newest) { newest = m.last_updated; }
+      });
+    }
+    if (newest) { text += " | worker samples " + clock(newest); }
+    var failed = failedComponents();
+    if (failed.length) {
+      text += " | " + failed.length
+        + (failed.length === 1 ? " component" : " components") + " failed";
+    }
+    el.textContent = text;
+  }
+  // ---- state ----------------------------------------------------------
+  // M06: the selection survives every 1 s refresh. P1.5 (owner directive,
+  // 20 December): the navigation state (selected server, active tab and the
+  // three disclosures) additionally persists across browser refreshes and
+  // hard reloads via this tab's sessionStorage — still no key storage and no
+  // telemetry/credentials persisted (see the nav block below).
+  var selected = null;          // selected worker name (private page only)
+  var lastServers = null;       // newest /admin/servers payload
+  var lastMetrics = null;       // newest /admin/metrics payload
+  var pollError = false;        // last tick failed -> meta line says retry
+  var pollErrorKinds = [];      // categories of the last failed poll
+  var pollLoggedSig = "";       // poll failure signature already logged
+  var loadedOnce = false;       // first successful tick completed
+  var lastTelemetryAt = null;   // last successful /admin/metrics retrieval
+  var activeTab = "monitor";    // detail tab; Monitor is the default (L03)
+  var requestsAll = false;      // retained-request checkbox (M09 shared flag)
+  var settingsDraft = {};       // unsaved settings edits per worker (M06)
+  var tickSeq = 0;              // newest poll sequence (out-of-order guard)
+
+  // ---- P1.5 navigation-state persistence (owner directive, 20 December) ----
+  // sessionStorage keeps THIS TAB's navigation state across refreshes and
+  // hard reloads: the selected server (stable opaque label + opaque worker
+  // revision token for replacement detection — never the raw origin), the
+  // active detail tab, and the three disclosure states (Request diagnostics,
+  // Sample History, Fleet rates). Nothing else is stored: no keys, origins,
+  // credentials, telemetry, request content or unsaved settings drafts.
+  // sessionStorage is per-tab, so every tab keeps an independent state;
+  // unavailable or corrupted storage degrades gracefully to in-memory-only
+  // navigation.
+  var NAV_KEY = "strata-gateway.nav.v1";
+  var navStore = (function () {
+    try {
+      window.sessionStorage.setItem("__sg_nav_probe__", "1");
+      window.sessionStorage.removeItem("__sg_nav_probe__");
+      return window.sessionStorage;
+    } catch (err) {
+      return null;
+    }
+  })();
+
+  function navLoad() {
+    if (!navStore) { return null; }
+    var raw;
+    try { raw = navStore.getItem(NAV_KEY); } catch (err) { return null; }
+    if (!raw) { return null; }
+    var st;
+    try { st = JSON.parse(raw); } catch (err) {
+      try { navStore.removeItem(NAV_KEY); } catch (err2) { }
+      return null;                       // corrupted: discarded
+    }
+    if (!st || typeof st !== "object") { return null; }
+    var out = { server: null, rev: null, tab: "monitor",
+                diag: false, hist: false, rates: false, legacy: false };
+    if (typeof st.server === "string" && st.server.indexOf("s_") === 0) {
+      out.server = st.server;            // stable opaque server identifier
+    }
+    // P1.5 privacy: the persisted worker identity is the opaque revision
+    // token (w_...), never the raw origin. A legacy record carrying the raw
+    // origin is migrated on the first successful fleet payload (the current
+    // revision is adopted for the matching worker); the origin is dropped
+    // and never re-persisted.
+    if (typeof st.rev === "string") { out.rev = st.rev; }
+    else if (typeof st.origin === "string") { out.legacy = true; }
+    if (st.tab === "monitor" || st.tab === "about" || st.tab === "settings") {
+      out.tab = st.tab;
+    }
+    out.diag = st.diag === true;
+    out.hist = st.hist === true;
+    out.rates = st.rates === true;
+    return out;
   }
 
-  function renderMetrics(data) {
-    var rows = (data.servers || []).map(function (m) {
-      return "<tr><td>" + esc(m.server) + "</td><td>" + esc(m.state) + "</td><td>" +
-        (m.live_decode_tok_s === null ? "N/A" : m.live_decode_tok_s.toFixed(1)) +
-        "</td><td>" + (m.live_prefill_tok_s === null ? "N/A" : m.live_prefill_tok_s.toFixed(1)) +
-        "</td><td>" + esc(m.engine_version || "N/A") + "</td></tr>";
+  function navSave(state) {
+    if (!navStore) { return; }
+    // Persist only the permitted navigation fields — never the raw origin,
+    // the transient legacy-migration flag, keys, telemetry or drafts.
+    try {
+      navStore.setItem(NAV_KEY, JSON.stringify({
+        server: state.server || null,
+        rev: state.rev || null,
+        tab: state.tab || "monitor",
+        diag: state.diag === true,
+        hist: state.hist === true,
+        rates: state.rates === true
+      }));
+    } catch (err) { }
+  }
+
+  function navClear() {
+    if (!navStore) { return; }
+    try { navStore.removeItem(NAV_KEY); } catch (err) { }
+  }
+
+  var navState = navLoad() ||
+    { server: null, rev: null, tab: "monitor", diag: false,
+      hist: false, rates: false, legacy: false };
+  // Resolve the persisted selection on the first successful /admin/servers
+  // payload, BEFORE the first render, so the page never flashes Overview.
+  var pendingRestore = !!navState.server;
+
+  // Map the persisted opaque label back to the current fleet entry. A failed
+  // first poll keeps pendingRestore (transient API failures never clear the
+  // saved selection). Removal (label gone) or replacement (same label, a
+  // different worker revision) returns to Overview and clears the saved
+  // selection. A legacy record (raw origin, no revision) adopts the current
+  // revision of the matching worker once and never re-persists the origin.
+  function resolveNavRestore() {
+    var list = (lastServers && lastServers.servers) || [];
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i];
+      if (s.label === navState.server) {
+        if (navState.rev && s.rev && s.rev !== navState.rev) {
+          navState.server = null;         // replaced worker: back to Overview
+          navState.rev = null;
+          navSave(navState);
+          return null;
+        }
+        if (navState.legacy && s.rev) {
+          navState.rev = s.rev;           // migrate: adopt current revision
+          navState.legacy = false;
+          navSave(navState);
+        }
+        return s;
+      }
+    }
+    navState.server = null;               // permanently removed: Overview
+    navState.rev = null;
+    navSave(navState);
+    return null;
+  }
+
+  function metricFor(name) {
+    if (!lastMetrics) { return null; }
+    var list = lastMetrics.servers || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].server === name) { return list[i]; }
+    }
+    return null;
+  }
+
+  function serverFor(name) {
+    if (!lastServers) { return null; }
+    var list = lastServers.servers || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].name === name) { return list[i]; }
+    }
+    return null;
+  }
+
+  // M09: sample age. Telemetry older than 10 s is stale and marked as such.
+  function sampleAge(m) {
+    if (!m || !m.last_updated) { return null; }
+    return Math.max(0, Math.round(Date.now() / 1000 - m.last_updated));
+  }
+
+  function isStale(m) {
+    var age = sampleAge(m);
+    return age !== null && age > 10;
+  }
+  // ---- fleet overview (L02 / M01) -------------------------------------
+  // One equal-width card per worker: name + phase on top, model below,
+  // prominent current tok/s next to Details, then health and model count.
+  // The chosen card is marked Selected; an idle worker shows no current
+  // generation rate. A compact fleet-rates overview sits beneath the cards.
+  function phaseOf(srv, met) {
+    if (met && met.live && met.live.phase) { return met.live.phase; }
+    if (met && met.state) { return met.state; }
+    return (srv && srv.state) || "unknown";
+  }
+
+  // P1.5 silent updates: each card is built once per worker and patched in
+  // place. The Details button and the card DOM identity survive every poll;
+  // a removed worker loses its card; reordering moves nodes without
+  // rebuilding them. Listeners stay delegated on the stable containers.
+  var fleetCards = Object.create(null);     // name -> card refs
+  var fleetRateRows = Object.create(null);  // name -> rate-row refs
+  var fleetRefs = null;
+
+  function buildFleet() {
+    var box = $("servers");
+    box.innerHTML = '<div class="cards" id="fleet-cards"></div>'
+      + "<table hidden><tbody><tr><td>No workers registered."
+      + " Add one with the management CLI or gateway.json.</td></tr>"
+      + "</tbody></table>";
+    var rates = $("metrics");
+    rates.innerHTML = '<div class="fleet-line"></div>'
+      + '<details class="fleet-rates"><summary>Fleet rates</summary>'
+      + "<table><thead><tr><th>Worker</th><th>Phase</th><th>Decode</th>"
+      + "<th>Prefill</th><th>Sample</th></tr></thead><tbody></tbody>"
+      + "</table></details>";
+    fleetRefs = {
+      cards: $("fleet-cards"),
+      empty: box.querySelector("table"),
+      streams: rates.querySelector(".fleet-line"),
+      rows: rates.querySelector(".fleet-rates tbody"),
+    };
+    // P1.5 nav persistence: restore the saved Fleet-rates disclosure state
+    // and persist every toggle. Built once, so the listener registers once.
+    var ratesEl = rates.querySelector("details.fleet-rates");
+    ratesEl.open = !!navState.rates;
+    ratesEl.addEventListener("toggle", function () {
+      navState.rates = !!ratesEl.open;
+      navSave(navState);
+    });
+  }
+
+  function buildWorkerCard(name) {
+    var root = document.createElement("div");
+    root.className = "card worker-card";
+    root.setAttribute("data-server", name);
+    root.innerHTML = '<span class="wc-selected" hidden>Selected</span>'
+      + '<div class="wc-top"><span class="wc-name"></span>'
+      + '<span class="wc-meta wc-phase"></span></div>'
+      + '<div class="wc-model"></div>'
+      + '<div class="wc-rate-row"><span class="wc-rate"></span>'
+      + '<button type="button" data-action="details" data-server="'
+      + attr(name) + '">Details</button></div>'
+      + '<div class="wc-meta wc-health"></div>';
+    return {
+      root: root,
+      sel: root.querySelector(".wc-selected"),
+      name: root.querySelector(".wc-name"),
+      phase: root.querySelector(".wc-phase"),
+      model: root.querySelector(".wc-model"),
+      rate: root.querySelector(".wc-rate"),
+      health: root.querySelector(".wc-health"),
+    };
+  }
+
+  function updateWorkerCard(refs, srv, met) {
+    var name = srv.name || "";
+    var phase = phaseOf(srv, met);
+    var models = srv.models || [];
+    // L02: the model name sits below the header; the opaque public id is
+    // published in the About pane's connection details instead. When the
+    // worker reports no model id, the count stands in for the name.
+    var modelText = models.map(function (r) { return r.model_id; })
+      .filter(Boolean).join(", ")
+      || (models.length ? models.length + " model(s)"
+                        : "no models published");
+    setText(refs.name, name);
+    setText(refs.phase, phase);
+    setText(refs.model, modelText);
+    var decode = met ? met.live_decode_tok_s : null;
+    var generating = phase === "generating" || phase === "decode"
+      || phase === "prefill" || phase === "reading";
+    var idleLike = phase === "idle" || phase === "unloaded";
+    if (decode !== null && decode !== undefined && generating) {
+      setText(refs.rate, fnum(decode, 1) + " tok/s");
+      setCls(refs.rate, "wc-rate");
+    } else if (idleLike) {
+      // L02: an idle worker shows no current generation rate.
+      setText(refs.rate, "idle \u2014 no generation");
+      setCls(refs.rate, "wc-rate none");
+    } else {
+      // Busy but not generating (e.g. tool calls): state without a rate.
+      setText(refs.rate, "no current rate");
+      setCls(refs.rate, "wc-rate none");
+    }
+    var health = (srv.state || "unknown")
+      + (met && met.metrics_missing ? " \u00b7 metrics unavailable" : "");
+    setText(refs.health, health + " \u00b7 " + models.length
+      + " model" + (models.length === 1 ? "" : "s"));
+    var isSelected = selected === name;
+    setCls(refs.root, "card worker-card" + (isSelected ? " selected" : ""));
+    setHidden(refs.sel, !isSelected);
+  }
+
+  function buildRateRow() {
+    var tr = document.createElement("tr");
+    var cells = [];
+    for (var i = 0; i < 5; i++) {
+      var td = document.createElement("td");
+      if (i === 2 || i === 3) { td.className = "num"; }
+      tr.appendChild(td);
+      cells.push(td);
+    }
+    return { root: tr, cells: cells };
+  }
+
+  function updateFleetRates(servers, metricsList, streams) {
+    setText(fleetRefs.streams, "Active gateway streams: " + streams);
+    var seen = Object.create(null);
+    for (var i = 0; i < servers.length; i++) {
+      var srv = servers[i];
+      var name = srv.name || "";
+      seen[name] = true;
+      var met = null;
+      for (var j = 0; j < metricsList.length; j++) {
+        if (metricsList[j].server === name) { met = metricsList[j]; }
+      }
+      var row = fleetRateRows[name];
+      if (!row) { row = fleetRateRows[name] = buildRateRow(); }
+      var dec = met && met.live_decode_tok_s !== null
+        && met.live_decode_tok_s !== undefined
+        ? fnum(met.live_decode_tok_s, 1) + " tok/s" : DASH;
+      var pre = met && met.live_prefill_tok_s !== null
+        && met.live_prefill_tok_s !== undefined
+        ? fnum(met.live_prefill_tok_s, 1) + " tok/s" : DASH;
+      var age = sampleAge(met);
+      var stale = isStale(met) ? " (telemetry stale)" : "";
+      setText(row.cells[0], name);
+      setText(row.cells[1], phaseOf(srv, met));
+      setText(row.cells[2], dec);
+      setText(row.cells[3], pre);
+      setText(row.cells[4], age === null ? DASH : ago(met.last_updated) + stale);
+      fleetRefs.rows.appendChild(row.root);
+    }
+    for (var key in fleetRateRows) {
+      if (!seen[key]) {
+        var gone = fleetRateRows[key];
+        if (gone.root.parentNode) { gone.root.parentNode.removeChild(gone.root); }
+        delete fleetRateRows[key];
+      }
+    }
+  }
+
+  function renderFleet() {
+    if (!fleetRefs) { buildFleet(); }
+    var servers = (lastServers && lastServers.servers) || [];
+    var metricsList = (lastMetrics && lastMetrics.servers) || [];
+    var streams = (lastServers && lastServers.active_streams) || 0;
+    setHidden(fleetRefs.empty, servers.length > 0);
+    var seen = Object.create(null);
+    for (var i = 0; i < servers.length; i++) {
+      var srv = servers[i];
+      var name = srv.name || "";
+      seen[name] = true;
+      var met = null;
+      for (var j = 0; j < metricsList.length; j++) {
+        if (metricsList[j].server === name) { met = metricsList[j]; }
+      }
+      var card = fleetCards[name];
+      if (!card) { card = fleetCards[name] = buildWorkerCard(name); }
+      updateWorkerCard(card, srv, met);
+      fleetRefs.cards.appendChild(card.root);   // moves, never rebuilds
+    }
+    for (var key in fleetCards) {
+      if (!seen[key]) {
+        var gone = fleetCards[key];
+        if (gone.root.parentNode) { gone.root.parentNode.removeChild(gone.root); }
+        delete fleetCards[key];
+      }
+    }
+    updateFleetRates(servers, metricsList, streams);
+  }
+  // ---- detail pane (L03 / M01 / M06) ----------------------------------
+  // Selected worker + its sample time on the left; Monitor / About /
+  // Settings / Overview controls on the right; the retained-request checkbox
+  // underneath. Monitor is the default tab; switching workers keeps each
+  // worker's unsaved settings edits (settingsDraft).
+  //
+  // P1.5 silent updates: one skeleton per worker is built once and kept
+  // mounted (hidden) when the selection moves, so tab panes, settings
+  // fields, their DOM identity and any unsaved drafts all survive. Polling
+  // updates only the visible pane; the settings groups load on selection
+  // and after saves — never on the monitoring tick — so typing in a field
+  // is never interrupted. Focus, caret and scroll are preserved because
+  // mounted nodes are patched, never replaced.
+  var TABS = ["monitor", "about", "settings"];
+  var detailCache = Object.create(null);   // worker name -> skeleton refs
+
+  function detailHeadHtml(name) {
+    return '<div class="detail-head"><div class="detail-who">Server: '
+      + esc(name) + ' <span class="muted" data-ref="sample"></span></div>'
+      + '<div class="detail-tabs">'
+      + TABS.map(function (t) {
+          return '<button type="button" class="tab" data-action="tab"'
+            + ' data-tab="' + t + '">' + cap(t) + "</button>";
+        }).join("")
+      + '<button type="button" data-action="overview">Overview</button>'
+      + "</div></div>"
+      + '<div class="retain-line"><label><input type="checkbox"'
+      + ' data-action="retain"> Retain full request history (shared'
+      + " sample)</label></div>";
+  }
+
+  function buildDetail(name) {
+    var root = document.createElement("div");
+    root.className = "detail-worker";
+    root.innerHTML = detailHeadHtml(name)
+      + '<div data-pane="monitor"></div>'
+      + '<div data-pane="about" hidden></div>'
+      + '<div data-pane="settings" hidden></div>';
+    var refs = {
+      root: root,
+      name: name,
+      sample: root.querySelector('[data-ref="sample"]'),
+      tabButtons: {},
+      panes: {},
+      retain: root.querySelector("[data-action='retain']"),
+      settingsLoaded: false,
+    };
+    for (var i = 0; i < TABS.length; i++) {
+      refs.tabButtons[TABS[i]] =
+        root.querySelector("[data-tab='" + TABS[i] + "']");
+      refs.panes[TABS[i]] =
+        root.querySelector("[data-pane='" + TABS[i] + "']");
+    }
+    refs.monitor = buildMonitorPane(refs.panes.monitor);
+    refs.about = buildAboutPane(refs.panes.about);
+    refs.settings = buildSettingsPane(refs.panes.settings);
+    return refs;
+  }
+
+  function updateDetailHead(cache, met) {
+    var age = sampleAge(met);
+    var sampled = age === null
+      ? "sample: never"
+      : "sample: " + ago(met.last_updated)
+        + (isStale(met) ? " (telemetry stale)" : "");
+    setText(cache.sample, sampled);
+  }
+
+  function renderDetail() {
+    var box = $("detail");
+    if (!selected) {
+      // Detach every cached skeleton but keep the cache: DOM identity,
+      // active tab and unsaved drafts survive re-selection.
+      for (var key in detailCache) {
+        var cached = detailCache[key];
+        if (cached.root.parentNode) {
+          cached.root.parentNode.removeChild(cached.root);
+        }
+      }
+      return;
+    }
+    var cache = detailCache[selected];
+    if (!cache) {
+      cache = detailCache[selected] = buildDetail(selected);
+      // Settings load once on selection (and after saves), never on the
+      // monitoring tick, so typing in a field is never interrupted (M06).
+      cache.settingsLoaded = true;
+      loadSettings(cache);
+    }
+    if (cache.root.parentNode !== box) { box.appendChild(cache.root); }
+    // Only the selected skeleton is mounted; the others detach but stay
+    // cached, so DOM identity, the active tab and unsaved drafts survive
+    // worker switches and re-selection untouched.
+    for (var key in detailCache) {
+      var cached = detailCache[key];
+      var mine = cached === cache;
+      setHidden(cached.root, !mine);
+      if (!mine && cached.root.parentNode) {
+        cached.root.parentNode.removeChild(cached.root);
+      }
+    }
+    var srv = serverFor(selected);
+    var met = metricFor(selected);
+    updateDetailHead(cache, met);
+    for (var t = 0; t < TABS.length; t++) {
+      var tab = TABS[t];
+      setHidden(cache.panes[tab], tab !== activeTab);
+      setCls(cache.tabButtons[tab],
+        "tab" + (tab === activeTab ? " active" : ""));
+    }
+    if (cache.retain && cache.retain.checked !== !!requestsAll) {
+      cache.retain.checked = !!requestsAll;
+    }
+    if (activeTab === "about") {
+      updateAbout(cache, srv, met);
+    } else if (activeTab === "monitor") {
+      updateMonitor(cache, srv, met);
+    }
+  }
+
+  function onDetailClick(ev) {
+    var t = ev.target && ev.target.closest
+      ? ev.target.closest("[data-action]") : null;
+    if (!t) { return; }
+    var action = t.getAttribute("data-action");
+    if (action === "overview") {
+      selected = null;
+      activeTab = "monitor";
+      // P1.5 nav persistence: explicit Overview clears the saved selection
+      // (tab/disclosure states stay); a refresh keeps Overview.
+      navState.server = null;
+      navState.rev = null;
+      navState.tab = activeTab;
+      navSave(navState);
+      renderDetail();
+      renderFleet();
+    } else if (action === "tab") {
+      activeTab = t.getAttribute("data-tab") || "monitor";
+      navState.tab = activeTab;
+      navSave(navState);
+      renderDetail();
+    } else if (action === "expand-req") {
+      showAllReq = !showAllReq;
+      renderDetail();
+    } else if (action === "save" || action === "rollback") {
+      var cache = selected ? detailCache[selected] : null;
+      if (cache) {
+        var scope = t.getAttribute("data-scope") || "settings";
+        if (action === "save") { saveSettings(cache, scope); }
+        else { rollbackSettings(cache, scope); }
+      }
+    } else if (action === "reset-field") {
+      var key = t.getAttribute("data-field");
+      if (key && selected) {
+        // Empty means "inherit the default" on the next save (M08).
+        var scopeBox = t.closest ? t.closest("[data-scope]") : null;
+        var scope = scopeBox ? scopeBox.getAttribute("data-scope") : "settings";
+        draftFor(selected, scope)[key] = "";
+        renderDetail();
+      }
+    } else if (action === "copy") {
+      var input = t.previousElementSibling;
+      var text = input && input.value ? input.value : "";
+      if (typeof navigator !== "undefined" && navigator.clipboard
+          && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(function () {});
+      }
+    }
+  }
+
+  // Retained-request checkbox (L03/M09): one shared flag; the next poll cycle
+  // switches the upstream fetch for every viewer. Never fetched on load.
+  function onDetailChange(ev) {
+    var t = ev.target && ev.target.closest
+      ? ev.target.closest("[data-action]") : null;
+    if (!t || t.getAttribute("data-action") !== "retain") { return; }
+    requestsAll = !!t.checked;
+    postJson("/admin/requests-all", { all: requestsAll })
+      .catch(function () { /* the next poll retries; monitoring is unaffected */ });
+  }
+  // ---- monitor tab (L04/L05, M02/M03) ---------------------------------
+  // P1.5 silent updates: the skeleton is built once per worker; each poll
+  // patches values, classes, widths and sparkline paths in place. Charts
+  // keep their <svg> elements — only the path "d" attributes are rewritten,
+  // so charts update without rebuilding their parents. Missing samples
+  // become gaps; zero is a valid reading; a missing value shows a single
+  // en dash with its unit hidden (native Strata formatting).
+  function setSpark(scope, key, values, max) {
+    var g = scope.querySelector('[data-spark="' + key + '"]');
+    if (!g) { return; }
+    var line = g.querySelector(".line");
+    var area = g.querySelector(".area");
+    var v = (values || []).map(function (x) {
+      return (x === null || x === undefined) ? 0 : x;
+    });
+    if (v.length < 2) {
+      setAttr(line, "d", "");
+      setAttr(area, "d", "");
+      return;
+    }
+    var top = Math.max(max || 0, Math.max.apply(null, v), 1);
+    var pts = v.map(function (x, i) {
+      return [(i / (v.length - 1)) * 100, 30 - (x / top) * 26];
+    });
+    var d = pts.map(function (p, i) {
+      return (i ? "L" : "M") + p[0].toFixed(2) + "," + p[1].toFixed(2);
     }).join("");
-    document.getElementById("metrics").innerHTML =
-      "<table><tr><th>Server</th><th>State</th><th>Decode tok/s</th>" +
-      "<th>Prefill tok/s</th><th>Engine</th></tr>" + rows + "</table>";
+    setAttr(line, "d", d);
+    setAttr(area, "d", d + "L100,32L0,32Z");
+  }
+
+  // The spark tone lives on the <svg> element, whose className is a
+  // getter-only SVGAnimatedString in real browsers — patching the class
+  // attribute is the SVG-safe update (P1.5 review: the assignment threw
+  // "Cannot set property className of #<SVGElement>", breaking every
+  // hardware card after GPU temperature).
+  function setSparkTone(scope, key, tone) {
+    var g = scope.querySelector('[data-spark="' + key + '"]');
+    if (g) { setAttr(g, "class", "spark spark--" + tone); }
+  }
+
+  function sparkSvgHtml(key, cls) {
+    return '<svg class="spark ' + cls + '" data-spark="' + key
+      + '" viewBox="0 0 100 32" preserveAspectRatio="none">'
+      + '<path class="area" fill="currentColor" opacity=".12" d=""/>'
+      + '<path class="line" fill="none" stroke="currentColor"'
+      + ' stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"'
+      + ' vector-effect="non-scaling-stroke" d=""/></svg>';
+  }
+
+  // Standard metric card shell: the value, unit, sub-line and sparkline are
+  // patched in place later. The unit <small> is hidden together with its
+  // value whenever the measurement is missing.
+  function metricCardShell(key, label, iconKey, sparkKey, sparkCls) {
+    var spark = sparkKey
+      ? '<div class="spark-wrap">'
+        + sparkSvgHtml(sparkKey, sparkCls || "spark--mint") + "</div>"
+      : "";
+    return '<div class="card metric-card" data-metric="' + key + '">'
+      + '<div class="metric-label">' + icon(iconKey)
+      + "<span>" + esc(label) + "</span></div>"
+      + '<div class="metric-value"><span class="metric-num"></span>'
+      + "<small hidden></small></div>"
+      + '<div class="metric-sub"></div>' + spark + "</div>";
+  }
+
+  // L04/M02: full-width model state card. Six labeled color indicators —
+  // Idle and Unloaded neutral, Reading blue, Generating green, Queued amber,
+  // Error red. Queue depth is distinguished from active work; unknown totals
+  // show indeterminate progress; no private reasoning text is shown.
+  var STATE_LEGEND = [["idle", "Idle", "neutral"],
+                      ["unloaded", "Unloaded", "neutral"],
+                      ["reading", "Reading", "info"],
+                      ["generating", "Generating", "mint"],
+                      ["queued", "Queued", "warn"],
+                      ["error", "Error", "danger"]];
+
+  function activeState(phase) {
+    var p = String(phase || "").toLowerCase();
+    if (p === "prefill" || p === "reading") { return "reading"; }
+    if (p === "decode" || p === "generating") { return "generating"; }
+    if (p === "queued" || p === "waiting") { return "queued"; }
+    if (p === "error" || p === "failed") { return "error"; }
+    if (p === "unloaded") { return "unloaded"; }
+    return "idle";
+  }
+
+  function stateCardShell() {
+    var badges = STATE_LEGEND.map(function (row) {
+      return '<span class="st-badge st-badge--' + row[2] + '" data-state="'
+        + row[0] + '"><span class="dot"></span>' + row[1] + "</span>";
+    }).join("");
+    return '<div class="card state-card" data-ref="state-card">'
+      + '<div class="card-title">Generation progress</div>'
+      + '<div class="state-badges">' + badges + "</div>"
+      + '<div class="state-row"><span class="state-label"></span>'
+      + '<span class="state-detail"></span>'
+      + '<span class="queue-count" hidden></span></div>'
+      + '<div class="st-progress indeterminate">'
+      + '<div class="st-progress__bar"></div></div></div>';
+  }
+
+  function buildStateRefs(pane) {
+    var card = pane.querySelector('[data-ref="state-card"]');
+    var badges = card.querySelectorAll(".st-badge");
+    var badgeMap = {};
+    for (var i = 0; i < badges.length; i++) {
+      badgeMap[badges[i].getAttribute("data-state")] = badges[i];
+    }
+    return {
+      card: card,
+      badges: badgeMap,
+      label: card.querySelector(".state-label"),
+      detail: card.querySelector(".state-detail"),
+      queued: card.querySelector(".queue-count"),
+      progress: card.querySelector(".st-progress"),
+      bar: card.querySelector(".st-progress__bar"),
+    };
+  }
+
+  function updateStateCard(refs, met) {
+    var live = (met && met.live) || {};
+    // Native contract (terminal/serve/web/app.js renderMonitor): the engine
+    // reports live.state as reading | generating | unloaded | idle, and a
+    // waiting request lights the Queued badge. metrics.py now preserves
+    // "reading", so met.state agrees with the raw live state; prefer the raw
+    // live state and fall back to met.state for engines that report only the
+    // coarse field. (Owner report 19 Dec: the indicator read "idle" while
+    // Strata's own Monitor showed "Reading".)
+    var rawState = String(live.state || (met && met.state) || "").toLowerCase();
+    var hasQueued = live.queued !== null && live.queued !== undefined;
+    var queuedOn = hasQueued && live.queued > 0;
+    var active = activeState(rawState);
+    for (var i = 0; i < STATE_LEGEND.length; i++) {
+      var row = STATE_LEGEND[i];
+      // Light the active state and, as native does, the Queued badge whenever
+      // a request is waiting.
+      var lit = row[0] === active || (queuedOn && row[0] === "queued");
+      setCls(refs.badges[row[0]],
+        "st-badge st-badge--" + row[2] + (lit ? " on" : ""));
+    }
+    var has = function (v) {
+      return v !== null && v !== undefined && isFinite(v);
+    };
+    var label, detail, tone, pct;
+    if (active === "reading") {
+      // Native: "Reading prompt" + prompt_read / prompt_total · pct (info).
+      label = "Reading prompt"; tone = "info";
+      if (has(live.prompt_total) && live.prompt_total > 0) {
+        var read = has(live.prompt_read) ? live.prompt_read : 0;
+        pct = Math.min(100, 100 * read / live.prompt_total);
+        detail = fnum(read) + " / " + fnum(live.prompt_total)
+          + " tokens · " + fnum(pct, 0) + "%";
+      } else if (has(live.prompt_tokens)) {
+        pct = null;
+        detail = fnum(live.prompt_tokens) + " tokens";
+      } else {
+        pct = null; detail = "totals unknown";
+      }
+    } else if (active === "generating") {
+      // Native: the phase as the label (or "Generating") + generated · tok/s.
+      label = live.phase
+        ? live.phase.charAt(0).toUpperCase() + live.phase.slice(1)
+        : "Generating";
+      tone = "mint";
+      if (has(live.max_tokens) && live.max_tokens > 0 && has(live.generated)) {
+        pct = Math.min(100, 100 * live.generated / live.max_tokens);
+        detail = fnum(live.generated) + " tokens"
+          + (has(live.tok_s) ? " · " + fnum(live.tok_s, 1) + " tok/s" : "");
+      } else if (has(live.generated)) {
+        pct = null;
+        detail = fnum(live.generated) + " tokens";
+      } else {
+        pct = null; detail = "totals unknown";
+      }
+    } else if (active === "unloaded") {
+      label = "Unloaded"; tone = null; pct = null;
+      detail = "Load brings it back. A message does too.";
+    } else if (active === "error") {
+      label = "Error"; tone = "danger"; pct = null;
+      detail = "Last request failed";
+    } else {
+      // Idle / unknown: native keeps "Waiting for a request" and, when there
+      // is a last request, shows its result.
+      label = "Waiting for a request"; tone = null; pct = null;
+      var last = met && met.last_request;
+      var lastDecode = last && last.output_tokens > 1 && has(last.decode_tok_s)
+        ? last.decode_tok_s : null;
+      detail = last
+        ? "last: " + fnum(last.output_tokens) + " tokens"
+          + (lastDecode !== null ? " at " + fnum(lastDecode, 1) + " tok/s" : "")
+        : "";
+    }
+    var note = met && met.metrics_missing ? " \u00b7 metrics unavailable"
+      : isStale(met) ? " \u00b7 telemetry stale" : "";
+    setText(refs.label, label);
+    setText(refs.detail, detail ? detail + note : note);
+    setHidden(refs.queued, !hasQueued);
+    if (hasQueued) { setText(refs.queued, "queued: " + live.queued); }
+    if (pct === null) {
+      // Unknown totals: indeterminate progress, never a synthetic zero.
+      setCls(refs.progress, "st-progress indeterminate");
+      setAttr(refs.progress, "data-tone", null);
+      if (refs.bar && refs.bar.style) { refs.bar.style.width = ""; }
+    } else {
+      setCls(refs.progress, "st-progress");
+      setAttr(refs.progress, "data-tone", tone);
+      setWidth(refs.bar, pct);
+    }
+  }
+  // L05/M03: ten metric portlets in native Strata's order — Model, Speed,
+  // GPU load, VRAM and GPU temperature on row one; Power, PCIe, CPU, System
+  // RAM and Disk read on row two (five equal columns on wide desktops,
+  // adapting down on smaller screens). Session statistics come from the
+  // worker's own totals, never from the recent-request history; nothing is
+  // fabricated when telemetry is absent. A worker whose metrics endpoint
+  // never answered shows "metrics unavailable"; a sample older than 10 s is
+  // marked "telemetry stale"; a missing value is a single en dash.
+  var MODEL_FACTS = [
+    ["decode", "Decode avg",
+      "Average answer speed since the server started: answer tokens divided by the time spent writing them. Waiting in the queue and reading the prompt are not counted."],
+    ["prefill", "Prefill avg",
+      "Average prompt speed since the server started, counting only the tokens that were really read. What came from the cache is left out."],
+    ["perreq", "Per request",
+      "The average prompt and answer length of one request."],
+    ["reused", "Prompt reused",
+      "How much of each prompt came from the engine's cache instead of being read again. High means follow-ups are fast."],
+    ["since", "Since",
+      "When this server began counting, and how many requests it has served. Loading or unloading the model does not reset it."],
+  ];
+
+  // Complete native-style Model portlet: the full name (one line, tooltip
+  // carries it), native context formatting and engine version, then the
+  // label-left/value-right facts grid. Averages start with the first
+  // request; before that the notice stands in.
+  function modelCardShell() {
+    var facts = MODEL_FACTS.map(function (row) {
+      return '<div class="mf-row"><span class="mf-k" title="' + attr(row[2])
+        + '">' + esc(row[1]) + '</span><span class="mf-v"></span></div>';
+    }).join("");
+    return '<div class="card metric-card" data-metric="model">'
+      + '<div class="metric-label">' + icon("info") + "<span>Model</span></div>"
+      + '<div class="metric-value model-name">'
+      + '<span class="metric-num"></span></div>'
+      + '<div class="metric-sub model-sub"></div>'
+      + '<div class="model-facts" hidden>' + facts + "</div>"
+      + '<div class="model-nofacts">Averages start with the first'
+      + " request.</div></div>";
+  }
+
+  // Native Strata's Speed portlet: Decode on the left, Prefill on the
+  // right, both prominent with adjacent units, sub-lines distinguishing
+  // live readings from run averages, min/max under each number, and the
+  // historical sparkline beneath (decode + prefill traces in one chart).
+  function speedCardShell() {
+    function col(which, label) {
+      return "<div>"
+        + '<div class="metric-value"><span class="metric-num" data-speed="'
+        + which + '"></span><small>t/s</small></div>'
+        + '<div class="metric-sub" data-speed-sub="' + which + '">' + label
+        + '</div><div class="metric-sub speed-range" data-speed-range="'
+        + which + '"></div></div>';
+    }
+    function trace(key) {
+      return '<g data-spark="' + key + '"'
+        + (key === "prefill" ? ' data-tone="prefill"' : "") + ">"
+        + '<path class="area" fill="currentColor" opacity=".12" d=""/>'
+        + '<path class="line" fill="none" stroke="currentColor"'
+        + ' stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"'
+        + ' vector-effect="non-scaling-stroke" d=""/></g>';
+    }
+    return '<div class="card metric-card" data-metric="speed">'
+      + '<div class="metric-label">' + icon("gauge") + "<span>Speed</span></div>"
+      + '<div class="speed-row">' + col("decode", "Decode")
+      + col("prefill", "Prefill") + "</div>"
+      + '<div class="spark-wrap"><svg class="spark spark--mint"'
+      + ' viewBox="0 0 100 32" preserveAspectRatio="none">'
+      + trace("tok_s") + trace("prefill") + "</svg></div></div>";
+  }
+
+  function metricsShell() {
+    return modelCardShell()
+      + speedCardShell()
+      + metricCardShell("gpu", "GPU load", "gpu", "gpu_util", "spark--blue")
+      + metricCardShell("vram", "VRAM", "layers", "gpu_mem_used", "spark--blue")
+      + metricCardShell("temp", "GPU temp", "thermo", "gpu_temp", "spark--mint")
+      + metricCardShell("power", "Power", "bolt", "gpu_power", "spark--amber")
+      + metricCardShell("pcie", "PCIe", "link", "gpu_pcie_rx_mb", "spark--blue")
+      + metricCardShell("cpu", "CPU", "cpu", "cpu", "spark--blue")
+      + metricCardShell("ram", "System RAM", "memory", "ram_used", "spark--blue")
+      + metricCardShell("disk", "Disk read", "disk", "disk_read_mb", "spark--amber");
+  }
+
+  function buildMetricRefs(pane) {
+    var refs = {};
+    var keys = ["gpu", "vram", "temp", "power", "pcie", "cpu", "ram", "disk"];
+    for (var i = 0; i < keys.length; i++) {
+      var card = pane.querySelector('[data-metric="' + keys[i] + '"]');
+      refs[keys[i]] = {
+        card: card,
+        num: card.querySelector(".metric-num"),
+        unit: card.querySelector(".metric-value small"),
+        sub: card.querySelector(".metric-sub"),
+      };
+    }
+    var modelCard = pane.querySelector('[data-metric="model"]');
+    var factRows = modelCard.querySelectorAll(".mf-row");
+    var factVals = {};
+    for (var f = 0; f < factRows.length; f++) {
+      factVals[MODEL_FACTS[f][0]] = factRows[f].querySelector(".mf-v");
+    }
+    refs.model = {
+      card: modelCard,
+      num: modelCard.querySelector(".metric-num"),
+      sub: modelCard.querySelector(".model-sub"),
+      facts: modelCard.querySelector(".model-facts"),
+      nofacts: modelCard.querySelector(".model-nofacts"),
+      factVals: factVals,
+    };
+    var speedCard = pane.querySelector('[data-metric="speed"]');
+    refs.speed = { card: speedCard, numEls: {}, subEls: {}, rangeEls: {} };
+    ["decode", "prefill"].forEach(function (which) {
+      refs.speed.numEls[which] =
+        speedCard.querySelector('[data-speed="' + which + '"]');
+      refs.speed.subEls[which] =
+        speedCard.querySelector('[data-speed-sub="' + which + '"]');
+      refs.speed.rangeEls[which] =
+        speedCard.querySelector('[data-speed-range="' + which + '"]');
+    });
+    return refs;
+  }
+
+  function buildMonitorPane(pane) {
+    pane.innerHTML = stateCardShell()
+      + '<div class="metrics">' + metricsShell() + "</div>"
+      + '<div class="ctx-row">' + ctxShell() + reqShell() + "</div>"
+      + summariesShell();
+    return {
+      pane: pane,
+      state: buildStateRefs(pane),
+      metrics: buildMetricRefs(pane),
+      ctx: buildCtxRefs(pane),
+      req: buildReqRefs(pane),
+      sum: buildSumRefs(pane),
+    };
+  }
+
+  // P1.5 review: each component updates under its own guard; one failure
+  // never suppresses the others. updateMetrics and updateSummaries guard
+  // their children internally.
+  function updateMonitor(cache, srv, met) {
+    var m = cache.monitor;
+    guard("state", m.state.card, function () { updateStateCard(m.state, met); });
+    updateMetrics(m.pane, m.metrics, met, srv);
+    guard("speed-window", m.metrics.speed.card,
+      function () { updateSpeedWindow(m.metrics, met); });
+    guard("context", m.ctx.card, function () { updateContext(m.ctx, met); });
+    guard("requests", m.req.card, function () { updateReqCard(m.req, met); });
+    updateSummaries(m.sum, met);
+  }
+
+  // One en dash for a missing measurement; its unit hides with it. A valid
+  // zero keeps its value and unit.
+  function setMetricValue(refs, key, value, digits, unitText) {
+    var card = refs[key];
+    if (!card) { return; }
+    if (value === null || value === undefined || !isFinite(value)) {
+      setText(card.num, DASH);
+      if (card.unit) { card.unit.hidden = true; }
+    } else {
+      setText(card.num, fnum(value, digits));
+      if (card.unit) {
+        card.unit.hidden = !unitText;
+        if (unitText) { setText(card.unit, unitText); }
+      }
+    }
+  }
+
+  // Native Strata's model-portlet averages: token-weighted run averages
+  // from the server's own totals since it started. #8545: when every
+  // request produced one token, decode time is bookkeeping noise, so there
+  // is no run average.
+  function modelFacts(totals) {
+    if (!totals || !totals.requests) { return null; }
+    var read = (totals.prompt_tokens || 0) - (totals.reused || 0);
+    var decodeAvg = totals.decode_ms > 0
+      && totals.output_tokens > Math.max(1, totals.requests || 0)
+      ? fnum(totals.output_tokens / (totals.decode_ms / 1000), 1) + " t/s"
+      : DASH;
+    var prefillAvg = totals.prompt_ms > 0 && read > 0
+      ? fnum(read / (totals.prompt_ms / 1000)) + " t/s" : DASH;
+    var perRequest = fnum(totals.prompt_tokens / totals.requests)
+      + " in \u00b7 " + fnum(totals.output_tokens / totals.requests, 1)
+      + " out";
+    var reusedPct = totals.prompt_tokens
+      ? fnum((100 * totals.reused) / totals.prompt_tokens) + "%" : DASH;
+    var t0 = new Date((totals.since || 0) * 1000)
+      .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return {
+      decode: decodeAvg,
+      prefill: prefillAvg,
+      perreq: perRequest,
+      reused: reusedPct,
+      since: t0 + " \u00b7 " + fnum(totals.requests) + " requests",
+    };
+  }
+
+  function updateModelCard(refs, met, srv) {
+    var eng = (met && met.engine) || {};
+    var models = (srv && srv.models) || [];
+    var modelId = eng.model || (models[0]
+      ? (models[0].public_id || models[0].model_id) : null);
+    setText(refs.model.num, modelId || DASH);
+    setAttr(refs.model.num, "title", modelId || "");
+    var subParts = [];
+    if (eng.max_context) { subParts.push(ctxfmt(eng.max_context) + " context"); }
+    if (eng.version) { subParts.push("engine v" + eng.version); }
+    var missing = !!(met && met.metrics_missing);
+    var note = missing ? "metrics unavailable"
+      : isStale(met) ? "telemetry stale" : "";
+    setText(refs.model.sub, subParts.join(" \u00b7 ") || note);
+    var facts = modelFacts((met && met.totals) || {});
+    setHidden(refs.model.facts, !facts);
+    setHidden(refs.model.nofacts, !!facts);
+    if (facts) {
+      setText(refs.model.factVals.decode, facts.decode);
+      setText(refs.model.factVals.prefill, facts.prefill);
+      setText(refs.model.factVals.perreq, facts.perreq);
+      setText(refs.model.factVals.reused, facts.reused);
+      setText(refs.model.factVals.since, facts.since);
+    }
+  }
+
+  function setSpeedValue(refs, which, value, subText) {
+    var numEl = refs.speed.numEls[which];
+    var unitEl = numEl && numEl.parentNode
+      ? numEl.parentNode.querySelector("small") : null;
+    if (value === null || value === undefined || !isFinite(value)) {
+      setText(numEl, DASH);
+      if (unitEl) { unitEl.hidden = true; }
+    } else {
+      setText(numEl, fnum(value, which === "decode" ? 1 : 0));
+      if (unitEl) { unitEl.hidden = false; }
+    }
+    setText(refs.speed.subEls[which], subText);
+  }
+
+  function updateSpeedCard(refs, pane, met) {
+    var totals = (met && met.totals) || {};
+    var live = (met && met.live) || {};
+    // P1.5 telemetry parity (owner directive, 20 Dec). Native Strata's Speed
+    // portlet (terminal/serve/web/app.js renderMonitor) keys on the worker's
+    // own state: decode = live.tok_s while generating (app.js:649), prefill =
+    // live.prefill_tok_s_mean for every non-idle state (app.js:652-653), and
+    // the idle fallbacks are the token-weighted run averages from totals,
+    // then the last request. The gateway's rolling-window aggregate is never
+    // a substitute while the worker reports its own measurement; when it does
+    // not, the gateway estimate fills in and its label says so.
+    var rawState = String(live.state || (met && met.state) || "").toLowerCase();
+    var generating = rawState === "generating" || rawState === "decode";
+    var reading = rawState === "reading" || rawState === "prefill";
+    // Native falls back for decode on everything but "generating" and for
+    // prefill only on "idle". The gateway's normalised states map onto that:
+    // "cached" is idle with a cache hit, "stale" keeps the last reported live
+    // values (no fallback), and an unmapped or empty state follows native's
+    // live branch (en dash when the worker reported nothing).
+    var idle = rawState === "idle" || rawState === "cached"
+      || (!generating && !reading && rawState !== "unloaded"
+          && rawState !== "stale" && rawState !== "");
+    var has = function (v) {
+      return v !== null && v !== undefined && isFinite(v);
+    };
+    var natDec = has(live.tok_s) ? live.tok_s : null;
+    var natPre = has(live.prefill_tok_s_mean) ? live.prefill_tok_s_mean : null;
+    var last = met && met.last_request;
+    var avgDecode = totals.decode_ms > 0
+      && totals.output_tokens > Math.max(1, totals.requests || 0)
+      ? totals.output_tokens / (totals.decode_ms / 1000) : null;
+    var readTokens = (totals.prompt_tokens || 0) - (totals.reused || 0);
+    var avgPrefill = totals.prompt_ms > 0 && readTokens > 0
+      ? readTokens / (totals.prompt_ms / 1000) : null;
+    var lastDecode = last && last.output_tokens > 1
+      && isFinite(last.decode_tok_s) ? last.decode_tok_s : null;
+    var lastPrefill = last && last.prompt_ms > 0
+      ? Math.max(0, (last.prompt_tokens || 0) - (last.reused || 0))
+        / (last.prompt_ms / 1000)
+      : null;
+    // Gateway estimates: the rolling five-second decode window and the
+    // prompt-read rate. A zero prompt-read delta once prefill has finished is
+    // bookkeeping noise (native's #8545 reasoning), not a measurement, so the
+    // prefill estimate must be positive to be shown.
+    var gateDec = generating && has(met.live_decode_tok_s)
+      ? met.live_decode_tok_s : null;
+    var gatePre = has(met.live_prefill_tok_s) && met.live_prefill_tok_s > 0
+      ? met.live_prefill_tok_s : null;
+
+    var speed = generating
+      ? (natDec !== null ? natDec : gateDec)
+      : avgDecode !== null ? avgDecode : lastDecode;
+    setSpeedValue(refs, "decode", speed,
+      generating
+        ? (natDec !== null ? "Decode now"
+           : gateDec !== null ? "Decode now \u00b7 gateway estimate"
+           : "Decode now")
+        : avgDecode !== null ? "Decode \u00b7 run average"
+        : lastDecode !== null ? "Decode last request" : "Decode");
+
+    var prefill = idle
+      ? (avgPrefill !== null ? avgPrefill : lastPrefill)
+      : (natPre !== null ? natPre : gatePre);
+    // Native's label chain is independent of the value chain: reading and
+    // generating name the live measurement, every other state names the run
+    // average or the last request even when the live value is missing (an en
+    // dash under that label is native's own behaviour).
+    var preLabel = reading ? "Prefill now"
+      : generating ? "Prefill this request"
+      : avgPrefill !== null ? "Prefill \u00b7 run average"
+      : last ? "Prefill last request" : "Prefill";
+    if (!idle && prefill !== null && natPre === null && gatePre !== null) {
+      preLabel += " \u00b7 gateway estimate";
+    }
+    setSpeedValue(refs, "prefill", prefill, preLabel);
+    // Sparkline parity: the worker's own trend series (history.tok_s and
+    // history.prefill_tok_s_mean, app.js:656-657), so the graph and the
+    // displayed value are the same measurement.
+    var series = (met && met.series) || {};
+    setSpark(pane, "tok_s", series.tok_s, null);
+    setSpark(pane, "prefill", series.prefill_tok_s_mean, null);
+  }
+
+  // Speed min/max (#4968 pattern): the slowest and fastest of the newest
+  // SPEED_KEPT requests, keyed by request id so a repeated sample never
+  // double-counts. A new totals window (a worker restart) starts afresh,
+  // and switching workers resets the window.
+  var SPEED_KEPT = 500;
+  var speedWin = Object.create(null);
+  var speedWinSince = null;
+  var speedWinWorker = null;
+
+  function prefillOf(r) {
+    if (r.prompt_ms > 0 && r.prompt_tokens !== null
+        && r.prompt_tokens !== undefined
+        && r.prompt_tokens - (r.reused || 0) > 0) {
+      return (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000);
+    }
+    return null;
+  }
+
+  function updateSpeedWindow(refs, met) {
+    if (speedWinWorker !== selected) {
+      speedWin = Object.create(null);
+      speedWinWorker = selected;
+      speedWinSince = null;
+    }
+    var totals = (met && met.totals) || {};
+    var since = totals.since === undefined ? null : totals.since;
+    if (speedWinSince !== since) {
+      speedWin = Object.create(null);
+      speedWinSince = since;
+    }
+    var list = (met && met.requests) || [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (r.id !== null && r.id !== undefined) { speedWin[String(r.id)] = r; }
+    }
+    var rows = [];
+    for (var key in speedWin) { rows.push(speedWin[key]); }
+    rows.sort(function (a, b) { return (a.time || 0) - (b.time || 0); });
+    if (rows.length > SPEED_KEPT) { rows = rows.slice(-SPEED_KEPT); }
+    speedWin = Object.create(null);
+    for (var j = 0; j < rows.length; j++) {
+      if (rows[j].id !== null && rows[j].id !== undefined) {
+        speedWin[String(rows[j].id)] = rows[j];
+      }
+    }
+    [["decode", 1], ["prefill", 0]].forEach(function (pair) {
+      var which = pair[0];
+      var get = which === "decode"
+        ? function (r) { return r.decode_tok_s; } : prefillOf;
+      var min = null, max = null, n = 0;
+      for (var k = 0; k < rows.length; k++) {
+        var v = get(rows[k]);
+        if (v === null || v === undefined || !(v > 0)) { continue; }
+        if (min === null || v < min) { min = v; }
+        if (max === null || v > max) { max = v; }
+        n += 1;
+      }
+      var el = refs.speed.rangeEls[which];
+      setText(el, n
+        ? "min " + fnum(min, pair[1]) + " \u00b7 max " + fnum(max, pair[1])
+        : "");
+      setAttr(el, "title", n
+        ? "The slowest and the fastest of the last " + fnum(n)
+          + " requests. The server keeps up to 500." : "");
+    });
+  }
+
+  // P1.5 review: every card updates under its own guard, so one broken
+  // measurement never suppresses the others. VRAM and RAM convert their raw
+  // byte readings to binary GB before display (native app.js: the value in
+  // GB with the total inline as "/ 24 GB"); the raw bytes remain in the
+  // sparkline maxima and the percentage ratios.
+  function updateHardwareCards(pane, refs, met) {
+    var hw = (met && met.hardware) || {};
+    var st = (met && met.hardware_static) || {};
+    var series = (met && met.series) || {};
+    var eng = (met && met.engine) || {};
+    var missing = !!(met && met.metrics_missing);
+    var note = missing ? "metrics unavailable"
+      : isStale(met) ? "telemetry stale" : "";
+
+    guard("gpu-load", refs.gpu.card, function () {
+      setMetricValue(refs, "gpu", hw.gpu_util, 0, "%");
+      setText(refs.gpu.sub, note || (st.gpu_name || ""));
+      setSpark(pane, "gpu_util", series.gpu_util, 100);
+    });
+
+    var vramTotal = hw.gpu_mem_total;
+    var vramHasTotal = vramTotal !== null && vramTotal !== undefined;
+    guard("vram", refs.vram.card, function () {
+      setMetricValue(refs, "vram", gbNum(hw.gpu_mem_used), 1,
+        vramHasTotal ? "/ " + fnum(gbNum(vramTotal), 0) + " GB" : "GB");
+      setText(refs.vram.sub, note
+        || (eng.expert_slots ? fnum(eng.expert_slots) + " experts cached" : ""));
+      setSpark(pane, "gpu_mem_used", series.gpu_mem_used, vramTotal || null);
+    });
+
+    guard("gpu-temp", refs.temp.card, function () {
+      setMetricValue(refs, "temp", hw.gpu_temp, 0, "\u00b0C");
+      setText(refs.temp.sub, note);
+      setSpark(pane, "gpu_temp", series.gpu_temp, 100);
+      setSparkTone(pane, "gpu_temp",
+        hw.gpu_temp !== null && hw.gpu_temp > 85 ? "danger"
+          : hw.gpu_temp !== null && hw.gpu_temp > 70 ? "amber" : "mint");
+    });
+
+    guard("power", refs.power.card, function () {
+      setMetricValue(refs, "power", hw.gpu_power, 0, "W");
+      setText(refs.power.sub,
+        hw.gpu_power_limit === null || hw.gpu_power_limit === undefined
+          ? note : "limit " + fnum(hw.gpu_power_limit, 0) + " W");
+      setSpark(pane, "gpu_power", series.gpu_power, hw.gpu_power_limit || null);
+    });
+
+    guard("pcie", refs.pcie.card, function () {
+      // PCIe: the trained link generation is the headline (native Strata);
+      // the receive rate is the sub-line. A missing link shows an en dash.
+      var pcieGen = hw.gpu_pcie_gen;
+      var pcieWidth = hw.gpu_pcie_width;
+      var hasGen = pcieGen !== null && pcieGen !== undefined;
+      var hasWidth = pcieWidth !== null && pcieWidth !== undefined;
+      if (!hasGen) {
+        setText(refs.pcie.num, DASH);
+        if (refs.pcie.unit) { refs.pcie.unit.hidden = true; }
+      } else {
+        setText(refs.pcie.num, "Gen" + pcieGen);
+        if (refs.pcie.unit) {
+          refs.pcie.unit.hidden = !hasWidth;
+          if (hasWidth) { setText(refs.pcie.unit, "x" + pcieWidth); }
+        }
+      }
+      var rxText = hw.gpu_pcie_rx_mb === null || hw.gpu_pcie_rx_mb === undefined
+        ? ""
+        : fnum(hw.gpu_pcie_rx_mb, hw.gpu_pcie_rx_mb < 10 ? 1 : 0) + " MB/s";
+      var linkText = hasGen
+        ? "PCIe Gen " + pcieGen + (hasWidth ? " \u00d7 " + pcieWidth : "")
+        : "";
+      setText(refs.pcie.sub,
+        [linkText, rxText].filter(Boolean).join(" \u00b7 ")
+        || note || (st.gpu_note || ""));
+      setSpark(pane, "gpu_pcie_rx_mb", series.gpu_pcie_rx_mb, null);
+    });
+
+    guard("cpu", refs.cpu.card, function () {
+      setMetricValue(refs, "cpu", hw.cpu, 0, "%");
+      setText(refs.cpu.sub, note || (st.threads
+        ? (st.cores ? st.cores + " cores \u00b7 " : "")
+          + st.threads + " threads" : ""));
+      setSpark(pane, "cpu", series.cpu, 100);
+    });
+
+    var ramTotal = hw.ram_total;
+    var ramHasTotal = ramTotal !== null && ramTotal !== undefined;
+    var ramPct = hw.ram_used !== null && hw.ram_used !== undefined
+      && ramTotal ? (100 * hw.ram_used) / ramTotal : null;
+    guard("system-ram", refs.ram.card, function () {
+      setMetricValue(refs, "ram", gbNum(hw.ram_used), 1,
+        ramHasTotal ? "/ " + fnum(gbNum(ramTotal), 0) + " GB" : "GB");
+      setText(refs.ram.sub, note);
+      setSpark(pane, "ram_used", series.ram_used, ramTotal || null);
+      setSparkTone(pane, "ram_used",
+        ramPct !== null && ramPct > 92 ? "danger" : "blue");
+    });
+
+    guard("disk", refs.disk.card, function () {
+      setMetricValue(refs, "disk", hw.disk_read_mb, 1, "MB/s");
+      setText(refs.disk.sub, note || (st.psutil === false ? "needs psutil" : ""));
+      setSpark(pane, "disk_read_mb", series.disk_read_mb, null);
+    });
+  }
+
+  function updateMetrics(pane, refs, met, srv) {
+    guard("model", refs.model.card,
+      function () { updateModelCard(refs, met, srv); });
+    guard("speed", refs.speed.card,
+      function () { updateSpeedCard(refs, pane, met); });
+    updateHardwareCards(pane, refs, met);
+  }
+  // ---- context gauge (L06 / M04) --------------------------------------
+  // Open-bottom segmented gauge: cached mint, newly read dark green, answer
+  // blue, free charcoal. Center shows the percent and used/capacity; the
+  // active phase's segment is highlighted. Experts, RAM and temperature bars
+  // sit beneath it.
+  function contextParts(met) {
+    var live = (met && met.live) || {};
+    var eng = (met && met.engine) || {};
+    var capacity = eng.max_context || null;
+    var P = live.prompt_tokens || 0;
+    var reused = live.reused || 0;
+    var generated = live.generated || 0;
+    var cached = Math.min(reused, P);
+    var read = 0;
+    var phase = activeState((met && met.state) || live.phase);
+    if (phase === "reading") {
+      var promptRead = live.prompt_read;
+      read = promptRead === null || promptRead === undefined
+        ? 0 : Math.max(0, Math.min(promptRead - cached, P - cached));
+    } else if (phase === "generating") {
+      read = P - cached;
+    } else {
+      var last = met && met.last_request;
+      if (last) {
+        cached = Math.min(last.reused || 0, last.prompt_tokens || 0);
+        read = Math.max(0, (last.prompt_tokens || 0) - cached);
+        generated = last.output_tokens || 0;
+      }
+    }
+    var answer = Math.max(0, generated);
+    var occupied = cached + read + answer;
+    var free = capacity === null ? null : Math.max(0, capacity - occupied);
+    var pct = capacity ? (100 * occupied / capacity) : null;
+    var activeSeg = phase === "reading" ? "read"
+      : phase === "generating" ? "answer" : "cached";
+    return { capacity: capacity, cached: cached, read: read, answer: answer,
+             free: free, occupied: occupied, pct: pct, activeSeg: activeSeg };
+  }
+
+  // The gauge skeleton is built once; each poll rewrites only the arc
+  // geometry attributes, the percent/sub text, the legend highlight, the
+  // overflow notice and the three bars beneath.
+  function barShell(key, label) {
+    return '<div class="ctx-bar" data-bar="' + key + '">'
+      + '<div class="bar-label"><span class="bar-name">' + label + "</span>"
+      + '<span class="bar-val" data-bar-val></span></div>'
+      + '<div class="bar-track"><div class="bar-fill" data-tone="mint"'
+      + ' style="width: 0%"></div></div></div>';
+  }
+
+  function ctxShell() {
+    var segs = [["cached", "#34d399"], ["read", "#1f7a5a"],
+                ["answer", "#3aa9ff"], ["free", "#3a4048"]];
+    var circles = segs.map(function (s) {
+      return '<circle data-seg="' + s[0] + '" cx="50" cy="50" r="40"'
+        + ' fill="none" stroke="' + s[1] + '" stroke-width="8"'
+        + ' stroke-dasharray="0 251.33" stroke-dashoffset="0"'
+        + ' transform="rotate(135 50 50)"/>';
+    }).join("");
+    var legend = [["cached", "Cached", "sw--mint"], ["read", "Reading",
+      "sw--darkgreen"], ["answer", "Answer", "sw--blue"],
+      ["free", "Free", "sw--charcoal"]].map(function (row) {
+      return '<span data-seg="' + row[0] + '"><span class="sw ' + row[2]
+        + '"></span>' + row[1] + "</span>";
+    }).join("");
+    return '<div class="card ctx-card" data-ref="ctx-card">'
+      + '<div class="card-title">Context fill</div>'
+      + '<div class="ctx-gauge"><svg viewBox="0 0 100 100" role="img">'
+      + circles + "</svg>"
+      + '<div class="ctx-label"><div class="ctx-pct"></div>'
+      + '<div class="ctx-sub"></div></div></div>'
+      + '<div class="ctx-legend">' + legend + "</div>"
+      + '<div class="ctx-overflow" hidden>Exceeds the context window</div>'
+      + '<div class="ctx-bars">' + barShell("experts", "Experts")
+      + barShell("ram", "System RAM")
+      + barShell("temp", "GPU temperature") + "</div></div>";
+  }
+
+  function buildCtxRefs(pane) {
+    var card = pane.querySelector('[data-ref="ctx-card"]');
+    var circleEls = card.querySelectorAll("circle");
+    var circles = {};
+    for (var i = 0; i < circleEls.length; i++) {
+      circles[circleEls[i].getAttribute("data-seg")] = circleEls[i];
+    }
+    var legendEls = card.querySelectorAll("[data-seg]");
+    var legend = {};
+    for (var j = 0; j < legendEls.length; j++) {
+      if (legendEls[j].tagName === "SPAN") {
+        legend[legendEls[j].getAttribute("data-seg")] = legendEls[j];
+      }
+    }
+    var barEls = card.querySelectorAll(".ctx-bar");
+    var bars = {};
+    for (var b = 0; b < barEls.length; b++) {
+      var key = barEls[b].getAttribute("data-bar");
+      bars[key] = {
+        card: barEls[b],
+        name: barEls[b].querySelector(".bar-name"),
+        val: barEls[b].querySelector(".bar-val"),
+        fill: barEls[b].querySelector(".bar-fill"),
+      };
+    }
+    return {
+      card: card,
+      circles: circles,
+      legend: legend,
+      pct: card.querySelector(".ctx-pct"),
+      sub: card.querySelector(".ctx-sub"),
+      overflow: card.querySelector(".ctx-overflow"),
+      bars: bars,
+    };
+  }
+
+  function updateContext(refs, met) {
+    var parts = contextParts(met);
+    var hw = (met && met.hardware) || {};
+    var eng = (met && met.engine) || {};
+    var st = (met && met.hardware_static) || {};
+    var pctClass = parts.pct !== null && parts.pct > 95 ? " danger"
+      : parts.pct !== null && parts.pct > 80 ? " warn" : "";
+    setText(refs.pct, parts.pct === null ? DASH : fnum(parts.pct, 0) + "%");
+    setCls(refs.pct, "ctx-pct" + pctClass);
+    setText(refs.sub, parts.capacity === null
+      ? "capacity unknown"
+      : kfmt(parts.occupied) + " / " + kfmt(parts.capacity));
+    // Cached mint, newly read dark green, answer blue, free charcoal; the
+    // active phase's segment is highlighted.
+    var r = 40, C = 2 * Math.PI * r, arc = 0.75 * C;
+    var total = parts.occupied + (parts.free || 0);
+    var segs = [["cached", parts.cached], ["read", parts.read],
+                ["answer", parts.answer],
+                ["free", parts.free === null ? 0 : parts.free]];
+    var cum = 0;
+    for (var i = 0; i < segs.length; i++) {
+      var frac = total > 0 ? segs[i][1] / total : 0;
+      var len = frac * arc;
+      var el = refs.circles[segs[i][0]];
+      if (!el) { continue; }
+      setAttr(el, "stroke-width", segs[i][0] === parts.activeSeg ? "11" : "8");
+      setAttr(el, "stroke-dasharray",
+        len.toFixed(2) + " " + (C - len).toFixed(2));
+      setAttr(el, "stroke-dashoffset", (-cum).toFixed(2));
+      cum += len;
+    }
+    for (var key in refs.legend) {
+      setCls(refs.legend[key], key === parts.activeSeg ? "is-now" : "");
+    }
+    setHidden(refs.overflow, !(parts.pct !== null && parts.pct > 100));
+    // "Experts in VRAM" mirrors Strata's native Monitor row exactly:
+    // text `fmt(expert_slots) · gb(expert_cache_mib) GB` and bar width
+    // `min(100, 100 * cacheBytes / gpu_mem_total)` (terminal/serve/web/
+    // app.js:750-751). The denominator is the live GPU total in bytes —
+    // hardware_static.gpu_vram_total_mib is null on every real server, so
+    // gating the fill on it left the bar inactive. The row renders whenever
+    // the engine reports slots; without slots a raw-MiB fallback keeps the
+    // old reading when a cache size is still reported.
+    var slots = eng.expert_slots;
+    var expertMib = eng.expert_cache_mib;
+    var gpuTotal = hw.gpu_mem_total;
+    var hasSlots = slots !== null && slots !== undefined && slots > 0;
+    var hasCache = expertMib !== null && expertMib !== undefined;
+    setHidden(refs.bars.experts.card, !hasSlots && !(hasCache && !!gpuTotal));
+    if (hasSlots) {
+      var cacheBytes = (hasCache ? expertMib : 0) * 1048576;
+      setText(refs.bars.experts.name, "Experts in VRAM");
+      setText(refs.bars.experts.val, fnum(slots, 0)
+        + " \u00b7 " + gb(cacheBytes, 1) + " GB");
+      setWidth(refs.bars.experts.fill,
+        hasCache && gpuTotal
+          ? Math.min(100, (100 * cacheBytes) / gpuTotal) : null);
+      setAttr(refs.bars.experts.fill, "data-tone", "mint");
+    } else if (hasCache && gpuTotal) {
+      setText(refs.bars.experts.name, "Experts");
+      setText(refs.bars.experts.val, fnum(expertMib, 0) + " MiB");
+      setWidth(refs.bars.experts.fill,
+        Math.min(100, (100 * expertMib * 1048576) / gpuTotal));
+      setAttr(refs.bars.experts.fill, "data-tone", "mint");
+    }
+    var ramPct = hw.ram_used !== null && hw.ram_used !== undefined
+      && hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : null;
+    // Native Strata shows "used / total GB" (terminal/serve/web/app.js:752
+    // `gb(ram_used) / gb(ram_total, 0) GB`); keep the used-only form when the
+    // total is unknown and the en dash when no reading exists.
+    var ramUsedKnown = hw.ram_used !== null && hw.ram_used !== undefined;
+    setText(refs.bars.ram.val,
+      !ramUsedKnown ? DASH
+        : hw.ram_total
+          ? gb(hw.ram_used, 1) + " / " + gb(hw.ram_total, 0) + " GB"
+          : gb(hw.ram_used, 1) + " GB");
+    setWidth(refs.bars.ram.fill, ramPct);
+    setAttr(refs.bars.ram.fill, "data-tone",
+      ramPct !== null && ramPct > 92 ? "danger" : "mint");
+    var hasTemp = hw.gpu_temp !== null && hw.gpu_temp !== undefined;
+    setText(refs.bars.temp.val, hasTemp ? fnum(hw.gpu_temp, 0) + " \u00b0C" : DASH);
+    setWidth(refs.bars.temp.fill, hasTemp ? hw.gpu_temp : null);
+    setAttr(refs.bars.temp.fill, "data-tone",
+      hasTemp && hw.gpu_temp > 85 ? "danger"
+        : hasTemp && hw.gpu_temp > 70 ? "warn" : "mint");
+  }
+  // ---- recent requests (L06 / M05) ------------------------------------
+  // Newest first, sticky header, default 12 rows, expansion to the retained
+  // window; scroll, expansion and focus survive the 1 s refresh. Prefill is
+  // derived, never read: 1000 * fresh / prompt_ms for positive fresh tokens.
+  var showAllReq = false;
+
+  function prefillRate(r) {
+    var fresh = (r.prompt_tokens || 0) - (r.reused || 0);
+    if (fresh > 0 && r.prompt_ms && r.prompt_ms > 0) {
+      return 1000 * fresh / r.prompt_ms;
+    }
+    return null;
+  }
+
+  function durationS(r) {
+    if (r.duration_s !== null && r.duration_s !== undefined) {
+      return r.duration_s;
+    }
+    var ms = (r.prompt_ms || 0) + (r.decode_ms || 0);
+    return ms > 0 ? ms / 1000 : null;
+  }
+
+  // The table skeleton is built once; rows are reconciled by stable request
+  // id and their cells patched in place, so the scroll offset, the expansion
+  // state and keyboard focus survive the 1 s refresh untouched.
+  function reqShell() {
+    return '<div class="card req-card" data-ref="req-card">'
+      + '<div class="card-title">Recent requests</div>'
+      + '<div class="req-scroll" data-ref="req-scroll"><table'
+      + ' class="req-table"><thead><tr><th>Time</th><th>Status</th>'
+      + "<th>Prompt</th><th>Reused</th><th>Output</th><th>Prefill tok/s</th>"
+      + "<th>Decode tok/s</th><th>Duration</th></tr></thead>"
+      + '<tbody data-ref="req-body"></tbody></table></div>'
+      + '<div class="req-foot"><span class="muted" data-ref="req-count">'
+      + '</span><button type="button" data-action="expand-req" hidden>'
+      + "</button></div></div>";
+  }
+
+  function buildReqRefs(pane) {
+    var card = pane.querySelector('[data-ref="req-card"]');
+    return {
+      card: card,
+      scroll: card.querySelector('[data-ref="req-scroll"]'),
+      body: card.querySelector('[data-ref="req-body"]'),
+      count: card.querySelector('[data-ref="req-count"]'),
+      expand: card.querySelector('[data-action="expand-req"]'),
+      rows: Object.create(null),
+      empty: null,
+    };
+  }
+
+  function buildReqRow() {
+    var tr = document.createElement("tr");
+    var cells = [];
+    for (var i = 0; i < 8; i++) {
+      var td = document.createElement("td");
+      if (i >= 2) { td.className = "num"; }
+      tr.appendChild(td);
+      cells.push(td);
+    }
+    // The status badge is built once with its row and patched in place every
+    // poll (class + text only), so polling never rebuilds the table row and
+    // a stale badge colour cannot survive: each update writes the full class.
+    var badge = document.createElement("span");
+    badge.className = "req-status";
+    cells[1].appendChild(badge);
+    return { root: tr, cells: cells, badge: badge };
+  }
+
+  // P1.5 status parity (owner directive): native Strata maps finish reasons to
+  // human-readable badges (terminal/serve/web/app.js:767-771) — stop "Done",
+  // length "Max tokens", cancel "Stopped", disconnect "Closed", error "Error",
+  // timeout "Timeout". Done and Max tokens are neutral, the stopped family is
+  // warning, Error is error. A missing reason renders an en dash; an unknown
+  // reason renders as safely set text (never as markup). The raw reason stays
+  // untouched in the API response and the diagnostics card.
+  var FINISH_BADGE = {
+    stop: ["", "Done"],
+    length: ["", "Max tokens"],
+    cancel: ["warn", "Stopped"],
+    disconnect: ["warn", "Closed"],
+    error: ["danger", "Error"],
+    timeout: ["warn", "Timeout"],
+  };
+
+  function reqKey(r, i) {
+    return r.id !== null && r.id !== undefined
+      ? "id:" + r.id : "row:" + i + ":" + (r.time || 0);
+  }
+
+  function numText(v, digits) {
+    return v === null || v === undefined ? DASH : fnum(v, digits);
+  }
+
+  function updateReqRow(row, r) {
+    var pre = prefillRate(r);
+    var dur = durationS(r);
+    setText(row.cells[0], clock(r.time));
+    var mapped = r.finish === null || r.finish === undefined
+      ? null : FINISH_BADGE[r.finish];
+    var cls, text;
+    if (mapped) {
+      cls = mapped[0];
+      text = mapped[1];
+    } else {
+      cls = "";
+      text = r.finish === null || r.finish === undefined || r.finish === ""
+        ? DASH : String(r.finish);
+    }
+    setCls(row.badge, "req-status" + (cls ? " req-status--" + cls : ""));
+    setText(row.badge, text);
+    setText(row.cells[2], numText(r.prompt_tokens, 0));
+    setText(row.cells[3], numText(r.reused, 0));
+    setText(row.cells[4], numText(r.output_tokens, 0));
+    // Native precision (app.js:781): prefill is an integer, decode one
+    // decimal; thousands grouping comes from fnum.
+    setText(row.cells[5], pre === null ? DASH : fnum(pre, 0));
+    setText(row.cells[6], numText(r.decode_tok_s, 1));
+    setText(row.cells[7], dur === null ? DASH : fnum(dur, 1) + " s");
+  }
+
+  function updateReqCard(refs, met) {
+    var list = ((met && met.requests) || []).slice();
+    list.sort(function (a, b) { return (b.time || 0) - (a.time || 0); });
+    var kept = (met && met.requests_kept) || list.length;
+    var shown = showAllReq ? list : list.slice(0, 12);
+    var seen = Object.create(null);
+    for (var i = 0; i < shown.length; i++) {
+      var key = reqKey(shown[i], i);
+      seen[key] = true;
+      var row = refs.rows[key];
+      if (!row) { row = refs.rows[key] = buildReqRow(); }
+      updateReqRow(row, shown[i]);
+      refs.body.appendChild(row.root);   // moves, never rebuilds
+    }
+    for (var gone in refs.rows) {
+      if (!seen[gone]) {
+        if (refs.rows[gone].root.parentNode) {
+          refs.rows[gone].root.parentNode.removeChild(refs.rows[gone].root);
+        }
+        delete refs.rows[gone];
+      }
+    }
+    if (!shown.length && !refs.empty) {
+      var tr = document.createElement("tr");
+      var td = document.createElement("td");
+      td.setAttribute("colspan", "8");
+      td.textContent = "No requests recorded yet.";
+      tr.appendChild(td);
+      refs.empty = tr;
+    }
+    if (refs.empty) {
+      setHidden(refs.empty, shown.length > 0);
+      if (!shown.length && refs.empty.parentNode !== refs.body) {
+        refs.body.appendChild(refs.empty);
+      }
+    }
+    setText(refs.count, shown.length + " of " + kept + " requests");
+    var expandable = list.length > shown.length || showAllReq;
+    setHidden(refs.expand, !expandable);
+    if (expandable) {
+      setText(refs.expand, showAllReq ? "Show latest 12"
+        : "Show all " + kept + " retained");
+    }
+  }
+  // ---- summary cards (L07 / M05) --------------------------------------
+  function cacheState(v) {
+    if (v === null || v === undefined) { return DASH; }
+    if (typeof v === "boolean") { return v ? "enabled" : "disabled"; }
+    return String(v);
+  }
+
+  // Summary cards: fixed key/value rows built once, patched in place every
+  // poll. The two <details> blocks keep their open/closed state because the
+  // <details> element itself is never replaced.
+  function kvShell(rows) {
+    return rows.map(function (label) {
+      return "<dt>" + esc(label) + "</dt><dd></dd>";
+    }).join("");
+  }
+
+  function summariesShell() {
+    return '<div class="summary-row">'
+      + '<div class="card summary-card"><div class="card-title">'
+      + 'Conversation cache</div><dl data-ref="cache-kv">'
+      + kvShell(["State", "Last reuse", "Cumulative reuse",
+                 "Requests reusing", "Restores / evictions"])
+      + '</dl><div class="metric-sub" data-ref="cache-note"></div></div>'
+      + '<div class="card summary-card"><div class="card-title">'
+      + 'Session totals</div><dl data-ref="totals-kv">'
+      + kvShell(["Since", "Requests", "Prompt tokens", "Reused tokens",
+                 "Output tokens", "Prefill / decode time"])
+      + "</dl></div></div>"
+      + '<details class="diag"><summary>Request diagnostics</summary>'
+      + '<div class="inner" data-ref="diag-none" hidden>Last request: '
+      + 'none</div><dl data-ref="diag-kv">'
+      + kvShell(["Request", "Finish", "First token",
+                 "Drafts offered / accepted"]) + "</dl></details>"
+      + '<details class="diag"><summary>Sample History</summary>'
+      + '<div class="inner table-wrap"><table><thead><tr><th>Time</th>'
+      + "<th>State</th><th>Prompt</th><th>Generated</th></tr></thead>"
+      + '<tbody data-ref="hist-body"></tbody></table></div></details>';
+  }
+
+  function kvRefs(card, key) {
+    var dds = card.querySelector('[data-ref="' + key + '"]').querySelectorAll("dd");
+    var map = Object.create(null);
+    for (var i = 0; i < dds.length; i++) {
+      map[i] = dds[i];
+    }
+    return map;
+  }
+
+  function buildSumRefs(pane) {
+    var cacheCard = pane.querySelector(".summary-card");
+    var totalsCard = pane.querySelectorAll(".summary-card")[1];
+    var diag = pane.querySelectorAll("details.diag")[0];
+    var hist = pane.querySelectorAll("details.diag")[1];
+    // P1.5 nav persistence: every skeleton (re)built for any worker restores
+    // the saved disclosure states; toggles persist. The elements are never
+    // replaced afterwards, so silent updates keep them intact.
+    diag.open = !!navState.diag;
+    hist.open = !!navState.hist;
+    diag.addEventListener("toggle", function () {
+      navState.diag = !!diag.open;
+      navSave(navState);
+    });
+    hist.addEventListener("toggle", function () {
+      navState.hist = !!hist.open;
+      navSave(navState);
+    });
+    return {
+      cacheCard: cacheCard,
+      totalsCard: totalsCard,
+      diag: diag,
+      hist: hist,
+      cacheVals: kvRefs(cacheCard, "cache-kv"),
+      cacheNote: cacheCard.querySelector('[data-ref="cache-note"]'),
+      totalsVals: kvRefs(totalsCard, "totals-kv"),
+      diagNone: diag.querySelector('[data-ref="diag-none"]'),
+      diagVals: kvRefs(diag, "diag-kv"),
+      histBody: hist.querySelector('[data-ref="hist-body"]'),
+      histRows: Object.create(null),
+    };
+  }
+
+  function setNumText(el, value, format) {
+    if (!el) { return; }
+    if (value === null || value === undefined) { setText(el, DASH); return; }
+    setText(el, format(value));
+  }
+
+  // P1.5 review: each summary section updates under its own guard, so one
+  // broken section never suppresses the others.
+  function updateSummaries(refs, met) {
+    var cache = (met && met.conversation_cache) || {};
+    var totals = (met && met.totals) || {};
+    var note = met && met.metrics_missing ? "metrics unavailable"
+      : isStale(met) ? "telemetry stale" : "";
+
+    guard("conversation-cache", refs.cacheCard, function () {
+      setText(refs.cacheVals[0], cacheState(cache.enabled));
+      setText(refs.cacheVals[1], cache.last_at ? clock(cache.last_at) : "never");
+      setNumText(refs.cacheVals[2], cache.reused_tokens, function (v) {
+        return kfmt(v) + " tokens";
+      });
+      setNumText(refs.cacheVals[3], cache.requests_reused, function (v) {
+        return v + " of " + (cache.requests === null || cache.requests === undefined
+          ? DASH : cache.requests);
+      });
+      setNumText(refs.cacheVals[4], cache.restores, function (v) {
+        return cache.evictions === null || cache.evictions === undefined
+          ? DASH : v + " / " + cache.evictions;
+      });
+      setText(refs.cacheNote, note);
+    });
+
+    guard("session-totals", refs.totalsCard, function () {
+      setText(refs.totalsVals[0], totals.since ? stamp(totals.since) : "never");
+      setNumText(refs.totalsVals[1], totals.requests, function (v) {
+        return String(v);
+      });
+      setNumText(refs.totalsVals[2], totals.prompt_tokens, kfmt);
+      setNumText(refs.totalsVals[3], totals.reused, kfmt);
+      setNumText(refs.totalsVals[4], totals.output_tokens, kfmt);
+      setNumText(refs.totalsVals[5],
+        totals.prompt_ms === null || totals.decode_ms === null
+          ? null : totals.prompt_ms, function () {
+          return fmt(totals.prompt_ms / 1000, 1) + " s / "
+            + fmt(totals.decode_ms / 1000, 1) + " s";
+        });
+    });
+
+    var last = met && met.last_request;
+    guard("diagnostics", refs.diag, function () {
+      setHidden(refs.diagNone, !!last);
+      if (last) {
+        setText(refs.diagVals[0], last.id || "?");
+        setText(refs.diagVals[1], last.finish || "?");
+        setNumText(refs.diagVals[2], last.first_token_s, function (v) {
+          return fmt(v, 2) + " s";
+        });
+        setNumText(refs.diagVals[3], last.drafts_offered, function (v) {
+          return v + " / " + last.drafts_accepted;
+        });
+      }
+    });
+
+    var history = (met && met.history) || [];
+    guard("history", refs.hist, function () {
+      var seen = Object.create(null);
+      for (var i = 0; i < history.length; i++) {
+        var h = history[i];
+        var key = "h:" + (h.wall || 0) + ":" + (h.state || "");
+        seen[key] = true;
+        var row = refs.histRows[key];
+        if (!row) {
+          row = refs.histRows[key] = { root: document.createElement("tr") };
+          var cells = [];
+          for (var c = 0; c < 4; c++) {
+            var td = document.createElement("td");
+            if (c >= 2) { td.className = "num"; }
+            row.root.appendChild(td);
+            cells.push(td);
+          }
+          row.cells = cells;
+        }
+        setText(row.cells[0], clock(h.wall));
+        setText(row.cells[1], h.state || "?");
+        setText(row.cells[2], h.prompt_tokens === null
+          || h.prompt_tokens === undefined ? DASH : String(h.prompt_tokens));
+        setText(row.cells[3], h.generated === null
+          || h.generated === undefined ? DASH : String(h.generated));
+        refs.histBody.appendChild(row.root);   // moves, never rebuilds
+      }
+      for (var gone in refs.histRows) {
+        if (!seen[gone]) {
+          var node = refs.histRows[gone].root;
+          if (node.parentNode) { node.parentNode.removeChild(node); }
+          delete refs.histRows[gone];
+        }
+      }
+    });
+  }
+  // ---- About tab (M06) --------------------------------------------------
+  // Engine version, model, context, KV cache and residency, experts,
+  // speculation, vision, GPU, CPU and RAM, plus copyable gateway connection
+  // details that use the gateway's routable model ID and external URL
+  // (including any mounted path prefix). Worker credentials are never shown.
+  function gatewayBase() {
+    var origin = (window.location && window.location.origin) || "";
+    var path = (window.location && window.location.pathname) || "/";
+    var idx = path.lastIndexOf("/");
+    return origin + (idx > 0 ? path.slice(0, idx + 1) : "/");
+  }
+
+  // P1.5 silent updates: the About pane is built once per worker with a
+  // fixed set of labelled rows; every poll patches the value cells in
+  // place. The connection card keeps its input element, so focus and any
+  // text selection inside it survive; only its value changes when the
+  // routable model id changes.
+  var ABOUT_LABELS = ["Engine version", "Model", "Context", "KV cache",
+    "KV resident", "Expert slots", "Expert cache", "Speculation",
+    "Drafting", "MTP max", "Lookup", "Vision in", "Vision out",
+    "Conditional vectors", "GPU", "GPU note", "CPU", "System RAM"];
+
+  // Same rendering as textOf but unescaped: setText assigns textContent.
+  function rawText(v) {
+    if (v === null || v === undefined) { return null; }
+    if (typeof v === "boolean") { return v ? "yes" : "no"; }
+    if (typeof v === "object") { return JSON.stringify(v); }
+    return String(v);
+  }
+
+  function buildAboutPane(pane) {
+    var dl = ABOUT_LABELS.map(function (label, i) {
+      return "<dt>" + esc(label) + '</dt><dd data-ref="about-v-' + i + '"></dd>';
+    }).join("");
+    pane.innerHTML = '<div class="settings-grid"><div class="card">'
+      + '<div class="card-title">Worker</div><dl>' + dl + "</dl></div>"
+      + '<div class="card"><div class="card-title">Gateway connection</div>'
+      + '<dl><dt>URL</dt><dd data-ref="about-url"></dd>'
+      + '<dt>Model ID</dt><dd data-ref="about-model"></dd></dl>'
+      + '<div class="field-row"><input type="text" readonly'
+      + ' data-focus="conn-curl" data-ref="about-curl">'
+      + '<button type="button" data-action="copy" data-focus="copy-btn">'
+      + "Copy</button></div>"
+      + '<div class="muted">The gateway key is read from gateway.json; it is '
+      + "never shown here.</div></div></div>";
+    var vals = {};
+    for (var i = 0; i < ABOUT_LABELS.length; i++) {
+      vals[i] = pane.querySelector('[data-ref="about-v-' + i + '"]');
+    }
+    return {
+      vals: vals,
+      url: pane.querySelector('[data-ref="about-url"]'),
+      model: pane.querySelector('[data-ref="about-model"]'),
+      curl: pane.querySelector('[data-ref="about-curl"]'),
+    };
+  }
+
+  function updateAbout(cache, srv, met) {
+    var refs = cache.about;
+    var eng = (met && met.engine) || {};
+    var st = (met && met.hardware_static) || {};
+    var hw = (met && met.hardware) || {};
+    var models = (srv && srv.models) || [];
+    var values = [
+      rawText(eng.version),
+      rawText(eng.model),
+      eng.max_context === null || eng.max_context === undefined
+        ? null : kfmt(eng.max_context),
+      rawText(eng.kv),
+      rawText(eng.kv_resident),
+      eng.expert_slots === null || eng.expert_slots === undefined
+        ? null : String(eng.expert_slots),
+      eng.expert_cache_mib === null || eng.expert_cache_mib === undefined
+        ? null : eng.expert_cache_mib + " MiB",
+      rawText(eng.spec),
+      rawText(eng.drafting),
+      rawText(eng.mtp_max),
+      rawText(eng.lookup),
+      rawText(eng.images),
+      rawText(eng.gen),
+      rawText(eng.cvec),
+      st.gpu_name ? st.gpu_name + (st.gpu_count
+        ? " (\u00d7" + st.gpu_count + ")" : "") : null,
+      rawText(st.gpu_note),
+      st.cpu_name ? st.cpu_name + (st.cores
+        ? " (\u00d7" + st.cores + " cores"
+          + (st.threads ? ", " + st.threads + " threads" : "") + ")" : "")
+        : null,
+      hw.ram_total ? (gb(hw.ram_total, 1) || DASH) + " GB" : null,
+    ];
+    for (var i = 0; i < values.length; i++) {
+      setText(refs.vals[i],
+        values[i] === null || values[i] === "" ? DASH : values[i]);
+    }
+    var modelId = models.length
+      ? (models[0].public_id || models[0].model_id) : null;
+    var base = gatewayBase();
+    setText(refs.url, base);
+    setText(refs.model, modelId || DASH);
+    // The JSON body uses single-quoted JS strings so the emitted script
+    // carries no backslash escapes (Python consumes them once).
+    var jsonBody = '{"model":"' + (modelId || "MODEL_ID")
+      + '","messages":[{"role":"user","content":"hello"}]}';
+    var curl = "curl -s " + base + "v1/chat/completions"
+      + ' -H "Authorization: Bearer $GATEWAY_KEY"'
+      + ' -H "Content-Type: application/json"'
+      + " -d " + "'" + jsonBody + "'";
+    if (refs.curl && refs.curl.value !== curl) { refs.curl.value = curl; }
+  }
+  // ---- Settings tab (M07/M08) -------------------------------------------
+  // Shared defaults (subsequent requests) beside persisted configuration
+  // (next model start). Unavailable, read-only and inherited values are
+  // distinguished; one unavailable endpoint never disables the other group
+  // or monitoring. Saves confirm before writing, send the current revision,
+  // reject stale revisions and never restart the model.
+  // P1.5 silent updates: settings revisions are tracked per worker and the
+  // groups are loaded once on selection and after saves — never on the
+  // monitoring tick — so typing in a field is never interrupted. Every DOM
+  // lookup is scoped to the worker's own cached pane, so cached skeletons
+  // of other workers cannot collide on ids.
+  var settingsRevision = Object.create(null);   // worker -> {shared, config}
+
+  function revsFor(name) {
+    if (!settingsRevision[name]) {
+      settingsRevision[name] = { shared: 0, config: 0 };
+    }
+    return settingsRevision[name];
+  }
+
+  function draftFor(name, scope) {
+    settingsDraft[name] = settingsDraft[name]
+      || { settings: {}, config: {} };
+    return settingsDraft[name][scope === "config" ? "config" : "settings"];
+  }
+
+  function settingsSkeleton() {
+    return '<div class="settings-grid">'
+      + '<div class="card settings-group" data-scope="settings">'
+      + '<div class="card-title">Shared '
+      + 'defaults</div><div class="settings-note muted">Applied to '
+      + "subsequent requests; no model restart.</div>"
+      + '<div id="settings-shared">Loading\u2026</div></div>'
+      + '<div class="card settings-group" data-scope="config">'
+      + '<div class="card-title">Persisted '
+      + 'configuration</div><div class="settings-note muted">Stored for '
+      + "the next model start; the running model is not restarted.</div>"
+      + '<div id="settings-config">Loading\u2026</div></div>'
+      + '</div><div class="msg" id="settings-msg"></div>';
+  }
+
+  function buildSettingsPane(pane) {
+    pane.innerHTML = settingsSkeleton();
+    return { pane: pane };
+  }
+
+  function settingsBox(cache, scope) {
+    return cache.root.querySelector(
+      scope === "config" ? "#settings-config" : "#settings-shared");
+  }
+
+  function unavailableGroup(cache, scope, message) {
+    var box = settingsBox(cache, scope);
+    if (box) { box.innerHTML = '<div class="msg err">' + esc(message) + "</div>"; }
+  }
+
+  function settingsMsg(cache, message, isError) {
+    var box = cache.root.querySelector("#settings-msg");
+    if (box) {
+      box.textContent = message;
+      box.className = "msg" + (isError ? " err" : " ok");
+    }
+  }
+
+  // M07: each group loads on its own; a failed endpoint only marks its own
+  // group unavailable and leaves monitoring and the other group working.
+  function loadSettings(cache) {
+    var name = cache.name;
+    fetchJson("/admin/worker/settings?server=" + encodeURIComponent(name))
+      .then(function (data) { renderSharedGroup(cache, data); })
+      .catch(function () {
+        unavailableGroup(cache, "settings", "Shared defaults unavailable");
+      });
+    fetchJson("/admin/worker/config?server=" + encodeURIComponent(name))
+      .then(function (data) { renderConfigGroup(cache, data); })
+      .catch(function () {
+        unavailableGroup(cache, "config", "Persisted configuration unavailable");
+      });
+  }
+
+  function fieldRow(key, value, draft, help) {
+    var inherited = value === null || value === undefined;
+    var current = draft && Object.prototype.hasOwnProperty.call(draft, key)
+      ? draft[key] : value;
+    var shown = current === null || current === undefined ? "" : String(current);
+    var label = esc(key) + (inherited
+      ? ' <span class="inherit-tag">inherited</span>' : "");
+    return '<div class="field-row"><label title="' + attr(help || "") + '">'
+      + label + "</label>"
+      + '<input type="text" data-field="' + attr(key) + '" data-focus="f-'
+      + attr(key) + '" value="' + attr(shown) + '"'
+      + (inherited ? ' placeholder="inherited"' : "") + ">"
+      + '<button data-action="reset-field" data-field="' + attr(key) + '"'
+      + (inherited ? " disabled" : "") + ">Reset</button></div>";
+  }
+
+  function renderSharedGroup(cache, data) {
+    var box = settingsBox(cache, "settings");
+    if (!box) { return; }
+    revsFor(cache.name).shared = data.revision || 0;
+    var defaults = (data.fields && data.fields.defaults) || {};
+    var draft = draftFor(cache.name, "settings");
+    var rows = Object.keys(defaults).map(function (key) {
+      return fieldRow(key, defaults[key], draft);
+    }).join("") || '<div class="muted">The worker reported no shared defaults.'
+      + "</div>";
+    var canUndo = !!data.undo;
+    box.innerHTML = rows + '<div class="settings-foot">'
+      + '<button data-action="save" data-scope="settings">Apply to '
+      + "requests</button>"
+      + '<button data-action="rollback" data-scope="settings"'
+      + (canUndo ? "" : " disabled") + ">Undo last save</button>"
+      + "</div>";
+  }
+  function renderConfigGroup(cache, data) {
+    var box = settingsBox(cache, "config");
+    if (!box) { return; }
+    revsFor(cache.name).config = data.revision || 0;
+    var fields = data.fields || {};
+    var keys = fields.keys || [];
+    var draft = draftFor(cache.name, "config");
+    var rows = keys.map(function (entry) {
+      // The worker publishes each persisted key as {key, value, help, kind,
+      // choices?} (runconfig.view); tolerate a bare string too. A blank input
+      // means "leave unchanged", an empty value on save inherits the default.
+      var key = typeof entry === "string"
+        ? entry : String((entry && entry.key) || "");
+      var value = typeof entry === "string"
+        ? null : (entry ? entry.value : null);
+      var help = typeof entry === "string"
+        ? "" : String((entry && entry.help) || "");
+      if (!key) { return ""; }
+      return fieldRow(key, value, draft, help);
+    }).join("") || '<div class="muted">The worker reported no persisted keys.'
+      + "</div>";
+    var note = fields.note
+      ? '<div class="settings-note muted">' + esc(fields.note) + "</div>" : "";
+    box.innerHTML = note + rows + '<div class="settings-foot">'
+      + '<button data-action="save" data-scope="config">Save for next '
+      + "start</button></div>";
+  }
+
+  function settingsPost(cache, scope, body) {
+    return fetch(
+      "/admin/worker/" + scope + "?server=" + encodeURIComponent(cache.name), {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json",
+                   "X-Strata-Confirm": "worker-settings" },
+        body: JSON.stringify(body),
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; })
+          .then(function (parsed) { return { status: resp.status, body: parsed }; });
+      });
+  }
+
+  function reportSettingsResult(cache, out) {
+    var err = out.body && out.body.error;
+    if (err) {
+      var extra = err.problems && err.problems.length
+        ? " (" + err.problems.map(function (p) {
+            return p.key ? p.key + ": " + p.message : p.message;
+          }).join("; ") + ")" : "";
+      settingsMsg(cache, "error: " + (err.message || err.code || "?") + extra,
+        true);
+      return;
+    }
+    var rev = out.body.revision;
+    revsFor(cache.name)[out.body.scope === "config" ? "config" : "shared"] =
+      rev || 0;
+    settingsMsg(cache, "saved revision " + (rev === undefined ? "?" : rev)
+      + (out.body.changed && out.body.changed.length
+        ? ": " + out.body.changed.join(", ") : ""), false);
+    settingsDraft[cache.name] = null;   // edits applied; drafts retire
+    loadSettings(cache);                // refresh both groups from the worker
+  }
+
+  function saveSettings(cache, scope) {
+    var box = settingsBox(cache, scope === "config" ? "config" : "settings");
+    var inputs = box && box.querySelectorAll
+      ? box.querySelectorAll("[data-field]") : [];
+    var changes = {};
+    for (var i = 0; i < inputs.length; i++) {
+      var key = inputs[i].getAttribute("data-field");
+      var raw = inputs[i].value;
+      changes[key] = raw === "" ? null : raw;   // empty inherits the default
+    }
+    if (!Object.keys(changes).length) {
+      settingsMsg(cache, "nothing to save", true); return;
+    }
+    settingsPost(cache, scope, {
+      confirm: true,
+      revision: revsFor(cache.name)[scope === "config" ? "config" : "shared"],
+      changes: changes,
+    }).then(function (out) { reportSettingsResult(cache, out); })
+      .catch(function () {
+        settingsMsg(cache, "save failed - retrying", true);
+      });
+  }
+
+  function rollbackSettings(cache, scope) {
+    settingsPost(cache, scope, {
+      confirm: true,
+      revision: revsFor(cache.name)[scope === "config" ? "config" : "shared"],
+      rollback: true,
+    }).then(function (out) { reportSettingsResult(cache, out); })
+      .catch(function () {
+        settingsMsg(cache, "undo failed - retrying", true);
+      });
+  }
+  // ---- polling (L01 / M09) ---------------------------------------------
+  // One shared upstream sample per worker per second feeds every viewer; the
+  // page re-polls every second and retries on failure. A failed initial load
+  // replaces "Loading..." with a visible error; after the first success a
+  // failed poll only marks the meta line while polling continues.
+  // P1.5 review: classify what a failed poll actually was. A network
+  // failure, an HTTP status, an expired session, an invalid JSON body and an
+  // unusable payload are different states; the meta line names the category.
+  function classifyFetch(err) {
+    var msg = (err && err.message) || String(err);
+    if (msg === "unauthorized") { return "session expired"; }
+    if (msg.indexOf("HTTP ") === 0) { return msg; }
+    if (err && err.name === "SyntaxError") { return "invalid JSON"; }
+    return "network";
   }
 
   function tick() {
-    fetchJson("/admin/config").then(renderConfig).catch(function () {});
-    fetchJson("/admin/servers").then(renderServers).catch(function () {});
-    fetchJson("/admin/metrics").then(renderMetrics).catch(function () {});
+    // Review P1.5: prevent overlapping/out-of-order updates — a slow tick
+    // that finishes after a newer one is dropped, never applied over it.
+    var seq = ++tickSeq;
+    function load(url) {
+      return fetchJson(url).then(
+        function (data) { return { ok: true, data: data }; },
+        function (err) { return { ok: false, kind: classifyFetch(err) }; });
+    }
+    var pConfig = load("/admin/config");
+    var pServers = load("/admin/servers");
+    var pMetrics = load("/admin/metrics");
+    Promise.all([pConfig, pServers, pMetrics]).then(function (rs) {
+      if (seq !== tickSeq) { return; }
+      var cfgR = rs[0], srvR = rs[1], metR = rs[2];
+      var labels = [];       // per-endpoint failure descriptions
+      var cats = [];         // their categories
+      if (!cfgR.ok) { labels.push("config " + cfgR.kind); cats.push(cfgR.kind); }
+      if (!srvR.ok) { labels.push("servers " + srvR.kind); cats.push(srvR.kind); }
+      if (!metR.ok) { labels.push("metrics " + metR.kind); cats.push(metR.kind); }
+      if (metR.ok && (!metR.data || typeof metR.data !== "object")) {
+        labels.push("metrics invalid payload"); cats.push("invalid payload");
+      }
+      var uniq = [];
+      for (var ci = 0; ci < cats.length; ci++) {
+        if (uniq.indexOf(cats[ci]) < 0) { uniq.push(cats[ci]); }
+      }
+      pollError = labels.length > 0;
+      // A single shared category is stated once; mixed failures are itemised
+      // per endpoint so the operator can tell which surface broke.
+      pollErrorKinds = uniq.length === 1 ? uniq : labels;
+      if (pollError) {
+        var sig = pollErrorKinds.join(", ");
+        if (sig !== pollLoggedSig) {
+          pollLoggedSig = sig;
+          if (typeof console !== "undefined" && console.error) {
+            console.error("dashboard poll failed: " + sig);
+          }
+        }
+      } else {
+        pollLoggedSig = "";
+      }
+      // P1.5 nav persistence: a confirmed session expiry forgets the saved
+      // navigation state (Sign out clears it at the link; anonymous clients
+      // never receive private content at all).
+      for (var li = 0; li < labels.length; li++) {
+        if (labels[li].indexOf("session expired") >= 0) { navClear(); }
+      }
+      if (srvR.ok) { lastServers = srvR.data; }
+      if (metR.ok && metR.data && typeof metR.data === "object") {
+        lastMetrics = metR.data;
+        lastTelemetryAt = Date.now();
+      }
+      // P1.5 nav restore (one-shot): resolve the persisted opaque selection
+      // against the fresh fleet BEFORE anything renders — the page never
+      // flashes Overview. Only a successful /admin/servers payload resolves
+      // it; a failed first poll keeps pendingRestore, so transient API
+      // failures never clear the saved selection.
+      if (pendingRestore && srvR.ok) {
+        pendingRestore = false;
+        var restore = resolveNavRestore();
+        if (restore) {
+          selected = restore.name;
+          activeTab = navState.tab;
+        }
+      }
+      // M06: a removed worker drops its selection, its cached detail pane
+      // and its settings state.
+      var list = (lastServers && lastServers.servers) || [];
+      for (var key in detailCache) {
+        var exists = false;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].name === key) { exists = true; break; }
+        }
+        if (!exists) {
+          var gone = detailCache[key];
+          if (gone.root.parentNode) { gone.root.parentNode.removeChild(gone.root); }
+          delete detailCache[key];
+          delete settingsRevision[key];
+          delete settingsDraft[key];
+        }
+      }
+      if (selected) {
+        var present = false;
+        var srv = null;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].name === selected) { present = true; srv = list[i]; break; }
+        }
+        // P1.5 nav persistence: drop the selection when the worker is
+        // permanently removed (!present) or replaced — the same opaque label
+        // answering from a different worker revision (srv.rev !==
+        // navState.rev). Transient failures never reach either branch: a
+        // failed poll leaves lastServers stale, so the worker is present
+        // with its original revision.
+        var replaced = !!(navState.server && srv && srv.label === navState.server
+                          && navState.rev && srv.rev
+                          && srv.rev !== navState.rev);
+        if (!present || replaced) {
+          selected = null; activeTab = "monitor";
+          navState.server = null;
+          navState.rev = null;
+          navSave(navState);
+        }
+      }
+      // First-load failure banner: before the first fully successful tick a
+      // failed poll says so on the banner (old behaviour, kept).
+      if (pollError && !loadedOnce) {
+        var banner = document.getElementById("banner");
+        banner.className = "banner invalid";
+        banner.textContent = "Cannot load dashboard data - retrying...";
+      } else if (!pollError) {
+        loadedOnce = true;
+      }
+      // P1.5 review: every section renders under its own guard, so a
+      // rendering exception is a component failure — never a failed poll.
+      if (cfgR.ok) {
+        guard("config-banner", document.getElementById("banner"),
+          function () { renderConfig(cfgR.data); });
+      }
+      guard("fleet", document.getElementById("servers"),
+        function () { renderFleet(); });
+      guard("detail", document.getElementById("detail"),
+        function () { renderDetail(); });
+      indicator();
+    }).catch(function (err) {
+      if (seq !== tickSeq) { return; }
+      // Retrieval succeeded; something unexpected broke the render pass.
+      // It is a component failure, not a failed poll (P1.5 review).
+      guard("render-pass", null, function () { throw err; });
+      indicator();
+    });
+  }
+
+  // P1.16: delegated controls with safely bound data attributes.
+  function wireEvents() {
+    document.getElementById("servers").addEventListener("click", function (ev) {
+      var t = ev.target && ev.target.closest
+        ? ev.target.closest("[data-action]") : null;
+      if (!t || t.getAttribute("data-action") !== "details") { return; }
+      selected = t.getAttribute("data-server");
+      activeTab = "monitor";
+      // P1.5 nav persistence: the new selection (opaque label + opaque
+      // worker revision — never the raw origin) and the tab reset are saved
+      // so a refresh restores them.
+      var selSrv = serverFor(selected);
+      if (selSrv) {
+        navState.server = selSrv.label || null;
+        navState.rev = selSrv.rev || null;
+        navState.tab = "monitor";
+        navSave(navState);
+      }
+      renderDetail();
+      renderFleet();
+    });
+    document.getElementById("detail").addEventListener("click", onDetailClick);
+    document.getElementById("detail").addEventListener("change", onDetailChange);
+    // M06: unsaved settings edits survive tab and worker switches.
+    document.getElementById("detail").addEventListener("input", function (ev) {
+      var t = ev.target;
+      if (!t || !t.getAttribute || !selected) { return; }
+      var key = t.getAttribute("data-field");
+      if (!key) { return; }
+      var scopeBox = t.closest ? t.closest("[data-scope]") : null;
+      var scope = scopeBox ? scopeBox.getAttribute("data-scope") : "settings";
+      draftFor(selected, scope)[key] = t.value;
+    });
+    // P1.5 nav persistence: signing out forgets this tab's navigation state.
+    var signOut = document.querySelector('.session a[href="/admin/logout"]');
+    if (signOut) {
+      signOut.addEventListener("click", function () { navClear(); });
+    }
+  }
+
+  wireEvents();
+  tick();
+  setInterval(tick, 1000);
+})();
+</script>
+</body>
+</html>
+"""
+
+PUBLIC_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{PAGE_TITLE}} &mdash; public monitoring</title>
+<style>
+  :root { --bg: #14161a; --surface: #1a1e24; --line: #2a2e36;
+          --ink: #e8eaee; --muted: #8a919e; --mint: #34d399; --blue: #3aa9ff;
+          --font: system-ui, -apple-system, "Segoe UI", Roboto,
+                  "Helvetica Neue", Arial, sans-serif; }
+  * { box-sizing: border-box; }
+  html, body { max-width: 100%; overflow-x: hidden; }
+  body { font-family: var(--font); background: var(--bg);
+         color: var(--ink); margin: 0; padding: 1rem clamp(12px, 2vw, 24px);
+         font-size: 14px; }
+  /* P1.5 bounded layout: the same fluid-to-1920px centred container as the
+     admin dashboard. */
+  main { max-width: min(100%, 1920px); margin: 0 auto; }
+  a { color: var(--blue); }
+  .muted { color: var(--muted); font-size: 0.85rem; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: baseline;
+            border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
+  .topbar h1 { font-size: 1.2rem; margin: 0; }
+  .session { color: var(--muted); font-size: 0.85rem; }
+  .metabar { margin: 0.6rem 0 1rem; }
+  .card { background: var(--surface); border: 1px solid var(--line);
+          border-radius: 10px; padding: 0.9rem 1rem; }
+  .card-title { font-weight: 700; font-size: 0.95rem; margin-bottom: 0.5rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 0.3rem 0.6rem;
+           border-bottom: 1px solid var(--line); font-size: 0.85rem; }
+  th { color: var(--muted); font-weight: 600; }
+  .table-wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<main>
+  <header class="topbar">
+    <h1>{{PAGE_TITLE}}</h1>
+    <div class="session">{{HEADER}}</div>
+  </header>
+  <div class="metabar"><span id="meta" class="muted">Loading&hellip;</span></div>
+  <section id="servers" aria-label="Fleet overview"></section>
+</main>
+<script>
+(function () {
+  "use strict";
+  // Public read-only page: the sanitized /public/overview snapshot is the
+  // only data source — health, model ids and rates; no keys, addresses,
+  // versions or prompts, and no credentials are ever required. A failed poll
+  // shows "reconnecting..." while polling continues; the public page never
+  // redirects.
+  function esc(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function fmt(value, digits) {
+    if (value === null || value === undefined || !isFinite(value)) { return null; }
+    return Number(value).toFixed(digits === undefined ? 0 : digits);
+  }
+
+  function dash(value, suffix) {
+    return value === null || value === undefined
+      ? "\u2013" : fmt(value, suffix === " s" ? 0 : 1) + suffix;
+  }
+
+  function render(data) {
+    var servers = data.servers || [];
+    var rows = servers.map(function (s) {
+      var models = (s.models || []).map(function (m) {
+        return esc(m.id);
+      }).join(", ") || "\u2013";
+      // Owner directive (19 December 2026): show the configured server
+      // name in the Worker column; the opaque public label stays available
+      // as a tooltip and remains the fallback when no name is published.
+      var worker = s.name ? esc(s.name) : esc(s.server);
+      var tip = s.server ? ' title="' + esc(s.server) + '"' : "";
+      return "<tr><td" + tip + ">" + worker + "</td><td>" + esc(s.health)
+        + "</td><td>" + models + '</td><td class="num">'
+        + dash(s.decode_tok_s, " tok/s") + '</td><td class="num">'
+        + dash(s.prefill_tok_s, " tok/s") + "</td></tr>";
+    }).join("") || '<tr><td colspan="5">No workers reporting.</td></tr>';
+    document.getElementById("servers").innerHTML =
+      '<div class="card"><div class="card-title">Fleet</div>'
+      + '<div class="table-wrap"><table><thead><tr><th>Worker</th>'
+      + "<th>Health</th><th>Models</th><th>Decode</th><th>Prefill</th>"
+      + "</tr></thead><tbody>" + rows + "</tbody></table></div></div>";
+    var streams = data.active_streams === null || data.active_streams === undefined
+      ? "\u2013" : data.active_streams;
+    document.getElementById("meta").textContent =
+      "Uptime " + dash(data.uptime_s, " s") + " | active streams: " + streams;
+  }
+
+  // P1.5 review: a successful retrieval is never reported as a failed poll.
+  // The fetch category says "reconnecting..."; a rendering exception keeps
+  // the previous content and is logged once instead.
+  var renderFailedLogged = false;
+
+  function tick() {
+    fetch("/public/overview", { credentials: "same-origin" })
+      .then(function (resp) {
+        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
+        return resp.json();
+      })
+      .then(function (data) { return { ok: true, data: data }; },
+            function () { return { ok: false }; })
+      .then(function (out) {
+        var el = document.getElementById("meta");
+        if (!out.ok) {
+          el.textContent = "reconnecting...";
+          renderFailedLogged = false;
+          return;
+        }
+        try {
+          render(out.data);
+          renderFailedLogged = false;
+        } catch (err) {
+          if (!renderFailedLogged && typeof console !== "undefined"
+              && console.error) {
+            renderFailedLogged = true;
+            console.error("public dashboard render failed: "
+              + ((err && err.message) || err));
+          }
+        }
+      });
   }
 
   tick();
-  setInterval(tick, 2000);
+  setInterval(tick, 1000);
 })();
 </script>
 </body>

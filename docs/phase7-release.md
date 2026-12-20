@@ -1,0 +1,185 @@
+# Phase 7 release report — Strata Gateway
+
+**Independent review, 19 December 2026 — acceptance pending. Release-blocker pass, 20 December 2026:** P0.5 is **BLOCKED** (atomic worker admission binding identity to generation needs the native Strata engine — no native change authorized; the two-layer mitigation is unchanged and verified). P1.19's harness is **strengthened** (expected success statuses, complete nested validation via `full_tree()`, strict/replay modes, negative-scenario checks); the first live re-run exposed four harness defects (stream id-check TypeError, divergence-direction swap, model-detail extension comparison, cross-run tool-id equality) — all fixed with regressions; the **final live re-run on strata-ally passed 110 checks: 0 failed, 8 recorded, 102 passed — all 16 operations PASS**. P1.18 remains open (immutable artifact content + worker-revision binding). P1.5 navigation persistence is implemented and browser-verified (12-item acceptance); P1.5 stays VERIFY for Dennis's final acceptance and the remaining live paired comparisons. Full suite **342 passed, 0 failed, 0 skipped** (`-W error::DeprecationWarning`). The Ally report contains 82 passing checks and four observations. Its image test confirms disabled behavior. The retained reports/parity-2026-12-18.json contains 28 operations and 90 checks (70 passed, 14 failed, six recorded). The historical 158-check success below is unverified against the retained file. A model name shared across workers cannot establish routing. See P0.5, P1.18 and P1.19 in the [review tracker](review/REVIEW-TRACKER.md). Earlier results below are historical claims.
+
+
+Working report for the release gates. Every row carries dated evidence: the
+command or procedure, the observed result and what remains. Rows advance only
+on recorded evidence; a skipped test stays open. Baseline `390228c`, tracker
+`docs/review/REVIEW-TRACKER.md` is the source of truth for item status.
+
+## Release checklist (plan Phase 7)
+
+| Required capability | Status | Evidence |
+|---|---|---|
+| Automatic discovery | EVIDENCED (mock + live probes) | Registry discovery publishes routes from `/v1/models` + `/status` with staged publication (P0.2): `tests/test_registry.py` (22), `tests/test_reload.py`; live 18 Dec: both workers' `/v1/models` republished by the gateway catalog with stable public IDs, limits equal to the worker's own report (parity run `models_list`, both servers PASS). Before/after model-list change without manual ID edits: `test_public_ids_opaque_and_stable_across_restart`, `test_expected_model_swap_during_check_fails_closed` (discovery refresh republishes the new load). |
+| Model routing | OPEN | Require receiver-side traces with duplicate model IDs and a worker admission guard. See P0.5 and P1.19. |
+| Streaming and tools | PARTIAL — streaming EVIDENCED live; OpenCode tool round trip open (V4/P1.15) | Live parity 18 Dec: chat/messages/responses streams through the gateway match the native on event order (family-collapsed), terminal events and usage structure on both workers; `chat_tools` parity on both workers (see below). Exact event-order enforcement is deterministic in `tests/test_dialects.py` (no `[DONE]` in Messages/Responses; single `data: [DONE]` in chat). Remaining: a completed OpenCode tool conversation (V4) and the installed-client picker check (P1.15). |
+| Consolidated dashboard | EVIDENCED (browser-verified 18 Dec) | P1.16 fix + 9 regression tests (`tests/test_dashboard.py`), in-app browser acceptance on disposable single/dual gateways: adaptive admin dashboard, drill-down, outage/recovery, sign-out, zero console errors (evidence log 2026-12-18). Live two-server view under V4. |
+| Per-server speeds | OPEN | Phase 4 paired live comparison (≥30 paired trials, median/p95 TTFT and decode throughput, direct vs proxied) not yet run. P1.9 measurement fix verified in tests; live comparison pending. |
+| Health detection | EVIDENCED (mock + live probes) | `tests/test_registry.py`/`test_proxy.py` (busy vs ready without generating, fail-closed states, recovery); live 18 Dec: `/health` on both workers answers under the model-change lock (P0.5), gateway admission distinguishes loaded/unloaded/busy. Timed-failure and authorization suites green. |
+| Tailscale | OPEN | Phase 5 setup and remote-client/worker tests, including denied access (V3/V4). Loopback bind is the current default; the centralized ingress trust rule (P0.4/P1.7) already covers Serve/Funnel on loopback ingress. |
+| No LiteLLM | EVIDENCED | `pip list --format=freeze` (18 Dec): no `litellm` package in `.venv`; runtime dependencies are stdlib + aiohttp 3.14.5 only. The parity harness additionally uses the pre-installed `openai`/`anthropic` SDKs for SDK-dialect checks (dev-side, not a gateway dependency). Clean-install run recorded for `docs/installation.md` (V3 evidence, 17 Dec). |
+
+## Worker inventory (18 December 2026, live, read-only probes)
+
+Per-worker observations recorded against the native route handlers
+(`D:\Development\Strata` @ `51c71e19b53e`, `v0.2.32-19-g51c71e19b`).
+Credentials and tailnet addresses stay in `gateway.json`; this table records
+capabilities only.
+
+| | strata-zf13 | strata-mf |
+|---|---|---|
+| Loaded model | `qwen4_iq3_xxs` (262144 ctx, 262136 out) | `qwen4_iq3_xxs` (262144 ctx, 262136 out) |
+| Engine version | **0.1.79** | **0.1.80** |
+| Owner-key auth | **required** (Bearer) | **open** (no key) |
+| Dialects (`/v1/status`) | chat/completions, messages, responses | chat/completions, messages, responses |
+| Vision | enabled + available (`/v1/models` reports `["text","image"]` input) | enabled + available (same report) |
+| Image generation | **disabled** (`/v1/status` `image_generation.enabled: false`; `/v1/images/generations` → 404 `images_not_set_up`) | **disabled** (same) |
+| Structured output | json_object + json_schema (prompt_and_validate, no constrained decoding) | same |
+| Concurrency | serving 1 | serving 1 (queues under concurrent load → native 409/429 backpressure) |
+| `/completion` (raw) | 404 `raw completion requires hy4-flash` — hy4-only route, not enabled on this fleet | same |
+| Aliases (`V1_V1_ALIASES`) | `/v1/v1/messages`, `/v1/v1/messages/count_tokens` → same handlers (gateway mirrors both) | same |
+
+Capability distinction (P1.17): the two workers differ in **auth channel**
+(keyed vs open) and **engine version** (0.1.79 vs 0.1.80); both serve the same
+vision model with image generation disabled. The catalog publishes exactly
+this: verified fields from each worker's own report, `tool_calling`/
+`reasoning` null unless declared, never inferred from names or context size.
+
+strata-ally (registered 18 December; the owner's live-parity worker from
+19 December, used exclusively per owner directive): `qwen4_iq3_xxs`
+(262144 ctx / 262136 out), engine **0.1.80**, **open** auth, vision
+enabled + available, image generation **disabled**, dialects
+chat/completions + messages + responses, json_object + json_schema structured
+output, serving concurrency 1. Same capability profile as strata-mf.
+
+## P1.19 direct-versus-gateway acceptance (18–19 December 2026)
+
+**Harness.** `tools/parity.py` — for every worker and operation, identical
+synthetic requests go straight to the worker (native credentials) and through
+an in-process gateway instance built from `gateway.json` (read-only; owner key;
+public IDs; ephemeral port; production builders; no instance lock, no config
+write, no interruption of loaded models). Compared: schema (key/type trees),
+event order (family-collapsed sequences), terminal events, usage presence and
+structure, error status/envelope/codes, options behaviour (`max_tokens` bound
+honoured), and the receiving worker (the `model` field every generation must
+report). Live runs are non-deterministic: content-block counts and
+completed-vs-incomplete outcomes may differ between two runs and are recorded,
+not required; exact event order is enforced deterministically by
+`tests/test_dialects.py` against the mock.
+
+**Harness strengthening (20 December 2026, per the independent review).** The
+review found that a stubbed HTTP 500 produced only a passing status match and
+that `key_tree` treated a missing second-element field and a deep missing
+`arguments` field as equal. `tools/parity.py` now splits the bounded display
+tree (`key_tree()`, report only) from the complete validation tree
+(`full_tree()`, every required key at every depth). `conditional_check` gained
+a strict/replay mode (identical upstream bytes ⇒ field presence must match
+exactly). `compare_plain_json` and `compare_stream` gained `expect_status`
+plus complete structure validation via `full_tree()` and strict mode;
+`compare_stream` also checks required identifiers and terminal-event
+structure. `error_checks` gained `expect_status`/`expect_code`/`expect_type`
+for negative scenarios. Every run function (`run_model_detail`,
+`run_models_list`, `run_count_tokens`, `run_chat`, `run_v1_v1_alias`,
+`run_error_shapes`, `run_images`) now carries an explicit expected status and
+full validation. Regression coverage in `tests/test_parity_tool.py` (11 tests).
+
+**First live re-run (20 December 2026, strata-ally) — harness defects found
+and fixed.** The first re-run of the strengthened harness (80 checks: 7 failed,
+4 recorded, 69 passed) exposed four harness defects, all fixed with regressions:
+(1) `checks += _stream_id_checks(...)` raised `TypeError("'Check' object is not
+iterable")` on all three stream ops — now appended; (2) `_first_divergence` had
+the missing/extra sets swapped relative to their labels — corrected;
+(3) `run_model_detail` compared the raw bodies, failing on the documented
+side-specific extensions (native `architecture` + `meta.llamaswap` vs gateway
+`capabilities`) — both extensions are now stripped, the shared standard fields
+are validated completely, and a new `capability_modalities_match` check
+verifies the gateway's verified modalities mirror the native architecture;
+(4) `tool_call_ids_match` demanded cross-run equality of ids the native mints
+randomly per request — replaced by `tool_call_ids_format` (presence + native
+`call_` format on both sides; exact equality only in strict replay mode); and
+`error_envelope_structure_match` demanded identical key sets across documented
+divergences (native `param` on model errors, gateway `code` on every structured
+error) — replaced by `error_envelope_core_fields` (message/type strings
+required on both sides) plus `error_envelope_extras_recorded` (recorded,
+ok=None).
+
+**Result — final live acceptance, strengthened harness (20 December 2026,
+strata-ally exclusively per owner directive; no load change).**
+`.venv\Scripts\python.exe tools\parity.py --server strata-ally --out parity-strata-ally-20dec.json`
+→ **110 checks: 0 failed, 8 recorded, 102 passed — all 16 operations PASS.**
+The 8 recorded checks are the documented divergences: chat unknown-model code
+(native `model_not_found` vs gateway `unknown_model`, both 404), malformed JSON
+(native no-code vs gateway `malformed_request`, both 400), images
+`images_not_set_up` (identical codes on both sides), the recorded envelope
+extras (native `param` / gateway `code`), and one conditional-field variance
+(the direct run produced `reasoning_content`, the gateway run did not — the
+native builders add it only when the model reasoned; the gateway forwards
+bytes untouched). The report is preserved locally
+(`parity-strata-ally-20dec.json`, gitignored).
+
+**Command (two-worker run, 18 December).**
+`.venv\Scripts\python.exe tools\parity.py --out reports\parity-2026-12-18.json`
+
+**Result — final live acceptance (19 December 2026, strata-ally exclusively
+per owner directive; no load change, no inference sent to other servers).**
+`.venv\Scripts\python.exe tools\parity.py --server strata-ally --out parity-strata-ally.json`
+→ **86 checks: 0 failed, 4 recorded, 82 passed — all 16 operations PASS.**
+The 4 recorded checks are the documented error-code divergences listed below
+(chat unknown-model, malformed JSON); the model_detail and images error codes
+are identical on both sides. The report is preserved locally
+(`parity-strata-ally.json`, gitignored — no credentials or private endpoints
+in the committed record; sanitized summaries live here and in the tracker).
+
+**Historical two-worker evidence (18 December 2026, pre-ally directive).**
+The zf13+mf run (keyed auth + engine 0.1.79 vs open auth + 0.1.80 — workers
+with different capabilities) completed **158 checks, 150 passed, 8 recorded,
+0 failed**; native 429/409 backpressure passed through untouched. A same-day
+re-run met a congested zf13 (a user job occupying its single serving slot —
+deadline timeouts external to the gateway; every mf operation passed).
+
+**Conditional-field policy (run variance, not a parity break).** The native
+builders (`openai_collect`, `anthropic_collect`, the Responses route) add
+`reasoning_content` / thinking blocks / reasoning items / `timings` /
+`strata_*` only when the model produced them in that run, and the gateway
+forwards bodies byte for byte — so presence may differ between two live runs
+of the same request. The harness records such differences
+(`conditional_fields`, ok=null) and keeps every other key strictly compared.
+Evidence: the first ally chat_tools run failed schema_match on
+`reasoning_content`; an immediate re-run of the identical request passed
+5/5. Regression tests: `tests/test_parity_tool.py` (6). Full suite after the
+change: **295 passed, 0 failed, 0 skipped** (67.4 s,
+`-W error::DeprecationWarning`).
+
+**Operations covered per worker.** `models_list`, `model_detail` (+404 shape),
+`chat_plain`, `chat_stream`, `messages_plain`, `messages_stream`,
+`responses_plain`, `responses_stream`, `count_tokens`, `chat_tools`,
+`images_generations` (conditional — both workers report the capability
+disabled, so both sides answer 404 `images_not_set_up`: the conditional path
+is verified as unsupported-feature parity), `v1_v1_alias`, `error_shapes`
+(unknown model, malformed JSON, missing model), `sdk` (OpenAI + Anthropic SDKs
+against both sides), `concurrent_streams` (four simultaneous streams across
+both workers; native backpressure 409/429 passes through untouched),
+`midstream_disconnect` (client drops after the first event; follow-up succeeds).
+
+**Recorded intentional divergences (not parity failures).**
+- Unknown model on chat: native `model_not_found` vs gateway `unknown_model`
+  (both 404 with an `error` envelope; the gateway code is its own).
+- Malformed JSON: native error carries no code; gateway `malformed_request`
+  (both 400).
+- Missing model: the gateway requires the model field (400 `missing_model` —
+  it never picks an arbitrary worker); the native defaults to the loaded
+  model.
+- `/completion` is not proxied: hy4-flash-only natively (404 on this fleet);
+  the gateway answers its unknown-route 404.
+- Responses terminal: a run may end `response.completed` or
+  `response.incomplete` at the token cap; both are normal outcomes.
+
+**Remaining (blocked, recorded).** Unloaded-model and model-swap live checks
+touch the worker's load; the owner directive keeps the loaded model untouched
+(no restart/unload/replace), so they stay open until an authorized window
+allows a load change. Their semantics are covered by the mock suite:
+`test_expected_model_*`, stale-identity and guard tests
+(`tests/test_proxy.py`, `tests/test_registry.py`). The OpenCode client round
+trip is P1.15/V4, not P1.19.

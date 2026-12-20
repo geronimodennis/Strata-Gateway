@@ -78,15 +78,17 @@ class ConfigProblem:
 class ConfigStatus:
     """Snapshot for the Admin dashboard and ``GET /admin/config``."""
 
-    status: str                      # valid | invalid | reloading
+    status: str                      # valid | invalid | apply_failed | reloading
     config_path: str
     last_success: float | None
     last_failure: float | None
+    last_apply_failure: float | None
     previous_active: bool            # last known good still serving traffic
     restart_required: tuple[str, ...]
     problems: tuple[ConfigProblem, ...]
     reloads: int
-    failures: int
+    failures: int                    # rejected invalid configurations
+    apply_failures: int              # valid configurations whose apply failed
 
     def as_dict(self) -> dict:
         return {
@@ -94,12 +96,14 @@ class ConfigStatus:
             "config_path": self.config_path,
             "last_success": self.last_success,
             "last_failure": self.last_failure,
+            "last_apply_failure": self.last_apply_failure,
             "previous_active": self.previous_active,
             "restart_required": list(self.restart_required),
             "problems": [{"message": p.message, "path": p.path, "line": p.line,
                           "column": p.column, "at": p.at} for p in self.problems],
             "reloads": self.reloads,
             "failures": self.failures,
+            "apply_failures": self.apply_failures,
         }
 
 
@@ -338,10 +342,12 @@ class ConfigReloader:
         self._problems: list[ConfigProblem] = []
         self._reloads = 0
         self._failures = 0
+        self._apply_failures = 0
         self._ever_applied = True      # constructed from a valid, active config
         self._status = "valid"
         self._last_success = time.time()
         self._last_failure: float | None = None
+        self._last_apply_failure: float | None = None
         self._restart_required: tuple[str, ...] = ()
         self._swap_lock = asyncio.Lock()
         self._notify_queue: asyncio.Queue = asyncio.Queue()
@@ -390,11 +396,14 @@ class ConfigReloader:
             config_path=self._path,
             last_success=self._last_success,
             last_failure=self._last_failure,
-            previous_active=(self._status == "invalid" and self._ever_applied),
+            last_apply_failure=self._last_apply_failure,
+            previous_active=(self._status in ("invalid", "apply_failed")
+                             and self._ever_applied),
             restart_required=self._restart_required,
             problems=tuple(self._problems),
             reloads=self._reloads,
             failures=self._failures,
+            apply_failures=self._apply_failures,
         )
 
     # -- internals ---------------------------------------------------------
@@ -443,12 +452,22 @@ class ConfigReloader:
     async def reload_once(self) -> bool:
         """Read, validate and apply the configuration file. Returns success.
 
-        The COMPLETE configuration is validated before anything is applied, so
-        a bad file rejects the entire update: the last known good config stays
+        Transactional in two phases:
+
+        1. Stage — the COMPLETE configuration is validated before anything is
+           published, then the apply callback runs. If validation or apply
+           fails, NOTHING is published: the previous config stays active and
+           consistent, the success timestamp and reload counter do not
+           advance, and the failure is recorded as a problem.
+        2. Publish — only after every component accepted the new config does
+           the atomic swap happen and the success counters advance.
+
+        A bad file rejects the entire update: the last known good config stays
         active, nothing is partially applied, active requests are untouched,
-        and the file is never written back. Validation never contacts backends,
-        so a temporarily unreachable inference server cannot invalidate an
-        otherwise valid config. Recovery happens on the next valid change.
+        and the file is never written back. Validation never contacts
+        backends, so a temporarily unreachable inference server cannot
+        invalidate an otherwise valid config. Recovery happens on the next
+        valid change.
         """
         async with self._swap_lock:
             self._status = "reloading"
@@ -460,6 +479,20 @@ class ConfigReloader:
 
             restart = tuple(field for field in RESTART_FIELDS
                             if getattr(self._config, field) != getattr(new_config, field))
+
+            # Phase 1 (stage): run the apply callback BEFORE publishing any
+            # state. Components may roll themselves back; either way the
+            # reloader only publishes on success.
+            if self._on_apply is not None:
+                try:
+                    result = self._on_apply(new_config)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:  # noqa: BLE001 - apply must not kill the watcher
+                    self._record_apply_failure(exc, restart)
+                    return False
+
+            # Phase 2 (publish): atomic swap + counters advance only here.
             self._config = new_config          # atomic swap: one reference assignment
             self._restart_required = restart
             self._problems = []
@@ -471,13 +504,6 @@ class ConfigReloader:
             if restart:
                 log.info("[CONFIG] Restart required for: %s "
                          "(listeners rebind on restart)", ", ".join(restart))
-            if self._on_apply is not None:
-                try:
-                    result = self._on_apply(new_config)
-                    if inspect.isawaitable(result):
-                        await result
-                except Exception as exc:  # noqa: BLE001 - apply must not kill the watcher
-                    log.error("[ERROR] applying the reloaded configuration: %r", exc)
             return True
 
     def _record_failure(self, exc: ConfigError) -> None:
@@ -488,6 +514,25 @@ class ConfigReloader:
         log.error("[CONFIG] Reload failed")
         for problem in self._problems:
             log.error("[ERROR] %s", problem.format())
+        if self._ever_applied:
+            log.info("[INFO] Previous configuration remains active.")
+        log.info("[INFO] Waiting for configuration changes.")
+
+    def _record_apply_failure(self, exc: Exception,
+                              restart: tuple[str, ...]) -> None:
+        """A VALID config whose runtime apply failed. Nothing was published:
+        the previous config stays active, counters do not advance, the
+        pending restart-required fields stay explicit, and the next valid
+        change recovers normally."""
+        self._apply_failures += 1
+        self._last_apply_failure = time.time()
+        self._status = "apply_failed"
+        self._restart_required = restart      # pending changes stay explicit
+        self._problems = [ConfigProblem(
+            message=f"apply failed: {exc}",
+            path=None, line=None, column=None, at=time.time())]
+        log.error("[CONFIG] Reload failed (apply)")
+        log.error("[ERROR] %s", self._problems[0].format())
         if self._ever_applied:
             log.info("[INFO] Previous configuration remains active.")
         log.info("[INFO] Waiting for configuration changes.")

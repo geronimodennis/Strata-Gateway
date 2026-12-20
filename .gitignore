@@ -5,3 +5,12 @@ __pycache__/
 
 # Real configuration stays out of source control (per plan).
 gateway.json
+# Config write lock next to it (gateway/locking.py, ConfigWriteLock).
+gateway.json.lock
+# Dedicated persistent secret for the opaque public IDs (gateway/ids.py,
+# P0.6) — independent of the owner key; never committed.
+gateway.json.id-secret
+# Parity run reports stay local (they carry private endpoints); sanitized
+# summaries go into the tracker and the Phase 7 report instead.
+parity-*.json
+reports/

@@ -1,10 +1,27 @@
 """gateway.json loading and validation.
 
-Rules from the plan (Phase 2):
+Rules from the plan (Phase 2), updated by review item P1.7:
 - Only the top-level ``api_key`` unlocks the gateway. Missing, empty or duplicate
   key fields are rejected before serving. No environment or command-line override.
-- Server entries: unique names, allowed origins, secrets named by environment
-  variables (``api_key_env``), no self-routing loops.
+- Single-port mode is the default (P1.7): ``public_read_only_port`` is omitted,
+  one listener serves public monitoring and (server-side authenticated) admin
+  and inference. An explicit ``public_read_only_port`` opts in to the legacy
+  dual-listener deployment; validation never injects a default, so omitted and
+  explicit values stay distinct (an explicit ``null`` is rejected, not treated
+  as omitted).
+- Server entries: unique names, allowed origins (http/https, optional path
+  prefix, no query/fragment/embedded credentials), secrets named by environment
+  variables (``api_key_env``), no self-routing loops. An empty or omitted inline
+  backend key means anonymous access; only the owner key stays mandatory.
+- Optional per-server ``models`` entries declare per-model policy: a config-level
+  ``alias`` pinned to a specific (server, model), ``enabled`` (false persists an
+  exclusion across rediscovery) and ``monitor``.
+- Optional per-server ``capabilities`` declares capabilities the worker does
+  not report over HTTP (P2.7): ``tools`` and ``reasoning`` (booleans). Verified
+  worker data (limits, modalities, vision, image generation from ``/v1/models``)
+  always wins for what it verifies; declarations fill only the gaps; an
+  undeclared capability stays unknown (None) — never inferred from a model name
+  or context size.
 - Invalid config is rejected with a clear error; callers keep the last valid
   registry instead of replacing it.
 """
@@ -16,28 +33,49 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-#: Name characters allowed for server labels. `--` inside a name is allowed but
-#: triggers escaping in :mod:`gateway.ids` when it would collide.
+#: Name characters allowed for internal server labels. These never surface
+#: publicly (P0.6 hashes them into opaque tokens in :mod:`gateway.ids`), but
+#: config and CLI references stay readable, so the pattern stays strict.
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: Default presentation title (browser tab + page header) for every rendered
+#: page when ``pageTitle`` is not configured (owner directive, 20 December
+#: 2026). Omitted from gateway.json -> this value.
+DEFAULT_PAGE_TITLE = "Strata Gateway"
 
 DEFAULTS = {
     "listen": "127.0.0.1",
     "port": 8080,
-    "public_read_only_port": 8085,
+    # P1.7: ``public_read_only_port`` is deliberately NOT a default. Omitting
+    # it selects single-port mode (one listener, server-side auth); an explicit
+    # value opts in to the legacy dual-listener deployment.
     "metrics_interval_seconds": 1.0,
     "history_seconds": 900.0,
     "public_requests_per_minute_per_ip": 120,
     "max_public_streams": 32,
     "max_streams_per_ip": 3,
     "api_key": "",
+    # Presentation: the title rendered in the browser tab and the page header
+    # of every page. Omitted -> DEFAULT_PAGE_TITLE. Read per request from the
+    # live config, so it hot-reloads like every other field.
+    "pageTitle": DEFAULT_PAGE_TITLE,
     "discovery_interval_seconds": 10.0,
     "probe_timeout_seconds": 3.0,
     "servers": [],
 }
 
-_KNOWN_KEYS = set(DEFAULTS)
-_SERVER_KEYS = {"name", "origin", "api_key", "api_key_env", "expected_model"}
+#: ``public_read_only_port`` is known but has no default: omitted -> single-port.
+_KNOWN_KEYS = set(DEFAULTS) | {"public_read_only_port"}
+_SERVER_KEYS = {"name", "origin", "api_key", "api_key_env", "expected_model",
+                "models", "capabilities"}
+_MODEL_KEYS = {"id", "alias", "enabled", "monitor"}
+
+#: P2.7: capability declarations a Strata worker does not report over HTTP.
+#: ``tools``/``reasoning`` are engine features with no verified HTTP signal;
+#: everything else (limits, modalities, vision, image generation) comes from
+#: the worker's own ``/v1/models`` entry. Unknown stays unknown.
+_CAPABILITY_KEYS = ("tools", "reasoning")
 
 
 class ConfigError(ValueError):
@@ -82,8 +120,6 @@ def _normalize_origin(value, name):
         raise ConfigError(f"{name}.origin must be http:// or https://, got {value!r}")
     if not parsed.hostname:
         raise ConfigError(f"{name}.origin must include a host, got {value!r}")
-    if parsed.path not in ("", "/"):
-        raise ConfigError(f"{name}.origin must not include a path, got {value!r}")
     if parsed.query or parsed.fragment:
         raise ConfigError(f"{name}.origin must not include query or fragment, got {value!r}")
     if parsed.username or parsed.password:
@@ -91,11 +127,99 @@ def _normalize_origin(value, name):
     port = parsed.port
     if port is None:
         port = 443 if parsed.scheme == "https" else 80
-    origin = f"{parsed.scheme}://{parsed.hostname.lower()}"
+    host = parsed.hostname.lower()
+    if ":" in host:                       # IPv6 literal: restore the brackets
+        host = f"[{host}]"
+    origin = f"{parsed.scheme}://{host}"
     # Omit the port only when it is the scheme default.
     if port != (443 if parsed.scheme == "https" else 80):
         origin += f":{port}"
+    # Path prefixes are allowed (reverse proxies / Tailscale Serve mappings);
+    # a trailing slash is normalized away so ``origin + "/v1/models"`` composes.
+    origin += parsed.path.rstrip("/")
     return origin
+
+
+def _validate_models(models_raw, where: str, server_name: str,
+                     seen_aliases: dict[str, str]):
+    """Validate a server's optional ``models`` list.
+
+    Entries declare per-model policy: ``id`` (the backend model ID exactly as
+    served), an optional config-level ``alias`` pinned to this (server, model)
+    pair, ``enabled`` (false persists an exclusion across rediscovery) and
+    ``monitor``. ``models=None`` (no entries) keeps the default behavior: every
+    discovered model is published, enabled and monitored.
+    """
+    if models_raw is None:
+        return None
+    if not isinstance(models_raw, list):
+        raise ConfigError(f"{where}.models must be a list, got {type(models_raw).__name__}")
+    models = []
+    seen_ids: set[str] = set()
+    for index, m_entry in enumerate(models_raw):
+        mwhere = f"{where}.models[{index}]"
+        if not isinstance(m_entry, dict):
+            raise ConfigError(f"{mwhere} must be an object")
+        extra = set(m_entry) - _MODEL_KEYS
+        if extra:
+            raise ConfigError(f"{mwhere}: unknown keys {', '.join(sorted(extra))}")
+
+        model_id = m_entry.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ConfigError(f"{mwhere}.id must be a non-empty string")
+        model_id = model_id.strip()
+        if model_id in seen_ids:
+            raise ConfigError(f"{mwhere}.id duplicates {model_id!r} on {server_name!r}")
+        seen_ids.add(model_id)
+
+        alias = m_entry.get("alias")
+        if alias is not None:
+            if not isinstance(alias, str) or not _SAFE_NAME.match(alias):
+                raise ConfigError(
+                    f"{mwhere}.alias must match {_SAFE_NAME.pattern}, got {alias!r}")
+            if alias in seen_aliases:
+                raise ConfigError(
+                    f"{mwhere}.alias {alias!r} duplicates the alias on {seen_aliases[alias]!r}")
+            seen_aliases[alias] = server_name
+
+        enabled = m_entry.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"{mwhere}.enabled must be true or false, got {enabled!r}")
+        monitor = m_entry.get("monitor", True)
+        if not isinstance(monitor, bool):
+            raise ConfigError(f"{mwhere}.monitor must be true or false, got {monitor!r}")
+
+        models.append(ModelConfig(id=model_id, alias=alias,
+                                  enabled=enabled, monitor=monitor))
+    return tuple(models)
+
+
+def _validate_capabilities(raw, where: str):
+    """Validate the optional per-server ``capabilities`` declaration (P2.7).
+
+    Declares capabilities the worker does not report over HTTP (tool calling,
+    reasoning). Booleans only; unknown keys rejected; an absent declaration
+    leaves every declared capability unknown rather than guessed.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}.capabilities must be an object, "
+                          f"got {type(raw).__name__}")
+    extra = set(raw) - set(_CAPABILITY_KEYS)
+    if extra:
+        raise ConfigError(f"{where}.capabilities: unknown keys "
+                          f"{', '.join(sorted(extra))}")
+    out = {}
+    for key in _CAPABILITY_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, bool):
+            raise ConfigError(f"{where}.capabilities.{key} must be true or false, "
+                              f"got {value!r}")
+        out[key] = value
+    return out or None
 
 
 def _endpoint_key(host, port):
@@ -129,11 +253,20 @@ def validate_config(data, env=None):
         raise ConfigError(f"listen must be a non-empty string, got {listen!r}")
     listen = listen.strip().lower()
     port = _check_port(merged["port"], "port")
-    public_port = _check_port(merged["public_read_only_port"], "public_read_only_port")
-    if public_port == port:
-        raise ConfigError(
-            f"public_read_only_port ({public_port}) must differ from port ({port})"
-        )
+
+    # P1.7: single-port mode is the default. ``public_read_only_port`` is read
+    # from the raw document, never injected from a default: omitting it keeps
+    # ``public_port`` None (one listener), an explicit value opts in to the
+    # legacy dual listeners, and an explicit null is rejected as invalid.
+    if "public_read_only_port" in data:
+        public_port = _check_port(data["public_read_only_port"],
+                                  "public_read_only_port")
+        if public_port == port:
+            raise ConfigError(
+                f"public_read_only_port ({public_port}) must differ from port ({port})"
+            )
+    else:
+        public_port = None
 
     api_key = merged["api_key"]
     if not isinstance(api_key, str) or not api_key.strip():
@@ -143,15 +276,28 @@ def validate_config(data, env=None):
         )
     api_key = api_key.strip()
 
+    # Presentation title: optional (omitted -> DEFAULT_PAGE_TITLE via DEFAULTS).
+    # When present it must be a non-empty string; it is stored stripped.
+    page_title = merged["pageTitle"]
+    if not isinstance(page_title, str) or not page_title.strip():
+        raise ConfigError(
+            f"pageTitle must be a non-empty string, got {page_title!r} "
+            f"(omit it to use {DEFAULT_PAGE_TITLE!r})"
+        )
+    page_title = page_title.strip()
+
     servers_raw = merged["servers"]
     if not isinstance(servers_raw, list):
         raise ConfigError(f"servers must be a list, got {type(servers_raw).__name__}")
 
-    private_key = _endpoint_key(listen, port)
-    public_key = _endpoint_key(listen, public_port)
+    # Self-routing check against every listener this config actually opens.
+    endpoint_keys = [_endpoint_key(listen, port)]
+    if public_port is not None:
+        endpoint_keys.append(_endpoint_key(listen, public_port))
 
     servers = []
     seen_names = set()
+    seen_aliases: dict[str, str] = {}      # alias -> server name (unique config-wide)
     for index, entry in enumerate(servers_raw):
         where = f"servers[{index}]"
         if not isinstance(entry, dict):
@@ -171,7 +317,7 @@ def validate_config(data, env=None):
 
         origin = _normalize_origin(entry.get("origin"), where)
         parsed = urlparse(origin)
-        if _endpoint_key(parsed.hostname, parsed.port) in (private_key, public_key):
+        if _endpoint_key(parsed.hostname, parsed.port) in endpoint_keys:
             raise ConfigError(
                 f"{where}.origin {origin} routes back to the gateway itself "
                 "(self-routing loop)"
@@ -194,15 +340,21 @@ def validate_config(data, env=None):
             server_key = value
         elif has_inline:
             value = entry["api_key"]
-            if not isinstance(value, str) or not value.strip():
-                raise ConfigError(f"{where}.api_key must be a non-empty string")
-            server_key = value.strip()
+            if not isinstance(value, str):
+                raise ConfigError(f"{where}.api_key must be a string")
+            # An empty inline backend key means anonymous access; only the
+            # owner key stays mandatory. (A named environment variable that
+            # is unset or empty still fails closed above.)
+            server_key = value.strip() or None
 
         expected_model = entry.get("expected_model")
         if expected_model is not None:
             if not isinstance(expected_model, str) or not expected_model.strip():
                 raise ConfigError(f"{where}.expected_model must be a non-empty string")
             expected_model = expected_model.strip()
+
+        models = _validate_models(entry.get("models"), where, name, seen_aliases)
+        capabilities = _validate_capabilities(entry.get("capabilities"), where)
 
         servers.append(
             ServerConfig(
@@ -211,6 +363,8 @@ def validate_config(data, env=None):
                 api_key=server_key,
                 api_key_env=entry.get("api_key_env"),
                 expected_model=expected_model,
+                models=models,
+                capabilities=capabilities,
             )
         )
 
@@ -241,8 +395,24 @@ def validate_config(data, env=None):
         probe_timeout_seconds=float(
             _check_positive_number(merged["probe_timeout_seconds"], "probe_timeout_seconds")
         ),
+        page_title=page_title,
         servers=tuple(servers),
     )
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """Per-model policy declared in a server entry (optional).
+
+    ``alias`` is pinned to this (server, model) pair config-wide; ``enabled``
+    false persists an exclusion across rediscovery; ``monitor`` false opts the
+    model out of telemetry sampling.
+    """
+
+    id: str
+    alias: str | None = None
+    enabled: bool = True
+    monitor: bool = True
 
 
 @dataclass(frozen=True)
@@ -252,13 +422,34 @@ class ServerConfig:
     api_key: str | None
     api_key_env: str | None = None
     expected_model: str | None = None
+    models: tuple[ModelConfig, ...] | None = None
+    #: P2.7: optional declared capabilities (``tools``/``reasoning`` booleans).
+    #: The worker does not report these over HTTP; an absent declaration keeps
+    #: them unknown. Verified worker data always wins for what it verifies.
+    capabilities: dict | None = None
+
+    @property
+    def monitored(self) -> bool:
+        """False only when model entries exist and every enabled one opts out
+        of monitoring. ``models=None`` (no entries) means monitored."""
+        if not self.models:
+            return True
+        return any(m.monitor for m in self.models if m.enabled)
+
+    def alias_index(self) -> dict[str, tuple[str, str]]:
+        """alias -> (server is implicit, model id); empty when none declared."""
+        if not self.models:
+            return {}
+        return {m.alias: m.id for m in self.models if m.alias}
 
 
 @dataclass(frozen=True)
 class GatewayConfig:
     listen: str
     port: int
-    public_read_only_port: int
+    #: P1.7: None = single-port mode (one listener, server-side auth). An
+    #: explicit value opts in to the legacy dual-listener deployment.
+    public_read_only_port: int | None
     metrics_interval_seconds: float
     history_seconds: float
     public_requests_per_minute_per_ip: int
@@ -268,34 +459,76 @@ class GatewayConfig:
     discovery_interval_seconds: float
     probe_timeout_seconds: float
     servers: tuple[ServerConfig, ...]
+    #: Presentation title for every rendered page (browser tab + header).
+    #: Omitted from gateway.json -> DEFAULT_PAGE_TITLE.
+    page_title: str = DEFAULT_PAGE_TITLE
     source_path: str = ""
+
+
+def _decode_config_text(raw: bytes, path):
+    """Decode raw file bytes. Windows editors commonly prepend a byte-order
+    mark: PowerShell's Set-Content -Encoding utf8 writes a UTF-8 BOM and
+    Out-File defaults to UTF-16. Accept both; plain UTF-8 without a mark
+    decodes unchanged."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    try:
+        return json.loads(text, object_pairs_hook=_dup_keys_hook)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{path} is not valid JSON: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{path} is not valid text (expected UTF-8): {exc}"
+                          ) from exc
+
+
+def detect_encoding(raw: bytes) -> str:
+    """The encoding a file was written in, so the management CLI can save a
+    candidate back in the same encoding (BOM preservation)."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return "utf-16"
+    if raw[:3] == b"\xef\xbb\xbf":
+        return "utf-8-sig"
+    return "utf-8"
+
+
+def read_config_data(path):
+    """Read and JSON-decode gateway.json WITHOUT schema validation; duplicate
+    key fields are still rejected. The management CLI edits the raw document
+    and validates a complete candidate before saving it."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+    return _decode_config_text(raw, str(path))
 
 
 def load_config(path, env=None):
     """Read and validate gateway.json. Raises ConfigError on any problem."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "rb") as f:
             raw = f.read()
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
-    try:
-        data = json.loads(raw, object_pairs_hook=_dup_keys_hook)
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"{path} is not valid JSON: {exc}") from exc
-    except ConfigError:
-        raise
+    data = _decode_config_text(raw, str(path))
     config = validate_config(data, env=env)
     return GatewayConfig(**{**config.__dict__, "source_path": str(path)})
 
 
 def example_config() -> dict:
-    """The plan's sample configuration, for gateway.json.example and tests."""
+    """The sample configuration, for gateway.json.example and tests.
+
+    P1.7: single-port mode — ``public_read_only_port`` is omitted, so one
+    listener serves public monitoring and authenticated admin/inference.
+    Legacy dual listeners: add an explicit ``public_read_only_port``.
+    """
     return json.loads(
         """
         {
           "listen": "127.0.0.1",
           "port": 8080,
-          "public_read_only_port": 8085,
           "metrics_interval_seconds": 1,
           "history_seconds": 900,
           "public_requests_per_minute_per_ip": 120,

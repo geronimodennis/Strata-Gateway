@@ -4,7 +4,18 @@ from __future__ import annotations
 import pytest
 from aiohttp import web
 
+from gateway.ids import public_id
 from gateway.mock_server import MockModel, MockState, make_app
+
+#: Shared secret for the test fleet (P0.6): every harness builds its Registry
+#: with ``id_secret=ID_SECRET`` so tests can compute the exact opaque public
+#: IDs instead of readable ``server--model`` literals.
+ID_SECRET = b"strata-gateway-test-secret"
+
+
+def pid(server: str, model: str) -> str:
+    """The opaque public ID for a (server, model) pair under ID_SECRET."""
+    return public_id(ID_SECRET, server, model)
 
 
 async def start_app(app, handler_cancellation: bool = False):

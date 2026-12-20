@@ -1,0 +1,425 @@
+"""Restricted native worker settings adapters (P1.5, M07/M08).
+
+Two fixed, validated owner-only routes per worker — ``/admin/worker/settings``
+and ``/admin/worker/config`` — are the only worker administration the gateway
+proxies (DESIGN "Worker settings exception"). Everything else (arbitrary paths,
+filesystems, engine restarts, lifecycle controls) stays on the workers.
+
+Contract (STRATA-MONITOR-API.md):
+
+- ``GET  /admin/worker/<scope>?server=NAME`` returns ``{server, scope, fields,
+  revision, undo}``. ``scope`` is ``settings`` (shared client defaults, native
+  ``GET /settings``) or ``config`` (persisted run-config keys, native
+  ``GET /config``). The file label and sensitive values are stripped from the
+  browser response; a missing run config surfaces as a structured 404 for that
+  scope only, leaving the other scope and monitoring functional.
+- ``POST`` requires JSON, ``X-Strata-Confirm: worker-settings``, the current
+  ``revision``, ``confirm: true`` and either a ``changes`` object or
+  ``rollback: true``. Browser sessions require a matching Origin (enforced by
+  the caller). Stale revisions answer 409 and never auto-retry.
+- Shared settings: the worker replaces the whole defaults object, so the
+  gateway merges changed keys into the current defaults and submits the
+  complete object; an explicit ``null`` removes a key (inherit the default) and
+  explicit zero/false are preserved.
+- Persisted settings: only the changed keys are submitted (``{"set": {...}}``);
+  they apply at the next model start. The gateway never restarts or unloads a
+  model as part of saving.
+- One in-memory backup per (worker, scope), bounded to 128 entries, holding the
+  previous values of the changed keys. ``rollback: true`` restores them only
+  while the revision still matches and the worker has not been replaced (its
+  origin is unchanged). A gateway restart clears the history.
+
+The gateway authenticates the owner (the listener middleware) and creates a
+separate server-side request using the configured worker key resolved from the
+registry — the same revision that admission uses (P0.2). Redirects are disabled
+and only the two fixed upstream paths are ever fetched.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import OrderedDict
+
+import aiohttp
+
+log = logging.getLogger("gateway.worker_settings")
+
+#: Shared client defaults (native GET/POST /settings). The worker replaces the
+#: whole defaults object, so the gateway merges changes into the current one.
+SHARED_FIELDS = {
+    "temperature": "number", "top_p": "number", "top_k": "integer",
+    "seed": "integer", "max_tokens": "integer",
+    "reasoning_budget_tokens": "integer",
+    "reasoning_effort": ["none", "low", "medium", "high", "xhigh", "max"],
+    "experimental_speed_projection": "bool",
+}
+
+#: Persisted run-config keys (runconfig.EDITABLE, 18 keys). Applied at the next
+#: model start. Kind is "number", "integer", "bool", "names", or an enum list.
+CONFIG_FIELDS = {
+    "sampling.temperature": "number", "sampling.top_p": "number",
+    "sampling.top_k": "integer", "sampling.min_p": "number",
+    "reasoning_budget_tokens": "integer", "fit_max_tokens": "bool",
+    "anthropic_thinking": ["model", "on_request"],
+    "effort_position": ["start", "end"],
+    "slot_cache_mib": "integer", "conversation_cache_gb": "number",
+    "vram_reserve_mib": "integer", "mtp": "bool",
+    "aliases": "names", "idle_unload_s": "number", "lazy_load": "bool",
+    "engine_silence_s": "number", "api_monitor": "bool",
+    "open_browser": "bool",
+}
+
+#: The reviewed field vocabulary. These names pass through the infrastructure
+#: mask untouched — ``sampling.temperature`` is a setting name, not a
+#: hostname; anything else dotted (a worker-reported key or an alias value)
+#: is masked like infrastructure.
+SETTINGS_VOCABULARY = frozenset(SHARED_FIELDS) | frozenset(CONFIG_FIELDS)
+
+#: One in-memory backup per (worker, scope); oldest evicted past this bound.
+BACKUP_LIMIT = 128
+
+
+class Problem(Exception):
+    """A structured, owner-visible settings failure (status + code + message)."""
+
+    def __init__(self, status: int, code: str, message: str,
+                 problems: list | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.problems = problems or []
+
+    def as_dict(self) -> dict:
+        out = {"error": {"type": "worker_settings_error",
+                         "code": self.code, "message": self.message}}
+        if self.problems:
+            out["error"]["problems"] = self.problems
+        return out
+
+
+def check_value(kind, key, value):
+    """Validate and coerce one submitted value. Returns ``(ok, coerced, msg)``.
+
+    ``None`` always means "inherit the default" and is accepted for every kind.
+    Explicit zero and False are preserved (never collapsed to None)."""
+    if value is None:
+        return True, None, ""
+    if isinstance(kind, list):                       # enum
+        if isinstance(value, str) and value in kind:
+            return True, value, ""
+        return False, None, f"{key}: expected one of {', '.join(kind)}, got {value!r}"
+    if kind == "bool":
+        if isinstance(value, bool):
+            return True, value, ""
+        return False, None, f"{key}: expected true or false, got {value!r}"
+    if kind == "integer":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return True, value, ""
+        if isinstance(value, float) and value.is_integer():
+            return True, int(value), ""
+        return False, None, f"{key}: expected an integer, got {value!r}"
+    if kind == "number":
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return True, value, ""
+        return False, None, f"{key}: expected a number, got {value!r}"
+    if kind == "names":
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            return True, value, ""
+        if isinstance(value, str):
+            names = [part.strip() for part in value.split(",") if part.strip()]
+            return True, names, ""
+        return False, None, f"{key}: expected a list or comma-separated names, got {value!r}"
+    return False, None, f"{key}: unsupported kind {kind!r}"
+
+
+class WorkerSettings:
+    """Owner-only settings/config adapters resolved through the registry."""
+
+    def __init__(self, registry, session: aiohttp.ClientSession):
+        self._registry = registry
+        self._session = session
+        self._lock = asyncio.Lock()
+        self._revision: dict[tuple[str, str], int] = {}
+        self._backups: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
+
+    # -- routing ----------------------------------------------------------
+
+    async def handle(self, request, scope: str):
+        """Dispatch GET/POST for one scope. Raises :class:`Problem` on failure;
+        the caller turns that into a structured JSON response.
+
+        Server-side upstream isolation (owner directive, 20 December 2026):
+        every relayed worker value passes through the server-aware
+        sanitization before it reaches the browser — the worker's address,
+        credential and routing details never appear in any response. An
+        infrastructure reference that names this worker becomes its safe
+        display name; anything unidentifiable becomes ``[redacted]``."""
+        if scope not in ("settings", "config"):
+            raise Problem(404, "unknown_scope", f"unknown settings scope {scope!r}")
+        name = (request.query.get("server") or "").strip()
+        if not name:
+            raise Problem(400, "missing_server",
+                          "the query must name a worker (?server=NAME)")
+        # Accept the raw configured name (owner/CLI) or the safe display name
+        # the dashboard carries; both resolve to exactly one worker.
+        resolved = self._registry.resolve_server(name)
+        server = (self._registry.server_config(resolved)
+                  if resolved is not None else None)
+        if server is None:
+            raise Problem(404, "unknown_server",
+                          f"no registered worker named {name!r}")
+        generation = self._registry.generation()
+        sanitizer = self._registry.error_sanitizer()
+        if request.method == "GET":
+            payload = await self._get(server, scope, generation)
+            return sanitizer.obj(payload, server.name, SETTINGS_VOCABULARY)
+        payload = await self._post(request, server, scope, generation)
+        return sanitizer.obj(payload, server.name, SETTINGS_VOCABULARY)
+
+    # -- GET --------------------------------------------------------------
+
+    async def _get(self, server, scope: str, generation: int) -> dict:
+        payload = await self._fetch(server, "/settings" if scope == "settings"
+                                    else "/config")
+        fields = self._shape(scope, payload)
+        revision = self._revision.get((server.name, scope), 0)
+        return {
+            # Safe display name (owner directive): a configured name that
+            # carries infrastructure itself never becomes a client-facing
+            # label; the payload carries the approved logical label or the
+            # opaque worker label.
+            "server": self._registry.safe_display_name(server.name),
+            "scope": scope,
+            "fields": fields,
+            "revision": revision,
+            "undo": self._undo_info(server.name, scope),
+        }
+
+    def _shape(self, scope: str, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            payload = {}
+        if scope == "settings":
+            return {
+                "shared": bool(payload.get("shared")),
+                "defaults": payload.get("defaults")
+                if isinstance(payload.get("defaults"), dict) else {},
+            }
+        # Persisted config: publish only what the worker reports (never invent
+        # fields); the file label and sensitive values stay out of the response.
+        keys = payload.get("keys")
+        return {
+            "keys": keys if isinstance(keys, list) else [],
+            "note": payload.get("note") if isinstance(payload.get("note"), str) else "",
+        }
+
+    # -- POST -------------------------------------------------------------
+
+    async def _post(self, request, server, scope: str, generation: int) -> dict:
+        if request.headers.get("X-Strata-Confirm") != "worker-settings":
+            raise Problem(400, "confirm_header_required",
+                          "send X-Strata-Confirm: worker-settings to confirm a write")
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, Exception):
+            raise Problem(400, "invalid_json", "the request body must be JSON")
+        if not isinstance(body, dict):
+            raise Problem(400, "invalid_body", "the request body must be a JSON object")
+        if body.get("confirm") is not True:
+            raise Problem(400, "confirm_required",
+                          "set confirm: true to apply the change")
+        revision = body.get("revision")
+        if not isinstance(revision, int) or isinstance(revision, bool):
+            raise Problem(400, "revision_required",
+                          "send the current revision from GET")
+        async with self._lock:
+            current = self._revision.get((server.name, scope), 0)
+            if revision != current:
+                raise Problem(409, "stale_revision",
+                              f"the revision is {current}, not {revision}; "
+                              "reload and review before retrying")
+            if body.get("rollback"):
+                return await self._rollback(server, scope, generation, current)
+            changes = body.get("changes")
+            if not isinstance(changes, dict):
+                raise Problem(400, "changes_required",
+                              "send a changes object, or rollback: true")
+            return await self._save(server, scope, generation, changes, current)
+
+    async def _save(self, server, scope: str, generation: int,
+                    changes: dict, revision: int) -> dict:
+        fields = SHARED_FIELDS if scope == "settings" else CONFIG_FIELDS
+        validated: dict = {}
+        problems: list = []
+        for key, value in changes.items():
+            if scope == "config" and key not in CONFIG_FIELDS:
+                # The worker reported this key (it is not one of the 18 reviewed
+                # ones); publish it through without a gateway-side type check.
+                validated[key] = value
+                continue
+            kind = fields.get(key)
+            if kind is None:
+                problems.append({"key": key, "message": f"unknown field {key!r}"})
+                continue
+            ok, coerced, message = check_value(kind, key, value)
+            if ok:
+                validated[key] = coerced
+            else:
+                problems.append({"key": key, "message": message})
+        if problems:
+            raise Problem(422, "invalid_values",
+                          "some values were rejected", problems=problems)
+        if not validated:
+            raise Problem(400, "no_changes", "the changes object is empty")
+
+        # Back up the previous values of the changed keys before writing, so
+        # rollback can restore exactly those keys.
+        previous = await self._previous_values(server, scope, validated)
+        self._remember_backup(server.name, scope, previous, revision, server.origin)
+
+        if scope == "settings":
+            # The worker replaces the whole defaults object: merge into the
+            # current one. A null value removes the key (inherit the default);
+            # explicit zero/false are preserved.
+            current_payload = await self._fetch(server, "/settings")
+            defaults = dict(current_payload.get("defaults")
+                            if isinstance(current_payload.get("defaults"), dict)
+                            else {})
+            for key, value in validated.items():
+                if value is None:
+                    defaults.pop(key, None)
+                else:
+                    defaults[key] = value
+            upstream_body = {"defaults": defaults}
+        else:
+            upstream_body = {"set": validated}
+
+        response = await self._post_upstream(server, "/settings" if scope == "settings"
+                                             else "/config", upstream_body)
+        self._revision[(server.name, scope)] = revision + 1
+        return {
+            "server": self._registry.safe_display_name(server.name),
+            "scope": scope, "revision": revision + 1,
+            "changed": sorted(validated.keys()),
+            "result": response,
+        }
+
+    async def _rollback(self, server, scope: str, generation: int,
+                        revision: int) -> dict:
+        backup = self._backups.get((server.name, scope))
+        if backup is None:
+            raise Problem(404, "no_backup",
+                          "no earlier save to roll back to for this worker and scope")
+        if backup.get("origin") != server.origin:
+            raise Problem(409, "worker_replaced",
+                          "the worker was replaced since the last save; the "
+                          "earlier values belong to a different endpoint")
+        previous = backup.get("values") or {}
+        if not previous:
+            raise Problem(404, "no_backup", "the earlier save recorded no changes")
+        return await self._save(server, scope, generation, previous, revision)
+
+    async def _previous_values(self, server, scope: str, validated: dict) -> dict:
+        """Read the current values of the keys about to change (best effort)."""
+        out: dict = {}
+        try:
+            if scope == "settings":
+                payload = await self._fetch(server, "/settings")
+                defaults = payload.get("defaults") or {}
+                for key in validated:
+                    if key in defaults:
+                        out[key] = defaults[key]
+            else:
+                payload = await self._fetch(server, "/config")
+                for entry in payload.get("keys") or []:
+                    if isinstance(entry, dict) and entry.get("key") in validated:
+                        out[entry["key"]] = entry.get("value")
+        except Problem:
+            pass                       # a best-effort backup; the save proceeds
+        return out
+
+    def _remember_backup(self, name: str, scope: str, values: dict,
+                         revision: int, origin: str) -> None:
+        key = (name, scope)
+        self._backups[key] = {"values": values, "revision": revision,
+                              "origin": origin}
+        self._backups.move_to_end(key)
+        while len(self._backups) > BACKUP_LIMIT:
+            self._backups.popitem(last=False)
+
+    def _undo_info(self, name: str, scope: str) -> dict | None:
+        backup = self._backups.get((name, scope))
+        if backup is None:
+            return None
+        return {"revision": backup.get("revision"),
+                "values": dict(backup.get("values") or {})}
+
+    # -- upstream ---------------------------------------------------------
+
+    async def _fetch(self, server, path: str) -> dict:
+        """One fixed-path GET with the worker's own credential, no redirects."""
+        headers = {}
+        if server.api_key:
+            headers["Authorization"] = f"Bearer {server.api_key}"
+        timeout = aiohttp.ClientTimeout(total=10.0)
+        try:
+            async with self._session.get(server.origin + path, headers=headers,
+                                         timeout=timeout, allow_redirects=False) as resp:
+                if resp.status == 404:
+                    raise Problem(404, "unavailable",
+                                  f"the worker does not serve {path} "
+                                  "(no run config, or an older server)")
+                if resp.status != 200:
+                    raise Problem(502, "upstream_error",
+                                  f"the worker answered {resp.status} for {path}")
+                payload = await resp.json(content_type=None)
+        except Problem:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            # Server-side isolation: the raw exception carries the upstream
+            # address; the client gets the sanitized message and the raw form
+            # stays in the server-side log.
+            log.debug("settings fetch %s for %s failed: %r", path, server.origin, exc)
+            raise Problem(504, "unreachable",
+                          f"the worker did not answer {path}")
+        return payload if isinstance(payload, dict) else {}
+
+    async def _post_upstream(self, server, path: str, body: dict) -> dict:
+        """One fixed-path POST with the worker's own credential, no redirects.
+
+        An uncertain write (timeout) is never retried automatically: the caller
+        reloads and verifies before deciding (M08)."""
+        headers = {"Content-Type": "application/json"}
+        if server.api_key:
+            headers["Authorization"] = f"Bearer {server.api_key}"
+        timeout = aiohttp.ClientTimeout(total=10.0)
+        try:
+            async with self._session.post(server.origin + path, headers=headers,
+                                          json=body, timeout=timeout,
+                                          allow_redirects=False) as resp:
+                if resp.status == 404:
+                    raise Problem(404, "unavailable",
+                                  f"the worker does not serve POST {path}")
+                payload = await resp.json(content_type=None)
+                if resp.status != 200:
+                    message = ""
+                    if isinstance(payload, dict):
+                        error = payload.get("error")
+                        message = (error.get("message") if isinstance(error, dict)
+                                   else str(error or ""))
+                    # Server-side isolation: the worker's own error text may
+                    # name the endpoint; sanitize server-side — a reference
+                    # that names this worker becomes its safe display name.
+                    message = self._registry.sanitize_error(message, server.name)
+                    raise Problem(502, "upstream_error",
+                                  f"the worker rejected the change "
+                                  f"({resp.status}): {message}".strip())
+        except Problem:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            log.debug("settings write %s for %s uncertain: %r", path, server.origin, exc)
+            raise Problem(504, "uncertain_write",
+                          "the write may not have applied; reload and "
+                          "verify before retrying")
+        return payload if isinstance(payload, dict) else {}

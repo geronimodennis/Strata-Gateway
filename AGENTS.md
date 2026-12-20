@@ -3,23 +3,43 @@
 ## Repo state
 
 - The repo holds the full Strata Gateway implementation, not just the plan:
-  - `gateway/` — `app.py` (two listeners, owner-key auth, admin routes, hot-reload wiring),
+  - `gateway/` — `app.py` (single-port listener by default with server-side auth — P1.7 —
+    plus legacy dual-listener mode, owner-key auth, admin routes, hot-reload wiring),
     `config.py` (schema/validation), `ids.py` (stable public IDs), `registry.py` (discovery,
-    health states, admission, expected-model guard), `proxy.py` (routing, streaming, structured
-    errors, limits), `metrics.py` (per-server telemetry, admin/public views), `dashboard.py`
-    (embedded admin dashboard), `reload.py` (config hot reload), `locking.py` (single instance +
-    config write locks), `mock_server.py` (mock Strata servers), `__main__.py` (CLI entry).
-  - `tests/` — 119 tests (config, ids, registry, metrics, proxy, reload, locking); run with
-    `.venv\Scripts\python.exe -m pytest -q` (asyncio_mode=auto, ~20 s).
+    health states, admission, expected-model guard, aliases), `proxy.py` (routing, streaming,
+    structured errors, limits), `metrics.py` (per-server telemetry, admin/public views),
+    `dashboard.py` (embedded private dashboard with per-server drill-down + anonymous public
+    read-only page), `reload.py` (config hot reload), `locking.py` (single instance +
+    config write locks), `cli.py` (management CLI: status/listing/add/edit/remove wizards,
+    setup wizard, atomic persistence), `mock_server.py` (mock Strata servers),
+    `__main__.py` (CLI entry with lazy startup).
+  - `tests/` — 342 tests (auth, cli, config, dashboard, dialects, ids, locking, metrics,
+    parity-tool, proxy, registry, reload, worker-settings); run with
+    `.venv\Scripts\python.exe -m pytest -q`
+    (asyncio_mode=auto, ~70 s). The suite is also green with `-W error::DeprecationWarning`.
   - `tools/` — `capture.py` (fixture capture), `bench_reload.py` (reload stress/resource
-    benchmark; `--cycles N --verbose`).
+    benchmark; `--cycles N --verbose`), `parity.py` (P1.19 direct-versus-gateway live
+    acceptance harness; `--server NAME`, `--skip`, `--op-timeout`, `--out`).
   - `fixtures/mf/`, `fixtures/ally/` — sanitized captures from the two real tailnet Strata
     servers. `docs/` — Phase 1 environment and backend-contract records plus the verified
     `installation.md` (install/configure/run/operate/troubleshoot).
 - Dependencies: stdlib + aiohttp 3.x only (no LiteLLM, no database, no psutil); dev: pytest +
   pytest-asyncio. Python 3.12+ in `.venv`.
 - Git: remote `origin` → `https://github.com/geronimodennis/Strata-Gateway.git` (public),
-  branch `main`. Last commit `04c0d9c` (Phase 1); everything after it is uncommitted work.
+  branch `main`. Last commit `390228c`; the review-tracker work (P0.1–P0.6 and P2.5 DONE —
+  P0.6 replaces the readable `server--model` scheme with opaque secret-derived public IDs;
+  P1.16 signed-in dashboard fixed and browser-verified; the four items the independent review
+  reopened on 18 December — P0.2, P0.4, P0.5 and P1.7 — re-verified DONE the same day: staged
+  publication, generation-admission identity verification, centralized ingress trust and the
+  remote-credential transport rule; P1.17–P1.19 native model serving DONE on 19 December —
+  verified-capability catalog, explicit native route handlers, and live direct-versus-gateway
+  parity on strata-ally with 0 failed checks; the 20 December release-blocker pass — P0.5
+  BLOCKED on the native atomic-admission dependency, P1.19 harness strengthened, P1.5 nav
+  persistence implemented and browser-verified; 342 tests green; remaining P1/P2 open)
+  in the working tree is uncommitted. The active
+  working checklist is
+  `docs/review/REVIEW-TRACKER.md` (baseline `390228c`, 17 December 2026) — keep it updated
+  and treat it as the source of truth for review status.
   Commit signing is disabled **repo-locally** (`commit.gpgsign=false`) because the global
   gitconfig requests GPG signing but no GPG keychain is installed; keep it off or expect
   commit failures.
@@ -29,9 +49,10 @@
 - Work is driven by the plan document (owner directive: "please start working on this plan").
   Convention: check off plan checkboxes as items complete, and record evidence for each phase
   **Gate** plus the Phase 7 release table before advancing phases. A skipped test stays open.
-  Current checkbox state is recorded inline in `Strata-Gateway-Plan.md` (Phases 1–3 partially
-  complete; Phase 1 item 3, Phase 2 items 1/2/4/5/6 and Phase 3 items 1–4 are checked with
-  evidence; the rest stay open with remainder notes).
+  Current checkbox state is recorded inline in `Strata-Gateway-Plan.md`; the review tracker
+  (`docs/review/REVIEW-TRACKER.md`) carries every review item to DONE with evidence. Remaining
+  open work: Phase 1 remainders, Phase 4 paired live comparison, Phase 5 Tailscale setup,
+  Phase 6 soak measurements and the final acceptance report against the two real instances.
 
 ## Features added on owner direction (beyond the original plan text)
 
@@ -50,6 +71,70 @@
   failure. Exit codes: 0 normal, 2 config error, 3 already running, 4 lock unusable.
   `ConfigWriteLock` serializes admin CLI writes per config file (`<config>.lock`), independent
   of the instance lock. Verified by 13 tests plus live CLI duplicate/crash-recovery checks.
+- **Management CLI + first-run setup** (`gateway/cli.py`, `gateway/__main__.py`):
+  `--status`, `--models`, `--list-models`, `--add-model`, `--edit-model`, `--remove-model`
+  with numbered wizards, discovery, manual offline entries, aliases, shared-server warnings,
+  removal defaults to No with persisted exclusions, and listing in normal/verbose/clean-JSON
+  forms online and offline. Saves serialize under `ConfigWriteLock`, detect external changes,
+  validate the complete candidate and replace atomically preserving BOM and permissions
+  (Windows read-only targets are handled). Missing config opens setup interactively; unattended
+  runs exit 2 naming the interactive command; a confirmed duplicate exits 3 before any setup;
+  after setup saves, normal startup continues in the same invocation. Lazy startup: management,
+  help and duplicate paths import no aiohttp and no `gateway.app` (measured: `--help` ~155 ms
+  vs full app import ~535 ms). Verified by 54 tests (`tests/test_cli.py`).
+- **Dashboard drill-down + public page** (`gateway/dashboard.py`): the private dashboard keeps
+  a server selector and opens a per-server detail pane (generation progress, context/models,
+  speeds/cache, drafts, last request row, bounded history; missing metrics and stale telemetry
+  marked explicitly; reconnects by polling). P1.5 follow-up: polling renders silently —
+  build-once/patch-in-place DOM updates preserve identity, focus, selection, scroll, disclosure
+  state, the active tab and per-worker drafts; native Strata formatting (en-dash missing
+  values, full-width five-column layout, complete Model portlet). P1.5 browser-defect fixes
+  (19 December): SVG-safe class attribute updates (no `className` assignment on SVG elements),
+  raw-byte VRAM/RAM converted to binary GB with the total inline, per-component failure
+  isolation under `guard()` (one throw marks its own card and never suppresses siblings),
+  and classified poll failures (network / HTTP status / session expired / invalid JSON /
+  invalid payload). Live Chrome acceptance passed: zero console errors over 60+ polls.
+  The public page at
+  `GET /dashboard` (and `GET /`) renders only the sanitized `/public/overview` snapshot; in
+  single-port mode the same endpoint is adaptive — anonymous clients get the public page,
+  authenticated clients the admin dashboard. One shared upstream sample feeds both views.
+  Verified by `tests/test_dashboard.py` (20 tests, incl. the
+  silent-update regression harness and the browser-defect regressions) plus the metrics/auth
+  suites.
+- **Single-port access** (P1.7, owner direction; `gateway/app.py`): by default one listener
+  serves public monitoring and (server-side authenticated) admin + inference. Authorization is
+  enforced server-side on every route: anonymous clients get only sanitized public monitoring
+  (rate-limited per client IP); the owner bearer key unlocks the full surface; a browser unlock
+  exchanges the key for an HttpOnly session that unlocks monitoring but not inference; logout
+  returns to public monitoring. Invalid explicit credentials are never silently downgraded;
+  the gateway is agnostic to the network in place (owner directive 20 December 2026,
+  trust-the-network — supersedes the 19 December tailnet-range rule): it accepts the
+  protocol that actually arrives and does not gate credentials on transport, so any remote
+  peer (loopback, LAN, tailnet, public) may unlock and present a bearer over plain HTTP;
+  protecting the wire is the deployment's responsibility and no specific technology
+  (Serve/Funnel, a VPN, a reverse proxy) is required. The session cookie's Secure flag and
+  the proxy's image-file URL scheme still mirror the real transport; trusted ingress stays
+  loopback-only for bucketing/origin. Private responses are `Cache-Control: no-store`. An
+  explicit `public_read_only_port` keeps
+  the legacy dual-listener deployment unchanged. Verified by `tests/test_auth.py`
+  (single-port suite, incl. the tailnet-transport tests) plus `tests/test_config.py`
+  and `tests/test_cli.py`.
+- **Native model-serving parity** (P1.17–P1.19, 18–19 December; `gateway/registry.py`,
+  `gateway/proxy.py`, `tools/parity.py`): the catalog publishes client-neutral models with
+  stable opaque IDs and verified capabilities — input/output modalities, vision and image
+  generation from each worker's OWN report, `tool_calling`/`reasoning` from config declarations
+  only, unknown stays null and is never inferred. Explicit route handlers for every native
+  dialect: Chat Completions, Messages, Responses (plain + stream), token counting, model
+  detail, conditional image generation with URL rewrite and file retrieval
+  (`GET /v1/images/files/{name}`), and the `/v1/v1/*` aliases; dialect-specific terminal
+  markers (chat `data: [DONE]`, messages `message_stop`, responses `response.completed`/
+  `.incomplete`/`.failed`); modelless requests answer 400 `missing_model` (never an arbitrary
+  worker); identity fails closed on every generation (P0.5). `tools/parity.py` runs the live
+  direct-versus-gateway acceptance (in-process gateway from the config, read-only, ephemeral
+  port, hard per-operation deadline): final strata-ally run 86 checks, 0 failed. Conditional
+  native fields (`reasoning_content`, thinking/reasoning items, `timings`, `strata_*`) are
+  recorded, not failed — the native builders add them only when the model produced them.
+  Verified by `tests/test_dialects.py` (20) and `tests/test_parity_tool.py` (6).
 
 ## Plan status and external context
 
@@ -59,11 +144,12 @@
   engine rebuild is needed (all required measurements are natively reported).
 - Command names (`strata gateway --config gateway.json`) and several API route names in the
   plan remain design targets; implemented route names differ and the deviations are recorded
-  inline in the plan (admin surface at `/admin*`, public snapshot at `/public/overview`, SSE
-  events route pending).
+  inline in the plan (admin surface at `/admin*`, public snapshot at `/public/overview`,
+  public read-only page at `/dashboard`, SSE events route pending).
 - Strata servers may ignore the requested model name; verify routing at the receiving server —
   a successful answer alone does not prove which model generated it. The gateway resolves the
-  public ID (`server--model`) and forwards the backend's original model ID.
+  public ID (an opaque `m_` token over a dedicated secret file, P0.6; stable across restarts
+  and key rotation) and forwards the backend's original model ID.
 - Phase 1 remainders: per-machine Terminal build versions, remote hardware inventory, and
   unloaded-model/disconnected-client repeats against a real server.
 
@@ -76,11 +162,21 @@
   environment/CLI override, no fallback key, no dashboard key management, no remote config
   writes. Key rotation: edit the file; hot reload applies it live (stop/edit/restart remains
   the conservative procedure).
+- Presentation: `pageTitle` (optional, top level) sets the browser-tab title and page header
+  of every page; omitted → `Strata Gateway` (`config.DEFAULT_PAGE_TITLE`). Non-empty string,
+  stored stripped; the setup wizard asks for it. Read per request from the live config, so it
+  hot-reloads with the atomic swap (no reloader change).
 - Exactly one server instance per machine, enforced by the native machine-wide lock; never add
   a fallback lock path or port-based duplicate detection.
-- Two listeners: private `:8080` (admin + generation) and public read-only `:8085`. The public
+- Listeners: **single-port mode is the default** (owner direction, review item P1.7 — this
+  supersedes the plan's two-listener mandate for new configurations). One listener serves
+  public monitoring and, with server-side authentication, admin + inference. An explicit
+  `public_read_only_port` opts in to the legacy dual-listener deployment (private `:8080` +
+  public read-only `:8085`), which keeps its existing behaviour exactly: the legacy public
   listener never accepts unlock or generation requests; public payloads exclude keys,
-  addresses, raw errors, prompts, and versions.
+  addresses, raw errors, prompts, and versions in both modes. The public overview also
+  publishes the configured server display name for presentation (owner directive,
+  19 December 2026); routing identities stay opaque `s_`/`m_` tokens (P0.6).
 - Reuse Strata's HTTP/auth/dashboard components where practical; the gateway runs independently
   of inference so restarts leave loaded models intact.
 - Target platform is Windows (incl. a custom Radeon 780M HIP build); access control spans

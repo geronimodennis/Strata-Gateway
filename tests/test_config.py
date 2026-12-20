@@ -12,7 +12,8 @@ def test_example_config_is_valid():
     cfg = validate_config(example_config(), env=ENV)
     assert cfg.api_key == "owner-secret"
     assert cfg.listen == "127.0.0.1" and cfg.port == 8080
-    assert cfg.public_read_only_port == 8085
+    # P1.7: the sample is single-port — no public port is injected.
+    assert cfg.public_read_only_port is None
     assert [s.name for s in cfg.servers] == ["local", "remote"]
     assert cfg.servers[1].api_key == "remote-secret"
     assert cfg.servers[0].api_key is None
@@ -29,6 +30,28 @@ def test_missing_or_empty_api_key_rejected():
             validate_config(data, env=ENV)
 
 
+def test_page_title_optional_and_stripped():
+    """pageTitle is optional (owner directive 20 December 2026): omitted ->
+    DEFAULT_PAGE_TITLE; a custom value is stored stripped."""
+    from gateway.config import DEFAULT_PAGE_TITLE
+
+    data = example_config()
+    assert "pageTitle" not in data                 # the sample omits it
+    assert validate_config(data, env=ENV).page_title == DEFAULT_PAGE_TITLE
+    assert DEFAULT_PAGE_TITLE == "Strata Gateway"
+
+    data["pageTitle"] = "  My Lab Gateway  "
+    assert validate_config(data, env=ENV).page_title == "My Lab Gateway"
+
+
+@pytest.mark.parametrize("value", ["", "   ", 42, None, True, ["x"]])
+def test_bad_page_title_rejected(value):
+    data = example_config()
+    data["pageTitle"] = value
+    with pytest.raises(ConfigError, match="pageTitle"):
+        validate_config(data, env=ENV)
+
+
 def test_duplicate_key_fields_rejected(tmp_path):
     text = json.dumps(example_config())
     text = text.replace('"api_key": "owner-secret"',
@@ -40,12 +63,39 @@ def test_duplicate_key_fields_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("origin", [
-    "ftp://worker", "http://worker/path", "http://worker?x=1", "http://worker#f",
+    "ftp://worker", "http://worker?x=1", "http://worker#f",
     "http://user:pass@worker", "http://", "", 8080, None,
 ])
 def test_bad_origins(origin):
     data = example_config()
     data["servers"] = [{"name": "s", "origin": origin}]
+    with pytest.raises(ConfigError):
+        validate_config(data, env=ENV)
+
+
+def test_origin_path_prefix_supported():
+    """Reverse-proxy / Tailscale Serve path prefixes are preserved and a
+    trailing slash is normalized away (P2.4)."""
+    data = example_config()
+    data["servers"] = [{"name": "s", "origin": "https://worker.example.ts.net/strata/"}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].origin == "https://worker.example.ts.net/strata"
+    data["servers"] = [{"name": "s", "origin": "http://worker/path"}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].origin == "http://worker/path"
+
+
+def test_empty_backend_key_means_anonymous():
+    """An empty inline backend key is anonymous access; only the owner key
+    stays mandatory (P2.4)."""
+    data = example_config()
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "api_key": ""}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].api_key is None
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "api_key": "   "}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].api_key is None
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "api_key": 5}]
     with pytest.raises(ConfigError):
         validate_config(data, env=ENV)
 
@@ -61,12 +111,37 @@ def test_origin_port_defaults_and_normalization():
 
 
 def test_self_routing_loop_rejected():
-    for origin in ("http://127.0.0.1:8080", "http://localhost:8080",
-                   "http://127.0.0.1:8085"):
+    for origin in ("http://127.0.0.1:8080", "http://localhost:8080"):
         data = example_config()
         data["servers"] = [{"name": "s", "origin": origin}]
         with pytest.raises(ConfigError, match="self-routing"):
             validate_config(data, env=ENV)
+    # Legacy dual mode: the explicit public listener also self-routes.
+    data = example_config()
+    data["public_read_only_port"] = 8085
+    data["servers"] = [{"name": "s", "origin": "http://127.0.0.1:8085"}]
+    with pytest.raises(ConfigError, match="self-routing"):
+        validate_config(data, env=ENV)
+
+
+def test_single_port_default_and_explicit_dual_opt_in():
+    """P1.7: omitted ``public_read_only_port`` selects single-port mode
+    (None) — validation never injects the old implicit 8085. An explicit
+    value opts in to the legacy dual listeners; an explicit null is rejected,
+    not treated as omitted."""
+    data = example_config()
+    assert "public_read_only_port" not in data      # the sample omits it
+    cfg = validate_config(data, env=ENV)
+    assert cfg.public_read_only_port is None        # omitted -> single-port
+    data["public_read_only_port"] = 8085            # explicit -> legacy dual
+    cfg = validate_config(data, env=ENV)
+    assert cfg.public_read_only_port == 8085
+    data["public_read_only_port"] = None            # explicit null rejected
+    with pytest.raises(ConfigError, match="public_read_only_port"):
+        validate_config(data, env=ENV)
+    data["public_read_only_port"] = True            # boolean rejected
+    with pytest.raises(ConfigError, match="public_read_only_port"):
+        validate_config(data, env=ENV)
 
 
 def test_duplicate_server_names_rejected():
@@ -134,6 +209,66 @@ def test_expected_model_rules():
         validate_config(data, env=ENV)
 
 
+def test_models_entries_validate():
+    data = example_config()
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "models": [
+        {"id": "m1", "alias": "fast", "enabled": True, "monitor": True},
+        {"id": "m2", "enabled": False},
+    ]}]
+    cfg = validate_config(data, env=ENV)
+    models = cfg.servers[0].models
+    assert models[0].id == "m1" and models[0].alias == "fast"
+    assert models[0].enabled and models[0].monitor
+    assert models[1].id == "m2" and not models[1].enabled
+    assert cfg.servers[0].monitored          # one enabled+monitored entry
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "models": [
+        {"id": "m1", "monitor": False}, {"id": "m2", "monitor": False, "enabled": False},
+    ]}]
+    cfg = validate_config(data, env=ENV)
+    assert not cfg.servers[0].monitored      # every enabled entry opts out
+
+
+def test_models_defaults_and_no_entries():
+    data = example_config()
+    data["servers"] = [{"name": "s", "origin": "http://a:1"}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].models is None     # backward compatible
+    assert cfg.servers[0].monitored
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "models": [
+        {"id": "m1"}, {"id": " m2 "},
+    ]}]
+    cfg = validate_config(data, env=ENV)
+    assert [m.id for m in cfg.servers[0].models] == ["m1", "m2"]
+    assert all(m.enabled and m.monitor for m in cfg.servers[0].models)
+
+
+@pytest.mark.parametrize("models", [
+    [{"id": ""}],                            # empty id
+    [{"id": "m", "enabled": "yes"}],         # non-bool enabled
+    [{"id": "m", "monitor": 1}],             # non-bool monitor
+    [{"id": "m", "bogus": 1}],               # unknown key
+    "not-a-list",                            # wrong type
+    [{"id": "m"}, {"id": "m"}],              # duplicate id on one server
+    [{"id": "m", "alias": "has space"}],     # alias rules
+    [{"id": "m", "alias": "-lead"}],
+])
+def test_bad_model_entries(models):
+    data = example_config()
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "models": models}]
+    with pytest.raises(ConfigError):
+        validate_config(data, env=ENV)
+
+
+def test_alias_unique_across_servers():
+    data = example_config()
+    data["servers"] = [
+        {"name": "a", "origin": "http://a:1", "models": [{"id": "m", "alias": "fast"}]},
+        {"name": "b", "origin": "http://b:2", "models": [{"id": "n", "alias": "fast"}]},
+    ]
+    with pytest.raises(ConfigError, match="alias"):
+        validate_config(data, env=ENV)
+
+
 def test_load_config_file_errors(tmp_path):
     with pytest.raises(ConfigError, match="cannot read"):
         load_config(str(tmp_path / "missing.json"))
@@ -141,6 +276,27 @@ def test_load_config_file_errors(tmp_path):
     path.write_text("{not json", encoding="utf-8")
     with pytest.raises(ConfigError, match="not valid JSON"):
         load_config(str(path))
+
+
+def test_load_config_accepts_windows_byte_order_marks(tmp_path):
+    """Windows editors prepend byte-order marks: PowerShell 5.1's
+    Set-Content -Encoding utf8 writes a UTF-8 BOM and Out-File defaults to
+    UTF-16. load_config must accept both, and plain UTF-8 must keep working.
+    """
+    data = example_config()
+    text = json.dumps(data)
+
+    plain = tmp_path / "plain.json"
+    plain.write_text(text, encoding="utf-8")
+    assert load_config(str(plain), env=ENV).api_key == data["api_key"]
+
+    bom = tmp_path / "bom.json"
+    bom.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    assert load_config(str(bom), env=ENV).api_key == data["api_key"]
+
+    utf16 = tmp_path / "utf16.json"
+    utf16.write_bytes(text.encode("utf-16"))          # UTF-16 LE with BOM
+    assert load_config(str(utf16), env=ENV).api_key == data["api_key"]
 
 
 def test_servers_may_be_empty():

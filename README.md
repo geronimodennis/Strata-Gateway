@@ -3,8 +3,11 @@
 One OpenAI-compatible endpoint for OpenCode and one dashboard for independently running
 Strata servers on Windows, locally or across Tailscale. A single asynchronous Python process
 sits in front of any number of Strata servers: it discovers their models, exposes stable
-public IDs (`server--model`), proxies chat completions with streaming and tool calls, and
-serves a private admin dashboard plus a public read-only listener. It runs independently of
+opaque public IDs (secret-derived tokens; internal names and paths never surface), proxies
+chat completions with streaming and tool calls, and serves a single authenticated listener
+by default — anonymous public monitoring, the admin dashboard and the model API on one port,
+with authorization decided server-side (legacy dual-listener mode remains an explicit
+`public_read_only_port` opt-in). It runs independently of
 inference — restarting or upgrading the gateway never touches loaded models.
 
 Dependencies: Python 3.12+ standard library and `aiohttp` only. No LiteLLM, no database,
@@ -19,8 +22,23 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install .
 
-Copy-Item gateway.json.example gateway.json   # then edit servers + api_key
+# first run: no gateway.json -> interactive setup (listeners, owner key,
+# optional first server), then the gateway starts in the same invocation
+python -m gateway
+
+# or start against an existing configuration
 strata-gateway --config gateway.json
+```
+
+Management commands (no server started, no instance lock):
+
+```powershell
+python -m gateway --status                 # config + running-instance status
+python -m gateway --list-models            # registered models (also --verbose, --json)
+python -m gateway --models                 # interactive model menu
+python -m gateway --add-model              # register a model (wizard)
+python -m gateway --edit-model             # alias / enabled / monitoring (wizard)
+python -m gateway --remove-model           # exclude a model (persisted)
 ```
 
 Full instructions — configuration fields, secrets, single-instance behaviour and exit
@@ -43,14 +61,22 @@ codes, access model, hot reload, key rotation, verification and troubleshooting 
 - **Single instance** — one server per machine enforced by a native OS lock; the OS
   releases it on crash. Exit codes: `0` normal, `2` config error, `3` already running,
   `4` lock unusable.
-- **Two listeners** — private `:8080` (owner key: generation, admin, dashboard at
-  `/admin`) and public read-only `:8085` (anonymous: health, models, overview; no keys,
-  addresses, raw errors, prompts or versions in public payloads).
+- **One listener by default** — the same port serves anonymous public monitoring
+  (health, models, overview and the read-only page at `/dashboard`) and, with server-side
+  authentication, the owner surface (generation, admin dashboard at `/admin` with
+  per-server drill-down); public payloads carry no keys, addresses, raw errors, prompts or
+  versions. The legacy dual-listener shape (private `:8080` + public read-only `:8085`)
+  remains an explicit `public_read_only_port` opt-in.
+- **Management CLI** — `--status`, `--models`, `--list-models`, `--add-model`,
+  `--edit-model`, `--remove-model`: interactive wizards over the config file with
+  discovery, manual offline entries, aliases, conflict detection and atomic saves
+  that preserve BOM and permissions. Runs without starting listeners or taking the
+  instance lock; lazy startup keeps the aiohttp stack out of management processes.
 
 ## Development
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q                    # 119 tests, ~20 s
+.venv\Scripts\python.exe -m pytest -q                    # 269 tests, ~67 s
 .venv\Scripts\python.exe tools\bench_reload.py           # reload stress/resource benchmark
 ```
 
@@ -69,7 +95,8 @@ Tests run against in-process mock Strata servers that mirror the captured contra
 
 ## Status
 
-In progress against the plan: Phases 1–3 partially complete with recorded evidence
-(119 tests passing; hot reload and single instance implemented and benchmarked). Tailscale
-access control, the embedded native Strata monitor, long-running soak measurements and the
-final acceptance report against two real Strata instances remain open.
+All review findings (P0.1–P0.4, P1.1–P1.6, P2.1–P2.5) and the management CLI are
+implemented and verified — 227 automated tests pass, including with deprecation
+warnings treated as errors; see `docs/review/REVIEW-TRACKER.md` for per-item evidence.
+Tailscale access control, the paired live comparison against the two real Strata
+instances, long-running soak measurements and the final acceptance report remain open.

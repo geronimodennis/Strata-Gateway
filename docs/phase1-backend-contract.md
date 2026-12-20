@@ -110,7 +110,9 @@ with a key, the key decides. `X-Accel-Buffering: no` on streamed answers.
   process** (aiohttp) reusing Strata's *conventions* (routes, auth semantics, metric names,
   monitor UI bundle), not its server code. It runs independently of inference.
 - Model identity translation is mandatory: backends ignore the requested `model`, so the
-  gateway resolves the public ID (`server--model`) and forwards the backend's original ID.
+  gateway resolves the public ID (an opaque `m_` token over a dedicated local secret — the
+  readable `server--model` scheme was replaced under P0.6) and forwards the backend's
+  original ID.
 - Mock servers: `gateway/mock_server.py` (factory; N independent instances; `/__control`
   API) mirrors the verified contract including the ignored-model behavior.
 

@@ -11,7 +11,7 @@ Plan Phase 4 rules implemented here:
   refreshed every sample; aggregate rates are labelled separately from the
   final per-request phase averages.
 - Counter resets, zero-duration samples, fully cached prompts and restarts are
-  handled; idle/cached/warming/stale states are labelled explicitly.
+  handled; idle/reading/cached/warming/stale states are labelled explicitly.
 - Telemetry redaction: no prompts, generated content, tool arguments, secrets,
   addresses, request ids or versions in public payloads (see ``public_view``).
 """
@@ -65,7 +65,7 @@ class Sample:
 @dataclass
 class ServerMetrics:
     name: str
-    state: str = "unknown"        # idle|generating|cached|warming|stale|unloaded|unknown
+    state: str = "unknown"        # idle|reading|generating|cached|warming|stale|unloaded|unknown
     engine_version: str | None = None
     live: dict = field(default_factory=dict)
     live_decode_tok_s: float | None = None    # rolling-window aggregate
@@ -75,9 +75,26 @@ class ServerMetrics:
     metrics_missing: bool = False             # busy backend without timing hooks
     restarts: int = 0
     history: deque = field(default_factory=deque, repr=False)
-    _window: deque = field(default_factory=deque, repr=False)   # (wall, delta) pairs
+    # P1.5: normalized native telemetry groups (allowlisted fields only; the
+    # raw worker payload never reaches the browser). Absent/wrong-typed values
+    # stay None; zero is preserved as a valid reading.
+    engine: dict = field(default_factory=dict)
+    hardware: dict = field(default_factory=dict)
+    hardware_static: dict = field(default_factory=dict)
+    totals: dict = field(default_factory=dict)
+    conversation_cache: dict = field(default_factory=dict)
+    requests: list = field(default_factory=list)      # normalized, newest first
+    requests_kept: int = 0                            # rows the worker retains
+    series: dict = field(default_factory=dict)        # worker trend series for sparklines
+    revision: int | None = None                       # registry generation at sample time
+    _applied_seq: int | None = None                   # newest sample sequence applied (M09)
+    _window: deque = field(default_factory=deque, repr=False)   # (start_wall, delta)
     _last_generated: int | None = None
     _baseline: int | None = None
+    #: Wall time at which ``_baseline`` was captured — the start of the next
+    #: delta's interval (P1.9: every delta is matched to its ACTUAL elapsed
+    #: interval, never an off-by-one span).
+    _baseline_wall: float | None = None
     _last_engine_version: str | None = None
     _prev_prompt_read: int | None = None
     _request_ids: set = field(default_factory=set, repr=False)
@@ -87,6 +104,129 @@ def _rate(numerator, denominator_s):
     if numerator is None or denominator_s is None or denominator_s <= 0:
         return None
     return numerator / denominator_s
+
+
+# --- P1.5 native telemetry allowlists (STRATA-MONITOR-API.md) ---------------
+# Only approved fields are normalized from the worker's ``GET /metrics``; raw
+# worker payloads never reach the browser. Fixtures fixtures/ally and
+# fixtures/mf carry the same groups under ``json``. Values that are absent or
+# of the wrong type stay None (an explicit unavailable reading), and zero is a
+# valid reading that is never collapsed to None.
+ENGINE_KEYS = ("model", "version", "max_context", "kv", "kv_resident",
+               "expert_slots", "expert_cache_mib", "spec", "drafting",
+               "mtp_max", "lookup", "images", "gen", "cvec")
+HARDWARE_KEYS = ("gpu_util", "gpu_temp", "gpu_power", "gpu_power_limit",
+                 "gpu_mem_used", "gpu_mem_total", "gpu_pcie_bottleneck",
+                 "gpu_pcie_rx_mb", "gpu_pcie_gen", "gpu_pcie_gen_max",
+                 "gpu_pcie_width", "gpu_pcie_width_max",
+                 "cpu", "ram_used", "ram_total", "disk_read_mb", "disk_write_mb")
+HARDWARE_INT_KEYS = ("gpu_mem_used", "gpu_mem_total", "gpu_pcie_gen",
+                     "gpu_pcie_gen_max", "gpu_pcie_width", "gpu_pcie_width_max",
+                     "ram_used", "ram_total")
+HARDWARE_STATIC_KEYS = ("gpu_name", "gpu_count", "gpu_note", "gpu_vram_total_mib",
+                        "cpu_name", "cores", "threads", "sockets", "numa_nodes",
+                        "psutil")
+TOTALS_KEYS = ("since", "requests", "prompt_tokens", "reused",
+               "output_tokens", "prompt_ms", "decode_ms")
+CACHE_KEYS = ("enabled", "budget_mib", "slots", "parked", "bytes", "evictions",
+              "parks", "restores", "last_event", "last_tokens", "last_at",
+              "requests", "requests_reused", "reused_tokens", "prompt_tokens",
+              "last_reused", "last_prompt")
+# Recent-request rows (native ``requests[]``). Prefill is derived, never read:
+# prefill_tok_s = 1000 * (prompt_tokens - reused) / prompt_ms for positive fresh
+# tokens and time (API map). decode_tok_s is reported by the worker.
+REQUEST_KEYS = ("id", "time", "finish", "prompt_tokens", "reused",
+                "prompt_read", "output_tokens", "prompt_ms", "decode_ms",
+                "decode_tok_s", "duration_s", "gen", "hit_rate",
+                "drafts_offered", "drafts_accepted")
+# Trend series the worker keeps for itself (``history``); used for sparklines.
+SERIES_KEYS = ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "cpu",
+               "ram_used", "disk_read_mb", "gpu_pcie_rx_mb", "tok_s",
+               "prefill_tok_s_mean")
+
+
+def _num(value):
+    """Keep a real number; bools, strings and anything else become None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
+def _bool(value):
+    return value if isinstance(value, bool) else None
+
+
+def _pick(source: dict, keys, coerce) -> dict:
+    """Copy an allowlisted subset of ``source``, coercing each value."""
+    return {key: coerce(source.get(key)) for key in keys}
+
+
+def _normalize_request(record) -> dict | None:
+    """One recent-request row with typed, allowlisted fields and a derived
+    prefill rate. Returns None for a non-dict record."""
+    if not isinstance(record, dict):
+        return None
+    out = {
+        "id": str(record["id"]) if record.get("id") is not None else None,
+        "time": _num(record.get("time")),
+        "finish": _text(record.get("finish")),
+        "prompt_tokens": _int(record.get("prompt_tokens")),
+        "reused": _int(record.get("reused")),
+        "prompt_read": _int(record.get("prompt_read")),
+        "output_tokens": _int(record.get("output_tokens")),
+        "prompt_ms": _num(record.get("prompt_ms")),
+        "decode_ms": _num(record.get("decode_ms")),
+        "decode_tok_s": _num(record.get("decode_tok_s")),
+        "duration_s": _num(record.get("duration_s")),
+        "gen": _int(record.get("gen")),
+        "hit_rate": _num(record.get("hit_rate")),
+        "drafts_offered": _int(record.get("drafts_offered")),
+        "drafts_accepted": _int(record.get("drafts_accepted")),
+    }
+    prompt = out["prompt_tokens"]
+    reused = out["reused"] or 0
+    prompt_ms = out["prompt_ms"]
+    fresh = (prompt - reused) if prompt is not None else None
+    out["prefill_tok_s"] = (_rate(fresh, prompt_ms / 1000)
+                            if fresh is not None and fresh > 0 and prompt_ms else None)
+    return out
+
+
+def _normalize_series(history) -> dict:
+    """The worker's own bounded trend series, each capped and typed. A missing
+    or non-list series becomes an empty list (no chart, never a synthetic one)."""
+    out = {}
+    if not isinstance(history, dict):
+        return out
+    for key in SERIES_KEYS:
+        values = history.get(key)
+        if not isinstance(values, list):
+            out[key] = []
+            continue
+        out[key] = [_num(v) for v in values][-SERIES_CAP:]
+    return out
+
+
+#: Hard cap on any single trend series handed to the browser, independent of
+#: the configured history window (bounded shared history, M09).
+SERIES_CAP = 900
+
+#: Cap on retained request rows served from an expanded (``?requests=all``)
+#: sample. The native keeps up to 500; the gateway never serves more.
+REQUESTS_CAP = 500
+
+#: The native default ``GET /metrics`` sample carries the last 12 request rows;
+#: the gateway bounds its shared copy to the same window unless the owner
+#: requests the expanded retained sample (M09, bounded shared history).
+DEFAULT_REQUEST_ROWS = 12
 
 
 class MetricsCollector:
@@ -100,6 +240,21 @@ class MetricsCollector:
         self._lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
+        #: M09: one self-pacing sampler task per monitored worker, so a slow or
+        #: failed endpoint never stalls the healthy panels. Converged each cycle.
+        self._samplers: dict[str, asyncio.Task] = {}
+        self._next_seq = 0
+        #: P1.5: when True the next regular poll fetches ``/metrics?requests=all``
+        #: (the retained window) instead of the default last-12 sample. One shared
+        #: upstream poll per worker per cycle regardless of viewer count (M09);
+        #: the dashboard's retained-request checkbox sets this, never a per-viewer
+        #: full-history fetch.
+        self._requests_all = False
+
+    def set_requests_all(self, on: bool) -> None:
+        """Toggle the shared sample between the default last-12 rows and the
+        worker's retained window (bounded, M09)."""
+        self._requests_all = bool(on)
 
     # -- lifecycle --------------------------------------------------------
 
@@ -116,6 +271,12 @@ class MetricsCollector:
             except (asyncio.CancelledError, Exception):
                 pass
             self._task = None
+        samplers = list(self._samplers.values())
+        self._samplers = {}
+        for task in samplers:
+            task.cancel()
+        if samplers:
+            await asyncio.gather(*samplers, return_exceptions=True)
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
@@ -130,11 +291,55 @@ class MetricsCollector:
             del self._metrics[name]
 
     async def _run(self) -> None:
+        """Converge one self-pacing sampler task per monitored worker (M09).
+
+        Each worker's sampler paces itself (sample, then wait one interval), so
+        a slow or failed endpoint never stalls the healthy panels and one shared
+        upstream poll per worker per second is kept regardless of viewer count.
+        This loop wakes once per interval to start samplers for new workers and
+        drop tasks for removed ones; it never blocks on a slow sample."""
+        try:
+            while not self._stop.is_set():
+                try:
+                    snapshot = self._registry.snapshot()
+                    wanted = [info.name for info in snapshot.servers
+                              if info.state in (ServerState.READY,
+                                                ServerState.BUSY,
+                                                ServerState.UNLOADED)
+                              and self._monitored(info.name)]
+                except Exception as exc:  # noqa: BLE001 - the loop never dies
+                    log.warning("metrics sampler set failed: %r", exc)
+                    wanted = []
+                for name in wanted:
+                    task = self._samplers.get(name)
+                    if task is None or task.done():
+                        self._samplers[name] = asyncio.create_task(
+                            self._sample_loop(name),
+                            name=f"gateway-metrics-{name}")
+                for name in [n for n in self._samplers if n not in wanted]:
+                    self._samplers.pop(name).cancel()
+                try:
+                    await asyncio.wait_for(self._stop.wait(),
+                                      timeout=self._config.metrics_interval_seconds)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            for task in self._samplers.values():
+                task.cancel()
+
+    async def _sample_loop(self, name: str) -> None:
+        """Sample one worker on its own pace; a failed or slow sample only
+        delays that worker's next sample, never the others (M09)."""
         while not self._stop.is_set():
             try:
-                await self.poll_once()
+                snapshot = self._registry.snapshot()
+                info = next((i for i in snapshot.servers
+                             if i.name == name), None)
+                if info is None:
+                    return               # removed: _run drops the task next cycle
+                await self._sample(info)
             except Exception as exc:  # noqa: BLE001 - monitoring never kills the loop
-                log.warning("metrics poll failed: %r", exc)
+                log.debug("metrics sampler for %s failed: %r", name, exc)
             try:
                 await asyncio.wait_for(self._stop.wait(),
                                       timeout=self._config.metrics_interval_seconds)
@@ -145,24 +350,44 @@ class MetricsCollector:
         snapshot = self._registry.snapshot()
         servers = [info for info in snapshot.servers
                    if info.state in (ServerState.READY, ServerState.BUSY,
-                                     ServerState.UNLOADED)]
+                                     ServerState.UNLOADED)
+                   and self._monitored(info.name)]
         if not servers:
             return
         await asyncio.gather(*(self._sample(info) for info in servers),
                              return_exceptions=True)
 
+    def _monitored(self, name: str) -> bool:
+        """False when the server was removed since the snapshot, or every
+        enabled model entry opts out of monitoring."""
+        server = self._registry.server_config(name)
+        if server is None:
+            return False
+        return server.monitored
+
     async def _sample(self, info) -> None:
+        # Bind telemetry to the live config revision: the origin and key come
+        # from the same ServerConfig as the admission decision, so a replaced
+        # same-name backend never inherits the old endpoint's credentials, and
+        # a removed server drops out immediately (P0.2).
+        server = self._registry.server_config(info.name)
+        if server is None:
+            return
+        generation = self._registry.generation()
+        # M09: stamp this sample so a late response never replaces a newer one.
+        seq = self._next_seq
+        self._next_seq += 1
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
-        server = self._registry.server_config(info.name)
         headers = {}
-        if server is not None and server.api_key:
+        if server.api_key:
             headers["Authorization"] = f"Bearer {server.api_key}"
         timeout = aiohttp.ClientTimeout(
             total=self._config.probe_timeout_seconds * METRICS_TIMEOUT_FACTOR)
+        url = server.origin + ("/metrics?requests=all" if self._requests_all
+                               else "/metrics")
         try:
-            async with self._session.get(info.origin + "/metrics",
-                                         headers=headers, timeout=timeout,
+            async with self._session.get(url, headers=headers, timeout=timeout,
                                          allow_redirects=False) as resp:
                 if resp.status != 200:
                     return
@@ -170,16 +395,23 @@ class MetricsCollector:
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             log.debug("metrics of %s failed: %r", info.name, exc)
             return
+        if self._registry.generation() != generation:
+            return                      # replaced mid-poll: yield to the next cycle
         if isinstance(payload, dict):
-            self.apply(info.name, payload, time.time())
+            self.apply(info.name, payload, time.time(), revision=generation,
+                       seq=seq)
 
     # -- parsing ----------------------------------------------------------
 
-    def apply(self, name: str, payload: dict, now: float) -> None:
+    def apply(self, name: str, payload: dict, now: float,
+              revision: int | None = None, seq: int | None = None) -> None:
         m = self._metrics.get(name)
         if m is None:
             m = ServerMetrics(name=name)
             self._metrics[name] = m
+        if seq is not None and m._applied_seq is not None and seq < m._applied_seq:
+            return          # M09: a late response from an older sample never
+                            # replaces data a newer sample already delivered.
 
         engine = payload.get("engine") or {}
         live = payload.get("live") or {}
@@ -191,6 +423,7 @@ class MetricsCollector:
             m.restarts += 1
             m._last_generated = None
             m._baseline = None
+            m._baseline_wall = None
             m._window.clear()
         if version:
             m._last_engine_version = version
@@ -200,11 +433,18 @@ class MetricsCollector:
         generated = live.get("generated")
         generated = generated if isinstance(generated, int) else None
 
-        # Explicit state labels (plan: idle, cached, warming up, stale).
+        # Explicit state labels (plan: idle, cached, warming up, stale). The
+        # native engine reports live.state as reading | generating | unloaded |
+        # idle (fixtures/ally/metrics_after.json; terminal/serve/web/app.js
+        # renderMonitor). "reading" is a distinct prompt-prefill phase and must
+        # NOT collapse to idle, or the dashboard's state indicator reads "idle"
+        # while Strata's own Monitor shows "Reading" (owner report, 19 Dec).
         if state_raw == "unloaded":
             state = "unloaded"
         elif state_raw == "generating":
             state = "generating"
+        elif state_raw in ("reading", "prefill"):
+            state = "reading"
         else:
             state = "idle"
 
@@ -219,7 +459,7 @@ class MetricsCollector:
                 state = "cached"
 
         if m.last_updated and now - m.last_updated > STALE_FACTOR * self._config.metrics_interval_seconds:
-            state = "stale" if state in ("idle", "generating") else state
+            state = "stale" if state in ("idle", "reading", "generating") else state
 
         m.state = state
         m.live = {k: live.get(k) for k in ("phase", "prompt_tokens", "prompt_read",
@@ -231,34 +471,44 @@ class MetricsCollector:
         previous_updated = m.last_updated
         m.last_updated = now
 
-        # Rolling five-second decode rate from counter deltas.
+        # Rolling five-second decode rate from counter deltas (P1.9): each
+        # delta is matched to its ACTUAL elapsed interval. An entry carries
+        # the wall time at which its baseline was captured (the start of the
+        # interval that delta covers), so the rate is sum(deltas) / (now -
+        # first_start) — never an off-by-one-interval span. Constant 10 t/s
+        # reports 10.0 t/s from the first complete interval onward.
         if generated is not None and state == "generating":
             if m._baseline is None or (m._last_generated is not None
                                        and generated < m._last_generated):
                 # First sample of a request, or a counter reset: baseline at the
                 # current value so no delta is invented across the boundary.
                 m._baseline = generated
-            if m._baseline is not None:
+                m._baseline_wall = now
+            if m._baseline is not None and m._baseline_wall is not None:
                 delta = generated - m._baseline
-                if delta > 0:
-                    m._window.append((now, delta))
+                if delta > 0 and now > m._baseline_wall:
+                    m._window.append((m._baseline_wall, delta))
                     m._baseline = generated
+                    m._baseline_wall = now
             while m._window and now - m._window[0][0] > WINDOW_SECONDS:
                 m._window.popleft()
-            span = (m._window[-1][0] - m._window[0][0]) if len(m._window) >= 2 else 0.0
-            if span > 0 and len(m._window) >= 2:
-                m.live_decode_tok_s = sum(d for _, d in m._window) / span
+            if m._window and now > m._window[0][0]:
+                m.live_decode_tok_s = sum(d for _, d in m._window) / (now - m._window[0][0])
             else:
                 m.live_decode_tok_s = None
         else:
             m._window.clear()
             m._baseline = None
+            m._baseline_wall = None
             m.live_decode_tok_s = None
         m._last_generated = generated
 
         # Live prefill rate from prompt_read deltas when the server reports it.
+        # Both working states count: while reading, prompt_read climbs and the
+        # delta is the true instantaneous prefill rate; while generating the
+        # counter is frozen and the delta is noise the dashboard filters out.
         prompt_read = live.get("prompt_read")
-        if isinstance(prompt_read, int) and state == "generating":
+        if isinstance(prompt_read, int) and state in ("reading", "generating"):
             prev = m._prev_prompt_read
             span = now - previous_updated if previous_updated else 0.0
             if prev is None or prompt_read < prev or span <= 0:
@@ -288,6 +538,110 @@ class MetricsCollector:
         while len(m.history) > maxlen:
             m.history.popleft()
 
+        # --- P1.5: normalized native telemetry groups (allowlisted only) ----
+        # Absent or wrong-typed fields stay None (an explicit unavailable
+        # reading); zero is preserved. The raw worker payload never reaches the
+        # browser, and request text, tool arguments and secrets stay out.
+        m.engine = {
+            "model": _text(engine.get("model")),
+            "version": _text(engine.get("version")),
+            "max_context": _int(engine.get("max_context")),
+            "kv": _text(engine.get("kv")),
+            "kv_resident": _int(engine.get("kv_resident")),
+            "expert_slots": _int(engine.get("expert_slots")),
+            "expert_cache_mib": _num(engine.get("expert_cache_mib")),
+            "spec": _text(engine.get("spec")),
+            "drafting": _text(engine.get("drafting")),
+            "mtp_max": _num(engine.get("mtp_max")),
+            "lookup": engine.get("lookup") if isinstance(engine.get("lookup"), bool) else None,
+            "images": _bool(engine.get("images")),
+            "gen": _int(engine.get("gen")),
+            "cvec": _text(engine.get("cvec")),
+        }
+        hw = payload.get("hardware") or {}
+        bottleneck = hw.get("gpu_pcie_bottleneck")
+        m.hardware = {
+            "gpu_util": _num(hw.get("gpu_util")),
+            "gpu_temp": _num(hw.get("gpu_temp")),
+            "gpu_power": _num(hw.get("gpu_power")),
+            "gpu_power_limit": _num(hw.get("gpu_power_limit")),
+            "gpu_mem_used": _int(hw.get("gpu_mem_used")),
+            "gpu_mem_total": _int(hw.get("gpu_mem_total")),
+            "gpu_pcie_bottleneck": bottleneck if isinstance(bottleneck, dict) else None,
+            "gpu_pcie_rx_mb": _num(hw.get("gpu_pcie_rx_mb")),
+            "gpu_pcie_gen": _int(hw.get("gpu_pcie_gen")),
+            "gpu_pcie_gen_max": _int(hw.get("gpu_pcie_gen_max")),
+            "gpu_pcie_width": _int(hw.get("gpu_pcie_width")),
+            "gpu_pcie_width_max": _int(hw.get("gpu_pcie_width_max")),
+            "cpu": _num(hw.get("cpu")),
+            "ram_used": _int(hw.get("ram_used")),
+            "ram_total": _int(hw.get("ram_total")),
+            "disk_read_mb": _num(hw.get("disk_read_mb")),
+            "disk_write_mb": _num(hw.get("disk_write_mb")),
+        }
+        st = payload.get("hardware_static") or {}
+        m.hardware_static = {
+            "gpu_name": _text(st.get("gpu_name")),
+            "gpu_count": _int(st.get("gpu_count")),
+            "gpu_note": _text(st.get("gpu_note")),
+            "gpu_vram_total_mib": _int(st.get("gpu_vram_total_mib")),
+            "cpu_name": _text(st.get("cpu_name")),
+            "cores": _int(st.get("cores")),
+            "threads": _int(st.get("threads")),
+            "sockets": _int(st.get("sockets")),
+            "numa_nodes": _int(st.get("numa_nodes")),
+            "psutil": _bool(st.get("psutil")),
+        }
+        totals = payload.get("totals") or {}
+        m.totals = {
+            "since": _num(totals.get("since")),
+            "requests": _int(totals.get("requests")),
+            "prompt_tokens": _int(totals.get("prompt_tokens")),
+            "reused": _int(totals.get("reused")),
+            "output_tokens": _int(totals.get("output_tokens")),
+            "prompt_ms": _num(totals.get("prompt_ms")),
+            "decode_ms": _num(totals.get("decode_ms")),
+        }
+        cache = payload.get("conversation_cache") or {}
+        m.conversation_cache = {
+            "enabled": _bool(cache.get("enabled")),
+            "budget_mib": _num(cache.get("budget_mib")),
+            "slots": _int(cache.get("slots")),
+            "parked": _int(cache.get("parked")),
+            "bytes": _int(cache.get("bytes")),
+            "evictions": _int(cache.get("evictions")),
+            "parks": _int(cache.get("parks")),
+            "restores": _int(cache.get("restores")),
+            "last_event": _text(cache.get("last_event")),
+            "last_tokens": _int(cache.get("last_tokens")),
+            "last_at": _num(cache.get("last_at")),
+            "requests": _int(cache.get("requests")),
+            "requests_reused": _int(cache.get("requests_reused")),
+            "reused_tokens": _int(cache.get("reused_tokens")),
+            "prompt_tokens": _int(cache.get("prompt_tokens")),
+            "last_reused": _num(cache.get("last_reused")),
+            "last_prompt": _num(cache.get("last_prompt")),
+        }
+        # Recent requests: normalized, newest first, bounded. The default sample
+        # carries the worker's last rows; with the shared requests-all flag the
+        # expanded window is capped at REQUESTS_CAP. requests_kept reports what
+        # the worker retains so the dashboard can offer "Show all (N)".
+        normalized = [r for r in (_normalize_request(rec) for rec in requests)
+                      if r is not None]
+        normalized.sort(key=lambda r: (r["time"] is not None, r["time"] or 0),
+                        reverse=True)
+        cap = REQUESTS_CAP if self._requests_all else DEFAULT_REQUEST_ROWS
+        m.requests = normalized[:cap]
+        kept = _int(payload.get("requests_kept"))
+        m.requests_kept = kept if kept is not None else len(normalized)
+        # The worker's own bounded trend series feed the sparklines; an empty or
+        # missing history yields empty series (no chart, never a synthetic one).
+        m.series = _normalize_series(payload.get("history"))
+        if revision is not None:
+            m.revision = revision
+        if seq is not None:
+            m._applied_seq = seq
+
     def metrics_of(self, name: str) -> ServerMetrics | None:
         return self._metrics.get(name)
 
@@ -311,19 +665,40 @@ class MetricsCollector:
                 "metrics_missing": m.metrics_missing,
                 "restarts": m.restarts,
                 "last_updated": m.last_updated,
+                "revision": m.revision,
                 "history": [{"wall": s.wall, "state": s.state, "generated": s.generated,
                              "prompt_tokens": s.prompt_tokens} for s in m.history],
+                "engine": dict(m.engine),
+                "hardware": dict(m.hardware),
+                "hardware_static": dict(m.hardware_static),
+                "totals": dict(m.totals),
+                "conversation_cache": dict(m.conversation_cache),
+                "requests": [dict(r) for r in m.requests],
+                "requests_kept": m.requests_kept,
+                "series": {k: list(v) for k, v in m.series.items()},
             })
         return out
 
     def public_view(self) -> list[dict]:
         """Sanitized rows for anonymous viewers: no ids, versions, prompts or
-        addresses; coarse health and rates only (plan Phase 5)."""
+        addresses; coarse health and rates only. The opaque public label is
+        the routing identity; the configured display name is published for
+        presentation (owner directive, 19 December 2026), so the raw name is
+        no longer strictly internal (plan Phase 5, P0.6 amended).
+        """
         out = []
         for m in self._metrics.values():
             last = m.last_request
+            # The registry supplies the opaque public label and the safe
+            # display name; unit tests may build a collector without one,
+            # and the raw name stays internal.
+            label = (self._registry.public_server_label(m.name)
+                     if self._registry is not None else m.name)
+            display = (self._registry.safe_display_name(m.name)
+                       if self._registry is not None else m.name)
             out.append({
-                "server": m.name,
+                "name": display,
+                "server": label,
                 "health": m.state,
                 "decode_tok_s": round(m.live_decode_tok_s, 1) if m.live_decode_tok_s is not None else None,
                 "prefill_tok_s": round(m.live_prefill_tok_s, 1) if m.live_prefill_tok_s is not None else None,
@@ -331,10 +706,6 @@ class MetricsCollector:
                 "updated": m.last_updated,
             })
         return out
-
-
-def _int(value):
-    return value if isinstance(value, int) else None
 
 
 def _asdict(timing: RequestTiming | None):
