@@ -14,3 +14,6 @@ gateway.json.id-secret
 # summaries go into the tracker and the Phase 7 report instead.
 parity-*.json
 reports/
+# Build artifacts (python -m build) — attached to GitHub releases, not committed.
+dist/
+*.egg-info/
