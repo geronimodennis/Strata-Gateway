@@ -32,14 +32,13 @@
 - Dependencies: stdlib + aiohttp 3.x only (no LiteLLM, no database, no psutil); dev: pytest +
   pytest-asyncio. Python 3.12+ in `.venv`.
 - Git: remote `origin` → `https://github.com/geronimodennis/Strata-Gateway.git` (public),
-  branch `main`. Last commit `72ee10e` (PyPI trusted-publishing workflow); the 21–22 December
-  batch is committed in the current commit: the public monitoring toggle with
-  `gateway.state.json` runtime preferences (P1.7 follow-up), native model names + approved
-  `display_name` labels (P1.13), verified tool/reasoning capabilities from native `/props`
-  evidence + `reasoning_effort` (P2.7), and readable public model IDs
+  branch `main`. Last commit `85cc76e` — the 21–22 December batch: the public monitoring
+  toggle with `gateway.state.json` runtime preferences (P1.7 follow-up), native model names +
+  approved `display_name` labels (P1.13), verified tool/reasoning capabilities from native
+  `/props` evidence + `reasoning_effort` (P2.7), and readable public model IDs
   `{model}-{server}-{computed-id}` with opaque `m_` IDs kept as valid routing keys (owner
-  decision, 21 December 2026 — supersedes P0.6's opaque-only advertisement; 447 tests green).
-  The active
+  decision, 21 December 2026 — supersedes P0.6's opaque-only advertisement). 447 tests green;
+  working tree clean. The active
   working checklist is
   `docs/review/REVIEW-TRACKER.md` (baseline `390228c`, 17 December 2026) — keep it updated
   and treat it as the source of truth for review status.
