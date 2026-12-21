@@ -10,6 +10,11 @@ gateway.json.lock
 # Dedicated persistent secret for the opaque public IDs (gateway/ids.py,
 # P0.6) — independent of the owner key; never committed.
 gateway.json.id-secret
+# Gateway-managed persistent runtime preferences (gateway/state.py,
+# P1.7 follow-up) — the owner's gateway.json stays untouched; the state
+# file and its atomic-replace temporaries never commit.
+gateway.state.json
+.gateway-state-*.tmp
 # Parity run reports stay local (they carry private endpoints); sanitized
 # summaries go into the tracker and the Phase 7 report instead.
 parity-*.json

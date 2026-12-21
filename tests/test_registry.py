@@ -7,14 +7,17 @@ import asyncio
 import time
 from dataclasses import replace
 
+import aiohttp
 import pytest
 
 from gateway.mock_server import MockModel, MockState
 from gateway.registry import (Registry, ServerInfo, ServerState, ServerUnavailable,
                               StaleIdentity, UnknownModel, Route,
                               WORKER_IDENTITY_OK, WORKER_IDENTITY_STALE,
-                              WORKER_IDENTITY_UNKNOWN)
-from tests.conftest import ID_SECRET, pid, start_broken, start_mock
+                              WORKER_IDENTITY_UNKNOWN,
+                              _effort_levels_from_template, _native_caps_from_props,
+                              _selected_effort)
+from tests.conftest import ID_SECRET, pid, start_app, start_broken, start_mock
 
 
 async def probe_until(reg, predicate, timeout=5.0):
@@ -42,6 +45,47 @@ async def test_discovery_publishes_stable_ids_and_limits(two_servers, make_confi
         admitted, admitted_server = await reg.admit(pid("alpha", "qwen4-iq3-s"))
         assert admitted.server == "alpha" and admitted.model_id == "qwen4-iq3-s"
         assert admitted_server.name == "alpha"       # pinned server entry
+    finally:
+        await reg.stop()
+
+
+async def test_discovery_stores_native_entry_and_safe_label(two_servers,
+                                                             make_config):
+    """P1.13 revision: every route carries the worker's OWN /v1/models entry
+    (sanitized server-side) and the safe human-readable native label derived
+    from the native id. The raw id stays server-side on the route for
+    upstream routing; no approved config label exists yet."""
+    (origin_a, _st_a), (_origin_b, _st_b) = two_servers
+    cfg = make_config([{"name": "alpha", "origin": origin_a}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        route = snap.routes[pid("alpha", "qwen4-iq3-s")]
+        assert route.model_id == "qwen4-iq3-s"        # raw id routes upstream
+        assert route.native is not None               # native entry stored
+        assert route.native["id"] == "qwen4-iq3-s"    # native entry kept
+        assert route.native["owned_by"] == "strata"
+        assert route.native_label == "qwen4-iq3-s"    # safe native id
+        assert route.display_name is None             # no approved label
+    finally:
+        await reg.stop()
+
+
+async def test_infrastructure_native_id_gets_no_label(make_config):
+    """P1.13 revision: a native model id that carries an upstream address
+    itself never becomes a client-facing label — the owner is warned
+    server-side and clients fall back to the opaque public ID. The raw id
+    still routes upstream."""
+    runner, origin, _state = await start_mock(
+        MockState(label="alpha", models=[MockModel("10.0.0.8:8080")]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        route = snap.routes[pid("alpha", "10.0.0.8:8080")]
+        assert route.native_label is None             # address never labels
+        assert route.model_id == "10.0.0.8:8080"      # raw id still routes
+        assert route.display_name is None
     finally:
         await reg.stop()
 
@@ -388,7 +432,7 @@ def test_merge_collision_defense(make_config):
         ServerInfo(name="b", origin="http://127.0.0.1:10", state=ServerState.READY,
                    routes=(clash,)),
     ]
-    snap = reg._merge(infos)
+    snap = reg._merge(infos, cfg)
     assert list(snap.routes) == [pid("x", "y")]
     assert snap.routes[pid("x", "y")].server == "a"
 
@@ -794,4 +838,297 @@ async def test_public_server_revision_opaque_stable_and_replacement_bound(
     finally:
         for reg in (reg1, reg2, reg3, reg4):
             await reg.stop()
+        await runner.cleanup()
+
+
+# --- P2.7 follow-up: native tool/reasoning discovery (21 December 2026) ------
+#
+# Capabilities are cached during discovery (the snapshot IS the cache — catalog
+# reads never probe upstream) and invalidated on replacement: a worker swap
+# republishes the NEW model's evidence with no stale capabilities.
+
+#: The verified Qwen4 template membership check — the vocabulary source.
+QWEN4_TEMPLATE = ("{%- if reasoning_effort is not none and reasoning_effort "
+                  "not in ('xhigh', 'high', 'low', 'off') -%}\n"
+                  "{{- raise_exception('Unexpected reasoning effort.') -}}\n"
+                  "{%- endif -%}\n")
+
+
+def test_effort_levels_from_template_parsing():
+    """The effort vocabulary comes from the template's OWN membership check:
+    order preserved, duplicates collapse, mixed quoting works, and unknown
+    shapes yield None — never an empty list."""
+    assert _effort_levels_from_template(None) is None
+    assert _effort_levels_from_template("") is None
+    assert _effort_levels_from_template(42) is None
+    assert _effort_levels_from_template("{mock chat template}") is None
+    assert _effort_levels_from_template(
+        "reasoning_effort not in ('xhigh', 'high', 'low', 'off')") == \
+        ["xhigh", "high", "low", "off"]
+    assert _effort_levels_from_template(
+        "reasoning_effort in (\"low\", 'low', 'high', 'off')") == \
+        ["low", "high", "off"]
+    # A keyword mention WITHOUT the membership check is not a vocabulary.
+    assert _effort_levels_from_template("set reasoning_effort to high") is None
+
+
+def test_native_caps_and_selected_effort_parsing():
+    """Only real booleans count as capability evidence; only a non-empty
+    string counts as the selected level — everything else stays unknown."""
+    assert _native_caps_from_props({}) == {"tool_calling": None, "reasoning": None}
+    assert _native_caps_from_props({"chat_template_caps": "nope"}) == \
+        {"tool_calling": None, "reasoning": None}
+    assert _native_caps_from_props({"chat_template_caps": {
+        "supports_tool_calls": "yes", "supports_preserve_reasoning": 1}}) == \
+        {"tool_calling": None, "reasoning": None}
+    assert _native_caps_from_props({"chat_template_caps": {
+        "supports_tool_calls": True}}) == {"tool_calling": True, "reasoning": None}
+    assert _native_caps_from_props({"chat_template_caps": {
+        "supports_tool_calls": False, "supports_preserve_reasoning": False}}) == \
+        {"tool_calling": False, "reasoning": False}
+    assert _selected_effort(None) is None
+    assert _selected_effort({}) is None
+    assert _selected_effort({"defaults": {}}) is None
+    assert _selected_effort({"defaults": {"reasoning_effort": "  "}}) is None
+    assert _selected_effort({"defaults": {"reasoning_effort": 7}}) is None
+    assert _selected_effort({"defaults": {"reasoning_effort": " off "}}) == "off"
+
+
+async def test_replacement_publishes_fresh_capabilities(make_config):
+    """P2.7: a worker swap republishes the NEW model's evidence with no stale
+    capabilities, and catalog reads stay local — the mutated worker answer is
+    invisible until the next discovery cycle."""
+    runner, origin, _state = await start_mock(
+        MockState(label="alpha", models=[
+            MockModel("qwen4-iq3-s",
+                      caps={"supports_tool_calls": True,
+                            "supports_preserve_reasoning": True},
+                      chat_template=QWEN4_TEMPLATE)]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        route = snap.routes[pid("alpha", "qwen4-iq3-s")]
+        assert route.capabilities["tool_calling"] is True
+        assert route.capabilities["reasoning"] is True
+        assert route.effort == {"supported": ["xhigh", "high", "low", "off"],
+                                "selected": None}
+
+        # The worker swaps its loaded model. The cached snapshot still shows
+        # the old evidence: catalog reads never probe upstream.
+        async with aiohttp.ClientSession() as s:
+            async with s.post(origin + "/__control", json={
+                "action": "load_model", "model": "other-model",
+                "caps": {"supports_tool_calls": False,
+                         "supports_preserve_reasoning": False}}) as resp:
+                assert resp.status == 200
+        cached = reg.snapshot()
+        assert cached.routes[pid("alpha", "qwen4-iq3-s")].capabilities["tool_calling"] is True
+
+        # Replacement: the next discovery cycle invalidates the cache and
+        # publishes the new model's evidence — no stale capabilities.
+        snap = await reg.probe_all()
+        assert pid("alpha", "qwen4-iq3-s") not in snap.routes
+        route = snap.routes[pid("alpha", "other-model")]
+        assert route.capabilities["tool_calling"] is False    # fresh: explicit false
+        assert route.capabilities["reasoning"] is False
+        assert route.effort is None                           # no stale vocabulary
+        # Routing and metadata survive the replacement unchanged.
+        assert route.model_id == "other-model"
+        assert route.native is not None and route.native["id"] == "other-model"
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
+async def test_props_and_settings_failures_keep_catalog(make_config):
+    """P2.7: the optional /props and /settings probes never gate discovery —
+    a worker that answers /v1/models but not /props or /settings still gets a
+    full catalog, and the tool/reasoning evidence stays unknown."""
+    from aiohttp import web
+
+    async def models(request):
+        return web.json_response({"object": "list", "data": [{
+            "id": "qwen4-iq3-s", "object": "model", "created": 1,
+            "owned_by": "strata", "status": {"value": "loaded"},
+            "max_model_len": 262144, "context_length": 262144,
+            "max_context_length": 262144,
+            "limit": {"context": 262144, "output": 262136},
+            "meta": {"n_ctx": 262144,
+                     "llamaswap": {"max_output_tokens": 262136}},
+            "architecture": {"input_modalities": ["text"],
+                             "output_modalities": ["text"]}}]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models)      # no /props, no /settings
+    runner, origin = await start_app(app)
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        assert snap.server("alpha").state == ServerState.READY
+        route = snap.routes[pid("alpha", "qwen4-iq3-s")]
+        assert route.capabilities["tool_calling"] is None
+        assert route.capabilities["reasoning"] is None
+        assert route.effort is None
+        assert route.context == 262144 and route.output_limit == 262136
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
+# --- Readable public model IDs (owner decision, 21 December 2026) ------------
+#
+# ``{model}-{server}-{computed-id}``: the sanitized native model name and the
+# approved server display name (both normalized) followed by the FULL
+# secret-derived token (the m_ prefix stripped). Computed once per
+# publication, advertised by the catalog; the opaque m_ token stays a valid
+# routing key and lookup is by the FULL identifier only.
+
+async def test_readable_ids_published_and_resolve_identically(two_servers,
+                                                              make_config):
+    """Every route publishes a readable ID composed of the native name, the
+    approved worker display name and the full computed token. The readable
+    table advertises the SAME route object, and both identifiers resolve
+    through admission. The same model on different workers yields different
+    IDs."""
+    (origin_a, _st_a), (origin_b, _st_b) = two_servers
+    cfg = make_config([{"name": "alpha", "origin": origin_a},
+                       {"name": "beta", "origin": origin_b}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        for server in ("alpha", "beta"):
+            opaque_id = pid(server, "qwen4-iq3-s")
+            route = snap.routes[opaque_id]
+            assert route.readable_id == (f"qwen4-iq3-s-{server}-"
+                                         + opaque_id[len("m_"):])
+            assert route.server_display == server
+            # The readable table advertises the same route object.
+            assert snap.readable[route.readable_id] is route
+            # The readable ID resolves to the same route + pinned server.
+            admitted, admitted_server = await reg.admit(route.readable_id)
+            assert admitted is route
+            assert admitted_server.name == server
+            # The opaque ID stays a valid routing key (backward compatibility).
+            admitted2, admitted_server2 = await reg.admit(opaque_id)
+            assert admitted2 is route and admitted_server2.name == server
+        # The same model on different workers: different readable IDs.
+        ra = snap.routes[pid("alpha", "qwen4-iq3-s")].readable_id
+        rb = snap.routes[pid("beta", "qwen4-iq3-s")].readable_id
+        assert ra != rb
+    finally:
+        await reg.stop()
+
+
+async def test_readable_ids_differ_per_model_on_one_worker(make_config):
+    """Different models on the same worker yield different readable IDs —
+    the computed token is server-qualified per (server, model) pair."""
+    runner, origin, _state = await start_mock(
+        MockState(label="alpha", models=[MockModel("model-a"),
+                                         MockModel("model-b")]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        a = snap.routes[pid("alpha", "model-a")]
+        b = snap.routes[pid("alpha", "model-b")]
+        assert a.readable_id == "model-a-alpha-" + pid("alpha", "model-a")[2:]
+        assert b.readable_id == "model-b-alpha-" + pid("alpha", "model-b")[2:]
+        assert a.readable_id != b.readable_id
+        for route in (a, b):
+            admitted, _server = await reg.admit(route.readable_id)
+            assert admitted is route
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
+async def test_fabricated_readable_ids_never_route(two_servers, make_config):
+    """Lookup is by the FULL identifier only: the readable model and server
+    portions are never parsed or trusted on their own. A readable-looking ID
+    whose token belongs to a different pair is never silently rebound — it
+    simply does not resolve."""
+    (origin_a, _st_a), (origin_b, _st_b) = two_servers
+    cfg = make_config([{"name": "alpha", "origin": origin_a},
+                       {"name": "beta", "origin": origin_b}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        real = snap.routes[pid("alpha", "qwen4-iq3-s")].readable_id
+        # An impostor server portion carrying alpha's token: unresolved.
+        impostor = "beta-" + real[len("qwen4-iq3-s-alpha-"):]
+        with pytest.raises(UnknownModel):
+            await reg.admit(impostor)
+        # A truncated or extended token: unresolved.
+        with pytest.raises(UnknownModel):
+            await reg.admit(real[:-1])
+        with pytest.raises(UnknownModel):
+            await reg.admit(real + "-extra")
+        # The bare model name is never an ID.
+        with pytest.raises(UnknownModel):
+            await reg.admit("qwen4-iq3-s")
+        # The full identifier resolves to exactly one route.
+        route, server = await reg.admit(real)
+        assert (route.server, route.model_id) == ("alpha", "qwen4-iq3-s")
+    finally:
+        await reg.stop()
+
+
+async def test_readable_ids_stable_across_republish_rotation_and_rename(
+        make_config):
+    """Readable IDs are deterministic per publication: the same configuration
+    republishes identical IDs (restart-stable through the shared secret);
+    rotating the owner key or the worker credential never changes them (the
+    secret file is the input); renaming the worker republishes with the new
+    display component and the old ID stops resolving; a failed probe retains
+    routes with their readable IDs intact."""
+    runner, origin, _state = await start_mock(
+        MockState(label="alpha", models=[MockModel("qwen4-iq3-s")]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        first = snap.routes[pid("alpha", "qwen4-iq3-s")].readable_id
+        assert first == "qwen4-iq3-s-alpha-" + pid("alpha", "qwen4-iq3-s")[2:]
+        # Republish: identical IDs (deterministic, restart-stable).
+        snap = await reg.probe_all()
+        assert snap.routes[pid("alpha", "qwen4-iq3-s")].readable_id == first
+
+        # Rotation: neither the owner key nor the worker credential enters the
+        # derivation — the IDs survive a hot reload unchanged.
+        await reg.apply_config(make_config(
+            [{"name": "alpha", "origin": origin, "api_key": "rotated-key"}],
+            api_key="rotated-owner-key"))
+        snap = reg.snapshot()
+        assert snap.routes[pid("alpha", "qwen4-iq3-s")].readable_id == first
+
+        # Rename: the display component and the server-qualified token follow
+        # the new name; the old ID stops resolving.
+        await reg.apply_config(make_config([{"name": "gamma",
+                                            "origin": origin}]))
+        snap = reg.snapshot()
+        renamed = snap.routes[pid("gamma", "qwen4-iq3-s")].readable_id
+        assert renamed == ("qwen4-iq3-s-gamma-"
+                           + pid("gamma", "qwen4-iq3-s")[2:])
+        assert renamed != first
+        assert pid("alpha", "qwen4-iq3-s") not in snap.routes
+        with pytest.raises(UnknownModel):
+            await reg.admit(first)
+
+        # Retention: a failed probe keeps the routes visible with their
+        # readable IDs intact (the retained path republishes unchanged).
+        await reg.apply_config(make_config(
+            [{"name": "gamma", "origin": "http://127.0.0.1:1"}],
+            probe_timeout_seconds=2))
+        snap = reg.snapshot()
+        assert snap.server("gamma").state == ServerState.UNREACHABLE
+        kept = [r for info in snap.servers if info.name == "gamma"
+                for r in info.routes]
+        assert any(r.readable_id == renamed for r in kept)
+        # Known but not routable: 503-shaped ServerUnavailable, not 404.
+        with pytest.raises(ServerUnavailable):
+            await reg.admit(renamed)
+    finally:
+        await reg.stop()
         await runner.cleanup()

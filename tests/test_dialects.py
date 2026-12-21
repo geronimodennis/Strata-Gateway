@@ -72,6 +72,18 @@ def chat_body(model, **extra):
     return body
 
 
+def entry_by_token(data, server, model):
+    """Locate one catalog entry by its opaque token suffix.
+
+    Owner decision (21 December 2026): the readable public model ID
+    ``{model}-{server}-{computed-id}`` is advertised by default and ends
+    with the FULL computed token (the ``m_`` prefix stripped), so the
+    opaque ``pid(server, model)`` token is still the routing key.
+    """
+    suffix = pid(server, model)[len("m_"):]
+    return next(entry for entry in data if entry["id"].endswith(suffix))
+
+
 # --- P1.17 catalog: capabilities, model detail -----------------------------
 
 async def test_catalog_publishes_verified_capabilities(make_config):
@@ -84,8 +96,7 @@ async def test_catalog_publishes_verified_capabilities(make_config):
             async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
                 assert resp.status == 200
                 data = (await resp.json())["data"]
-        by_id = {entry["id"]: entry for entry in data}
-        chat = by_id[pid("alpha", "vision-model")]
+        chat = entry_by_token(data, "alpha", "vision-model")
         assert chat["capabilities"] == {
             "input_modalities": ["text", "image"],   # verified from the worker
             "output_modalities": ["text"],
@@ -93,8 +104,9 @@ async def test_catalog_publishes_verified_capabilities(make_config):
             "image_generation": False,
             "tool_calling": None,                    # unknown: never guessed
             "reasoning": None,
+            "reasoning_effort": None,                # no native template evidence
         }
-        image = by_id[pid("alpha", "qwen-image-2.1-turbo")]
+        image = entry_by_token(data, "alpha", "qwen-image-2.1-turbo")
         assert image["capabilities"]["output_modalities"] == ["image"]
         assert image["capabilities"]["image_generation"] is True
         assert image["capabilities"]["vision"] is False
@@ -133,7 +145,10 @@ async def test_model_detail_resolves_aliases(make_config):
             async with s.get(h.origin + "/v1/models/fast", headers=AUTH) as resp:
                 assert resp.status == 200
                 detail = await resp.json()
-        assert detail["id"] == pid("alpha", "qwen4-iq3-s")
+        # The alias resolves to the same route; the catalog advertises the
+        # readable public ID (owner decision, 21 December 2026) whose suffix
+        # is the opaque token.
+        assert detail["id"].endswith(pid("alpha", "qwen4-iq3-s")[len("m_"):])
     finally:
         await h.close()
 
@@ -155,6 +170,212 @@ async def test_declared_capabilities_fill_gaps(make_config):
         assert caps["reasoning"] is False            # declared: fills the gap
         assert caps["vision"] is False               # verified: no image input
         assert caps["input_modalities"] == ["text"]  # verified, untouched
+    finally:
+        await h.close()
+
+
+# --- P1.13 revision: native pass-through catalog (21 December 2026) ---------
+#
+# Native Strata is the source of truth for model metadata: the catalog
+# publishes each worker's OWN /v1/models entry (sanitized server-side at
+# discovery) with only the gateway-required overrides — the readable public
+# ``id`` (owner decision, 21 December 2026; the opaque token stays the
+# routing-key suffix) and the client display ``name`` — plus the verified
+# capabilities block. Nothing is reconstructed or fabricated.
+
+async def test_catalog_preserves_native_metadata(make_config):
+    """Every native property, nested object, value and type passes through
+    untouched; only ``id`` (opaque), ``name``/``display_name`` (display label)
+    and ``capabilities`` (extension) differ from the worker's own entry."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}"}],
+        mock_state=MockState(label="alpha", models=[MockModel(
+            "qwen4-iq3-s", context=131072, output=131064,
+            extra={"description": "native description",
+                   "quantization": "Q4_K_M",
+                   "meta": {"n_ctx": 131072,
+                            "llamaswap": {"max_output_tokens": 131064},
+                            "extra_note": 7}})]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.mock_origin + "/v1/models") as resp:
+                native = (await resp.json())["data"][0]
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                entry = (await resp.json())["data"][0]
+        # Exactly the gateway-required additions; nothing else appears.
+        assert set(entry) == set(native) | {"name", "display_name", "capabilities",
+                                            "max_output_tokens", "top_provider"}
+        # Owner decision (21 December 2026): the readable public ID is
+        # advertised by default; the opaque token stays the routing-key
+        # suffix (the m_ prefix is stripped, never duplicated).
+        assert entry["id"] == "qwen4-iq3-s-alpha-" + pid("alpha", "qwen4-iq3-s")[2:]
+        # No native ``name`` and no config label: the safe native id is the
+        # display label (the raw id is its only model name); the approved
+        # worker display name is appended so every model-worker combination
+        # is distinct.
+        assert entry["name"] == entry["display_name"] == "qwen4-iq3-s (alpha)"
+        for key, value in native.items():
+            if key in ("id", "created"):
+                continue                       # overridden / clock-sensitive
+            assert entry[key] == value, f"{key} diverged from the native entry"
+        assert isinstance(entry["created"], int)
+        # Capabilities mirror the native architecture, verified only.
+        assert entry["capabilities"]["input_modalities"] == ["text"]
+        assert entry["capabilities"]["tool_calling"] is None
+        # Unknown capabilities stay absent in the OpenRouter vocabulary too;
+        # the output limit mirrors the native entry's own value under both
+        # the flat alias and OpenRouter's ``top_provider`` shape.
+        assert "supported_parameters" not in entry
+        assert "reasoning" not in entry
+        assert entry["max_output_tokens"] == 131064
+        assert entry["top_provider"] == {"max_completion_tokens": 131064}
+    finally:
+        await h.close()
+
+
+async def test_catalog_sanitizes_infrastructure_in_native_metadata(make_config):
+    """Native metadata is sanitized server-side at discovery: filesystem
+    paths and upstream addresses inside a native entry never reach a client;
+    ordinary values pass through untouched."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}"}],
+        mock_state=MockState(label="alpha", models=[MockModel(
+            "qwen4-iq3-s",
+            extra={"model_path": "D:\\Development\\Models\\qwen4.gguf",
+                   "source": "http://100.78.86.28:8081/models/qwen4.gguf",
+                   "note": "kept as-is"})]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                text = await resp.text()
+                entry = json.loads(text)["data"][0]
+        assert "D:\\Development" not in text      # no filesystem paths
+        assert "100.78.86.28" not in text         # no addresses
+        assert "qwen4.gguf" not in text           # no raw path fragments
+        assert entry["note"] == "kept as-is"      # ordinary value untouched
+        assert entry["name"] == "qwen4-iq3-s (alpha)"
+    finally:
+        await h.close()
+
+
+async def test_native_name_field_becomes_the_display_label(make_config):
+    """When the native model object reports its own ``name``, that value is
+    the client display label (native Strata is the source of truth) with the
+    worker display name appended; the readable public ID is composed from the
+    sanitized native name (owner decision, 21 December 2026) and the opaque
+    token stays the routing-key suffix."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}"}],
+        mock_state=MockState(label="alpha", models=[MockModel(
+            "qwen4-iq3-s", extra={"name": "Qwen4 IQ3 XXS 262K"})]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                entry = (await resp.json())["data"][0]
+        assert entry["id"] == ("qwen4-iq3-xxs-262k-alpha-"
+                               + pid("alpha", "qwen4-iq3-s")[len("m_"):])
+        assert entry["name"] == "Qwen4 IQ3 XXS 262K (alpha)"
+        assert entry["display_name"] == "Qwen4 IQ3 XXS 262K (alpha)"
+        assert "qwen4-iq3-s" not in json.dumps(entry)         # raw id unpublished
+    finally:
+        await h.close()
+
+
+async def test_config_display_name_takes_precedence_and_safety(make_config):
+    """An explicitly approved ``display_name`` is the client label and takes
+    precedence over the native name. A label that carries infrastructure
+    itself never becomes a public label — it falls back to the safe native
+    label with a local warning (owner directive)."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}",
+          "models": [{"id": "qwen4-iq3-s", "display_name": "Lab Qwen4"},
+                     {"id": "second", "display_name": "10.0.0.5:8081"}]}],
+        mock_state=MockState(label="alpha", models=[
+            MockModel("qwen4-iq3-s", extra={"name": "Native Name"}),
+            MockModel("second")]),
+    )
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                data = (await resp.json())["data"]
+        first = entry_by_token(data, "alpha", "qwen4-iq3-s")
+        assert first["name"] == "Lab Qwen4 (alpha)"   # approved label wins
+        assert first["display_name"] == "Lab Qwen4 (alpha)"
+        second = entry_by_token(data, "alpha", "second")
+        assert second["name"] == "second (alpha)"     # unsafe label -> native id
+        assert second["display_name"] == "second (alpha)"
+        assert "10.0.0.5" not in json.dumps(data)    # never published
+        # Owner decision (21 December 2026): the readable ID's model component
+        # comes from NATIVE metadata — the native name when reported, else the
+        # safe native id — never the config label, never the raw backend id.
+        assert first["id"] == "native-name-alpha-" + pid("alpha", "qwen4-iq3-s")[2:]
+        assert second["id"] == "second-alpha-" + pid("alpha", "second")[2:]
+    finally:
+        await h.close()
+
+
+async def test_infrastructure_native_id_falls_back_to_opaque(make_config):
+    """A native model id that carries an upstream address itself never becomes
+    a client label: the opaque public ID stands in and the raw id is never
+    published (P0.6/P1.13). The raw id still routes upstream."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}"}],
+        mock_state=MockState(label="alpha",
+                             models=[MockModel("100.78.86.28:8081")]),
+    )
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                text = await resp.text()
+        assert "100.78.86.28" not in text
+        entry = json.loads(text)["data"][0]
+        # Owner decision (21 December 2026): with no readable model component
+        # (the native id carries an address itself), the readable ID is the
+        # server component plus the full computed token — the address never
+        # leaks into the identifier.
+        assert entry["id"] == "alpha-" + pid("alpha", "100.78.86.28:8081")[2:]
+        # The display label falls back to the opaque public ID with the
+        # worker display name appended.
+        assert entry["name"] == pid("alpha", "100.78.86.28:8081") + " (alpha)"
+        assert entry["display_name"] == entry["name"]
+    finally:
+        await h.close()
+
+
+# --- Readable public IDs in generation (owner decision, 21 December 2026) ----
+
+async def test_generation_accepts_readable_ids_and_routes_the_native_model(
+        make_config):
+    """The generation endpoints accept the readable public ID: the gateway
+    translates to the worker's NATIVE model id upstream (the readable parts
+    are never forwarded), the opaque id routes identically — the same route,
+    the same upstream identity — and the detail endpoint resolves both."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        readable = ("qwen4-iq3-s-alpha-"
+                    + pid("alpha", "qwen4-iq3-s")[len("m_"):])
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/chat/completions", headers=AUTH,
+                              json=chat_body(readable)) as resp:
+                assert resp.status == 200
+            async with s.post(h.origin + "/v1/chat/completions", headers=AUTH,
+                              json=chat_body(pid("alpha", "qwen4-iq3-s"))) as resp:
+                assert resp.status == 200
+            # The detail endpoint resolves the readable ID to the catalog entry.
+            async with s.get(h.origin + "/v1/models/" + readable,
+                             headers=AUTH) as resp:
+                assert resp.status == 200
+                detail = await resp.json()
+        assert detail["id"] == readable
+        # Both generation requests arrived upstream with the NATIVE model id.
+        entries = [r for r in h.state.request_log if r["method"] == "POST"]
+        assert len(entries) == 2
+        assert all(e["model"] == "qwen4-iq3-s" for e in entries)
     finally:
         await h.close()
 
@@ -710,5 +931,186 @@ async def test_anonymous_can_read_catalog_and_image_files_single_port(make_confi
                 assert resp.status == 401            # inference: bearer needed
             async with s.get(h.origin + "/v1/images/files/" + "b" * 32 + ".png") as resp:
                 assert resp.status == 404            # unknown name, no credential
+    finally:
+        await h.close()
+
+
+# --- P2.7 follow-up: native tool/reasoning discovery (21 December 2026) ------
+#
+# The worker's OWN /props evidence fills tool calling and reasoning: the
+# chat-template capability probes are applied ONLY to the route whose model
+# matches the loaded ``model_alias``. The template definition (parsed, never
+# executed, never published) yields the model family's reasoning-effort
+# vocabulary; the selected level comes from the worker's shared settings.
+# Config declarations fill what native evidence leaves unknown; native
+# evidence — including an explicit False — takes precedence. Unknown stays
+# unknown: never guessed from names, context size or isolated keywords.
+
+#: The verified Qwen4 template shape (serve/tests/data/qwen4/chat_template.jinja):
+#: its own membership check over ``reasoning_effort`` is the vocabulary source.
+QWEN4_TEMPLATE = (
+    "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+    "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+    "{%- if reasoning_effort is not none and reasoning_effort not in "
+    "('xhigh', 'high', 'low', 'off') -%}\n"
+    "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort "
+    "~ '. Supported efforts are xhigh, high, low and off.') -}}\n"
+    "{%- endif -%}\n"
+    "{%- if enable_thinking %}<think>{% else %}<think></think>{% endif -%}\n"
+)
+
+#: The live worker's reported probes (one idle worker, 21 December): every
+#: rendering probe true for the verified Qwen4 template.
+QWEN4_CAPS = {"supports_tools": True, "supports_tool_calls": True,
+              "supports_system_role": True, "supports_parallel_tool_calls": True,
+              "supports_preserve_reasoning": True}
+
+
+async def test_native_template_evidence_published(make_config):
+    """P2.7: the verified Qwen4 evidence publishes tool calling and reasoning
+    true on the model-matched route; list and detail agree; the raw /props
+    (template source, caps dict) never surfaces."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="alpha", models=[
+                          MockModel("qwen4-iq3-s", caps=dict(QWEN4_CAPS),
+                                    chat_template=QWEN4_TEMPLATE)]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                listed = (await resp.json())["data"][0]
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "qwen4-iq3-s"),
+                             headers=AUTH) as resp:
+                detail = await resp.json()
+        assert detail == listed                          # list/detail parity
+        caps = listed["capabilities"]
+        assert caps["tool_calling"] is True              # template renders tool calls
+        assert caps["reasoning"] is True                 # template carries reasoning
+        assert caps["reasoning_effort"] == {
+            "supported": ["xhigh", "high", "low", "off"],  # the template's own vocabulary
+            "selected": None,                            # no shared defaults configured
+        }
+        # The raw /props never surfaces: no template source, no caps dict.
+        assert "chat_template" not in listed
+        assert "chat_template_caps" not in listed
+    finally:
+        await h.close()
+
+
+async def test_openrouter_vocabulary_aliases_carry_evidence(make_config):
+    """P2.7 follow-up: clients that read OpenRouter-style listings (OpenCode
+    gateway discovery, ``"format": "openrouter"``) receive the verified
+    evidence as OpenRouter vocabulary — ``supported_parameters`` for tool and
+    reasoning support, ``reasoning.supported_efforts`` for the template's own
+    effort vocabulary, and the output limit under ``max_output_tokens`` and
+    OpenRouter's ``top_provider`` shape — instead of falling back to their
+    defaults."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="alpha", models=[
+                          MockModel("qwen4-iq3-s", caps=dict(QWEN4_CAPS),
+                                    chat_template=QWEN4_TEMPLATE,
+                                    context=131072, output=131064)]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "qwen4-iq3-s"),
+                             headers=AUTH) as resp:
+                entry = await resp.json()
+        assert entry["supported_parameters"] == ["tools", "reasoning"]
+        assert entry["reasoning"] == {
+            "supported_efforts": ["xhigh", "high", "low", "off"]}
+        assert entry["max_output_tokens"] == 131064
+        assert entry["top_provider"] == {"max_completion_tokens": 131064}
+    finally:
+        await h.close()
+
+
+async def test_native_explicit_false_precedes_declaration(make_config):
+    """An explicit False from the worker's own probe is verified evidence and
+    is never overwritten by the config declaration."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}",
+          "capabilities": {"tools": True, "reasoning": True}}],
+        mock_state=MockState(label="alpha", models=[
+            MockModel("qwen4-iq3-s",
+                      caps={"supports_tool_calls": False,
+                            "supports_preserve_reasoning": False},
+                      chat_template=QWEN4_TEMPLATE)]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "qwen4-iq3-s"),
+                             headers=AUTH) as resp:
+                caps = (await resp.json())["capabilities"]
+        assert caps["tool_calling"] is False             # native wins over declaration
+        assert caps["reasoning"] is False
+        assert caps["reasoning_effort"]["supported"] == ["xhigh", "high", "low", "off"]
+    finally:
+        await h.close()
+
+
+async def test_evidence_applies_only_to_the_matched_model(make_config):
+    """The worker reports on the model it loaded: only the route whose id
+    matches ``model_alias`` receives the evidence; the others stay unknown."""
+    h = await gateway(
+        make_config,
+        [{"name": "alpha", "origin": "{mock}",
+          "models": [{"id": "qwen4-iq3-s"}, {"id": "other-model"}]}],
+        mock_state=MockState(label="alpha", models=[
+            MockModel("qwen4-iq3-s",
+                      caps={"supports_tool_calls": True,
+                            "supports_preserve_reasoning": True},
+                      chat_template=QWEN4_TEMPLATE),
+            MockModel("other-model")]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                data = (await resp.json())["data"]
+        matched = entry_by_token(data, "alpha", "qwen4-iq3-s")["capabilities"]
+        unmatched = entry_by_token(data, "alpha", "other-model")["capabilities"]
+        assert matched["tool_calling"] is True and matched["reasoning"] is True
+        assert unmatched["tool_calling"] is None         # mismatched: stays unknown
+        assert unmatched["reasoning"] is None
+        assert unmatched["reasoning_effort"] is None
+    finally:
+        await h.close()
+
+
+async def test_malformed_and_missing_evidence_stay_unknown(make_config):
+    """Missing, non-boolean and non-object evidence stays None — never
+    guessed — and nothing is inferred from names or context size."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="alpha", models=[
+                          MockModel("qwen4-iq3-s",
+                                    caps={"supports_tool_calls": "yes",   # non-boolean
+                                          "supports_preserve_reasoning": 1})]))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "qwen4-iq3-s"),
+                             headers=AUTH) as resp:
+                caps = (await resp.json())["capabilities"]
+        assert caps["tool_calling"] is None              # non-boolean: unknown
+        assert caps["reasoning"] is None
+        assert caps["reasoning_effort"] is None          # no template, no defaults
+    finally:
+        await h.close()
+
+
+async def test_selected_effort_is_distinct_from_support(make_config):
+    """Support stays true while the selected level is ``off``: the catalog
+    publishes the worker's shared-default level verbatim, never conflated
+    with capability."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(
+                          label="alpha",
+                          models=[MockModel("qwen4-iq3-s", caps=dict(QWEN4_CAPS),
+                                            chat_template=QWEN4_TEMPLATE)],
+                          shared_defaults={"reasoning_effort": "off"}))
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "qwen4-iq3-s"),
+                             headers=AUTH) as resp:
+                caps = (await resp.json())["capabilities"]
+        assert caps["reasoning"] is True                 # support: unaffected by the level
+        assert caps["reasoning_effort"] == {"supported": ["xhigh", "high", "low", "off"],
+                                            "selected": "off"}
     finally:
         await h.close()

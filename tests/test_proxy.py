@@ -25,6 +25,7 @@ from gateway.metrics import MetricsCollector
 from gateway.mock_server import MockModel, MockState
 from gateway.proxy import Proxy, new_session
 from gateway.registry import Registry
+from gateway.state import RuntimeState
 from tests.conftest import ID_SECRET, pid, start_app, start_mock
 
 AUTH = {"Authorization": "Bearer test-owner-key"}
@@ -672,7 +673,11 @@ async def test_models_endpoint_lists_public_ids(make_config):
                 assert resp.status == 200
                 text = await resp.text()
                 data = json.loads(text)["data"]
-        assert [m["id"] for m in data] == [pid("alpha", "qwen4-iq3-s")]
+        # Owner decision (21 December 2026): the catalog advertises the
+        # readable public ID ``{model}-{server}-{computed-id}`` by default;
+        # the opaque token stays the routing-key suffix (both route).
+        assert [m["id"] for m in data] == ["qwen4-iq3-s-alpha-"
+                                           + pid("alpha", "qwen4-iq3-s")[2:]]
         assert data[0]["max_model_len"] == 131072
         assert data[0]["limit"]["output"] == 131064
         assert h.mock_origin not in text       # no addresses
@@ -684,7 +689,12 @@ async def test_models_endpoint_lists_public_ids(make_config):
 async def test_public_listener_is_read_only_and_anonymous(make_config):
     h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}])
     try:
-        public_app = build_public_app(h.config, h.registry, h.metrics, h.proxy)
+        # P1.7 follow-up: public monitoring enabled for this listener so the
+        # anonymous monitoring surface is live (disabled has its own tests).
+        runtime = RuntimeState()
+        runtime.allow_public_monitoring = True
+        public_app = build_public_app(h.config, h.registry, h.metrics, h.proxy,
+                                      state=runtime)
         runner, origin = await start_app(public_app)
         try:
             async with aiohttp.ClientSession() as s:
@@ -693,7 +703,9 @@ async def test_public_listener_is_read_only_and_anonymous(make_config):
                 async with s.get(origin + "/v1/models") as resp:
                     assert resp.status == 200
                     data = await resp.json()
-                    assert data["data"][0]["id"] == pid("alpha", "qwen4-iq3-s")
+                    # Owner decision (21 December 2026): the readable public
+                    # ID is advertised by default on every surface.
+                    assert data["data"][0]["id"].endswith(pid("alpha", "qwen4-iq3-s")[2:])
                 async with s.get(origin + "/public/overview") as resp:
                     text = await resp.text()
                     overview = json.loads(text)

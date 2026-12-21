@@ -91,11 +91,40 @@ Key fields:
 | `public_read_only_port` | **Optional legacy opt-in.** Omitted (the default) selects single-port mode: one listener serves everyone and authorization is decided server-side per request. Setting it explicitly selects the legacy dual-listener deployment: a second, permanently read-only anonymous listener. Must differ from `port`; `null`, booleans and out-of-range values are rejected. |
 | `api_key` | The one owner key (top level only). No environment or CLI override, no fallback. |
 | `pageTitle` | **Optional.** The title rendered in the browser tab and the page header of every page (unlock, dashboard and public monitoring). Omitted (the default) uses `Strata Gateway`. Must be a non-empty string. Read per request from the live config, so it hot-reloads without a restart; the setup wizard also asks for it. |
-| `servers[].name` | Internal label (unique). Never published: public identifiers are opaque tokens derived from a dedicated local secret (see below). |
+| `servers[].name` | Internal label (unique). Sanitized into the approved server display name — published on the public overview and as the server component of readable model IDs (see below); a name that carries infrastructure never becomes a display label (opaque `s_` fallback). The routing label stays an opaque token derived from a dedicated local secret. |
 | `servers[].origin` | Strata server base URL (`http://` or `https://`). |
 | `servers[].api_key_env` | Name of the environment variable holding that server's key. |
 | `servers[].api_key` | Inline server key (alternative to `api_key_env`). |
 | `servers[].expected_model` | Opt-in identity guard: the gateway proves the worker's currently loaded model before dispatching (worker check under its model-change lock). A different load answers `409 stale_identity` and an unprovable worker `503 identity_unverified` — never generation with the wrong model — and discovery refreshes. |
+| `servers[].models[]` | **Optional.** Per-model policy: `alias` (config-level routing name pinned to this (server, model) pair; unique config-wide), `enabled` (`false` persists an exclusion across rediscovery), `monitor` (`false` opts the model out of telemetry sampling) and `display_name` — the explicitly approved human-readable public label (P1.13). Native Strata is the source of truth for model names: with `display_name` omitted, clients see the native model's own name (the safe native id when the native reports no name). A label that carries infrastructure itself never becomes a public label — it falls back with a local warning. Duplicates across servers are allowed. |
+
+**Example** (excerpt — the full sample is `gateway.json.example`):
+
+```json
+{
+  "api_key": "owner-secret",
+  "pageTitle": "Dengero Lab",
+  "servers": [
+    {"name": "local", "origin": "http://127.0.0.1:8081",
+     "models": [{"id": "qwen4-iq3-s", "display_name": "Qwen4 IQ3"}]}
+  ]
+}
+```
+
+`pageTitle` renders in the browser tab and the page header of every page; `display_name`
+is the explicitly approved human-readable label — when set it takes precedence over the
+model's native name. Both hot-reload with the config — no restart.
+
+**Public model IDs.** The catalog advertises human-readable IDs by default:
+`{model-name}-{server-display-name}-{computed-id}` (for example
+`qwen4-iq3-xxs-strata-zf13-xqopmnvnutux4cyw`). Each component is normalized
+(lowercased, spaces/underscores become hyphens, unsafe characters dropped). The model
+component is the sanitized native model name — falling back to the safe native id,
+then the approved `display_name` — and the server component is the approved server
+display name; the computed suffix is the full secret-derived token (see below). The
+opaque `m_…` IDs remain valid routing keys — both forms resolve to the SAME route, and
+the catalog carries one entry per route. IDs are routing identifiers, never
+credentials.
 
 Secrets: prefer `api_key_env` so keys live outside the file. The gateway **fails closed** —
 a missing or empty environment variable aborts startup with a message naming the variable:
@@ -109,8 +138,10 @@ a service wrapper). Never put keys in URLs or browser logs.
 
 **Public identifier secret.** `gateway.json.id-secret` is created next to the config on first
 use (git-ignored when it sits beside the repo's `gateway.json`) and holds a dedicated local
-secret, independent of the owner key. Every public model ID (`m_…`) and server label (`s_…`)
-is an opaque HMAC token over that secret, so internal names and paths never surface publicly,
+secret, independent of the owner key. Every public model ID and server label (`s_…`) carries
+an opaque HMAC token over that secret; the readable model ID embeds the same token (with its
+`m_` prefix stripped) as its computed suffix, and the opaque `m_…` form stays a valid routing
+key. Internal names and paths never surface publicly beyond the approved readable components,
 and IDs stay stable across restarts and key rotation. Deleting the file regenerates it (public
 IDs change); keep it beside the config to preserve them.
 
@@ -173,20 +204,31 @@ authorization is enforced server-side on every route:
 
 | Client | What it gets on `127.0.0.1:8080` |
 | --- | --- |
-| Anonymous | Public monitoring only: `GET /health`, `GET /v1/models`, `GET /public/overview`, `GET /gateway/public/metrics`, and the public page `GET /dashboard` (and `GET /`) with an unlock link. Rate-limited per client IP. Protected routes answer `401` (API clients) or the unlock page (browsers). |
-| Owner key (`Authorization: Bearer <api_key>`) | The full surface: inference (`POST /v1/chat/completions`), `GET /admin`, `/admin/servers`, `/admin/metrics`, `/admin/config`, `GET /gateway/status`, and the admin dashboard on `/dashboard`. Bypasses the public rate limit. An invalid explicit key answers `401` and is never silently downgraded. |
-| Browser session (unlock) | Unlock at `GET/POST /admin/unlock` exchanges the owner key for a short-lived HttpOnly session: monitoring and admin views, but **not** inference — generation requires the bearer key. `GET/POST /admin/logout` revokes the session and returns to public monitoring. |
+| Anonymous | Public monitoring ONLY while the owner has enabled **Allow public monitoring** (default OFF): the dashboard page (`GET /dashboard` and `GET /`), `GET /public/overview` and `GET /gateway/public/metrics`, rate-limited per client IP. When OFF these paths answer a disabled notice (browsers) or `401` (API clients). Model discovery (`GET /v1/models`) and `GET /health` stay open regardless of the toggle; protected routes answer `401` (API clients) or the unlock page (browsers). |
+| Owner key (`Authorization: Bearer <api_key>`) | The full surface: inference (`POST /v1/chat/completions`), `GET /admin`, `/admin/servers`, `/admin/metrics`, `/admin/config`, `GET /gateway/status`, and the admin dashboard on `/dashboard`. Bypasses the public rate limit and the monitoring toggle. An invalid explicit key answers `401` and is never silently downgraded. |
+| Browser session (unlock) | Unlock at `GET/POST /admin/unlock` exchanges the owner key for a short-lived HttpOnly session: monitoring and admin views, but **not** inference — generation requires the bearer key. `GET/POST /admin/logout` revokes the session and returns to public monitoring; sign-out never changes the monitoring toggle. |
+
+**Public monitoring toggle (owner decision, 21 December 2026).** The private dashboard
+carries an owner-only **Allow public monitoring** switch — enabling it grants everyone
+read-only access, gateway-wide. The state is gateway-wide (every listener and browser
+session shares it), persisted in `gateway.state.json` beside the active config — the
+owner's `gateway.json` is never written — and fails CLOSED (disabled) when the file is
+missing, invalid or corrupted. `GET/POST /admin/state`
+(`{"allow_public_monitoring": true|false}`, Origin-validated, strict boolean, atomic
+replacement) is the only write path. In legacy dual-listener mode the same state gates
+the public listener.
 
 An invalid explicit `Authorization` header answers `401` even when a valid session cookie
-is present. Remote credential transmission requires HTTPS (Tailscale Serve/Funnel);
-loopback clients are exempt, and the rule applies in BOTH single-port and legacy dual
-mode — a bearer key or session cookie arriving from a non-loopback peer over an
-unverified transport is refused with `403 remote_credentials_require_https` before any
-credential is evaluated, and a remote plain-HTTP unlock is refused at the unlock page.
-Forwarding headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are
-honored only from a trusted local ingress (a loopback socket peer — Tailscale
-Serve/Funnel or a same-machine reverse proxy); a direct remote client's self-asserted
-chain decides nothing. Private responses carry `Cache-Control: no-store`.
+is present. Credentials are NOT gated on transport (owner directive, 20 December 2026,
+trust-the-network): the gateway accepts the protocol that actually arrives, so loopback,
+LAN, VPN-overlay and public peers may unlock and present a bearer over plain HTTP alike —
+protecting the wire (Tailscale Serve/Funnel, a VPN, TLS termination) is the deployment's
+responsibility, not a gateway precondition. The session cookie's `Secure` flag and the
+proxy's image-file URL scheme still mirror the real transport. Forwarding headers
+(`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are honored only from a
+trusted local ingress (a loopback socket peer — Serve/Funnel or a same-machine reverse
+proxy); a direct client's self-asserted chain decides nothing. Private responses carry
+`Cache-Control: no-store`.
 
 OpenCode: point an `@ai-sdk/openai-compatible` provider at the gateway, e.g. base URL
 `http://127.0.0.1:8080/v1` with the owner key as the API key.
@@ -212,7 +254,8 @@ explicitly to `gateway.json` to preserve the legacy shape. Listener fields
 
 **Config hot reload.** Edit `gateway.json` and save: the gateway watches the file natively,
 debounces bursts by 500 ms, validates the whole file, and swaps the live config atomically.
-The owner key, server set, monitoring interval, probe timeout and alias changes apply live;
+The owner key, server set (including per-model alias and `display_name` changes), `pageTitle`,
+monitoring interval and probe timeout apply live;
 the old owner key is invalidated immediately. Listener fields (`listen`, `port`,
 `public_read_only_port`) are flagged **Restart required** and are never half-applied.
 
@@ -257,7 +300,7 @@ curl -H "Authorization: Bearer <owner-key>" http://127.0.0.1:8085/admin   # 404:
 Full test suite (developers):
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q        # 119 tests, ~20 s
+.venv\Scripts\python.exe -m pytest -q        # 447 tests, ~70 s
 .venv\Scripts\python.exe tools\bench_reload.py --cycles 1000   # reload stress/resource benchmark
 ```
 
@@ -272,7 +315,7 @@ Full test suite (developers):
 | Public listener refuses generation or unlock | By design — the legacy public listener is read-only. Use the private listener (dual mode) or the single listener with the owner key (single-port mode). |
 | `401` from `/v1/chat/completions` | Missing or wrong owner key; the key is the top-level `api_key` only (no env/CLI override). A browser session alone does not authorize generation — the bearer key does. |
 | `401` despite a valid session cookie | An invalid explicit `Authorization` header is never downgraded — remove the header or correct the key. |
-| Models missing from `/v1/models` | Check `GET /admin/servers` for per-server state (`unreachable`, `unauthorized`, `incompatible`, `unloaded`) and `last_error`. Backends that ignore the requested model name are fine — the gateway resolves public IDs (opaque `m_` tokens) itself. |
+| Models missing from `/v1/models` | Check `GET /admin/servers` for per-server state (`unreachable`, `unauthorized`, `incompatible`, `unloaded`) and `last_error`. Backends that ignore the requested model name are fine — the gateway resolves public IDs (readable IDs or opaque `m_` tokens) itself. |
 | Reload did not take effect | Check whether the changed fields are listener fields (Restart required) or whether the file was rejected (problems on the terminal and `GET /admin/config`; last known good stays active). |
 
 ## 9. Uninstall

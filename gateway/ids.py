@@ -8,6 +8,12 @@ with HMAC-SHA256 from a dedicated persistent local secret:
 
 - Model IDs: ``m_<token>`` over ``("model", server_name, model_id)`` —
   server-qualified (injective across (server, model) pairs) and opaque.
+- Readable model IDs (owner decision, 21 December 2026):
+  ``readable_model_id`` composes ``{model}-{server}-{token}`` from the
+  sanitized native model name, the approved server display name and the
+  FULL computed suffix (the ``m_`` prefix stripped) — see the function
+  docstring. The opaque ``m_`` ID remains the backward-compatible routing
+  key; both resolve through the registry.
 - Server labels: ``s_<token>`` over ``("server", name)`` — public monitoring
   rows never carry the raw server name.
 - Tokens are base32 of the first 10 digest bytes (16 lowercase characters,
@@ -81,6 +87,88 @@ def server_label(secret: bytes, name: str) -> str:
     if not name:
         raise IdError("empty server name")
     return "s_" + _token(secret, "server", name)
+
+
+#: Maximum lengths for the readable components of a model ID. The computed
+#: suffix is NEVER truncated — only these bounded components are.
+_MAX_MODEL_COMPONENT = 64
+_MAX_SERVER_COMPONENT = 32
+
+
+def normalize_id_component(text: str, max_len: int) -> str:
+    """Normalize one readable component of a public model ID.
+
+    Owner decision (21 December 2026): readable model IDs are composed of
+    sanitized native model names and approved server display names, so each
+    component is normalized to a URL-safe, OpenAI-client-compatible form:
+
+    - lowercased (Unicode-aware);
+    - spaces and underscores become hyphens;
+    - every other character outside ``[a-z0-9-]`` is dropped (non-ASCII,
+      punctuation, control characters — the result stays pure ASCII);
+    - repeated hyphens collapse and leading/trailing hyphens are trimmed;
+    - the result is truncated to ``max_len`` (trailing hyphens trimmed
+      again after truncation).
+
+    An all-unsafe component normalizes to the empty string; the caller
+    omits it from the identifier. Deterministic: the same input always
+    yields the same output.
+    """
+    out: list[str] = []
+    pending_hyphen = False
+    for ch in text.strip().lower():
+        if ch in (" ", "_"):
+            ch = "-"
+        elif not (("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "-"):
+            continue                            # unsafe: drop the character
+        if ch == "-":
+            if pending_hyphen or not out:
+                continue                        # collapse repeats, trim edges
+            pending_hyphen = True
+        else:
+            pending_hyphen = False
+        out.append(ch)
+    result = "".join(out).rstrip("-")
+    if max_len and len(result) > max_len:
+        result = result[:max_len].rstrip("-")
+    return result
+
+
+def readable_model_id(secret: bytes, server_name: str, model_id: str,
+                      model_label: str | None = None,
+                      server_display: str | None = None) -> str:
+    """The readable public model ID (owner decision, 21 December 2026).
+
+    ``{model}-{server}-{computed-id}``:
+
+    - ``model`` — the sanitized native model name (the caller resolves the
+      label chain), normalized by :func:`normalize_id_component`;
+    - ``server`` — the approved server display name, likewise normalized;
+    - ``computed-id`` — the FULL existing secret-derived token: the exact
+      :func:`public_id` output with its redundant ``m_`` prefix stripped.
+      The identifier algorithm is unchanged and the suffix is never
+      truncated, so readability never weakens the computed identity.
+
+    Components are bounded (:data:`_MAX_MODEL_COMPONENT` /
+    :data:`_MAX_SERVER_COMPONENT`); an over-long name is truncated, never
+    the token. Empty components are omitted — with no readable component at
+    all the ID is the bare token, still unique and URL-safe. The result is
+    a routing identifier, never a credential, and it reveals only the
+    approved public label components (names, display names) plus the
+    opaque token — no address, path, key or alias.
+    """
+    token = public_id(secret, server_name, model_id)[len("m_"):]
+    parts: list[str] = []
+    if model_label:
+        part = normalize_id_component(model_label, _MAX_MODEL_COMPONENT)
+        if part:
+            parts.append(part)
+    if server_display:
+        part = normalize_id_component(server_display, _MAX_SERVER_COMPONENT)
+        if part:
+            parts.append(part)
+    parts.append(token)
+    return "-".join(parts)
 
 
 def worker_revision(secret: bytes, name: str, origin: str,

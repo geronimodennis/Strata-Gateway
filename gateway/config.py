@@ -15,7 +15,10 @@ Rules from the plan (Phase 2), updated by review item P1.7:
   backend key means anonymous access; only the owner key stays mandatory.
 - Optional per-server ``models`` entries declare per-model policy: a config-level
   ``alias`` pinned to a specific (server, model), ``enabled`` (false persists an
-  exclusion across rediscovery) and ``monitor``.
+  exclusion across rediscovery), ``monitor`` and ``display_name`` — the
+  explicitly approved human-readable public label for the model (P1.13
+  revision; native Strata is the source of truth for model names, so omitted
+  -> clients see the native model's own name).
 - Optional per-server ``capabilities`` declares capabilities the worker does
   not report over HTTP (P2.7): ``tools`` and ``reasoning`` (booleans). Verified
   worker data (limits, modalities, vision, image generation from ``/v1/models``)
@@ -69,7 +72,7 @@ DEFAULTS = {
 _KNOWN_KEYS = set(DEFAULTS) | {"public_read_only_port"}
 _SERVER_KEYS = {"name", "origin", "api_key", "api_key_env", "expected_model",
                 "models", "capabilities"}
-_MODEL_KEYS = {"id", "alias", "enabled", "monitor"}
+_MODEL_KEYS = {"id", "alias", "enabled", "monitor", "display_name"}
 
 #: P2.7: capability declarations a Strata worker does not report over HTTP.
 #: ``tools``/``reasoning`` are engine features with no verified HTTP signal;
@@ -146,9 +149,11 @@ def _validate_models(models_raw, where: str, server_name: str,
 
     Entries declare per-model policy: ``id`` (the backend model ID exactly as
     served), an optional config-level ``alias`` pinned to this (server, model)
-    pair, ``enabled`` (false persists an exclusion across rediscovery) and
-    ``monitor``. ``models=None`` (no entries) keeps the default behavior: every
-    discovered model is published, enabled and monitored.
+    pair, ``enabled`` (false persists an exclusion across rediscovery),
+    ``monitor`` and an optional ``display_name`` — the explicitly approved
+    human-readable public label (P1.13). ``models=None`` (no entries) keeps the
+    default behavior: every discovered model is published, enabled and
+    monitored, and clients see the opaque public ID as its label fallback.
     """
     if models_raw is None:
         return None
@@ -182,6 +187,25 @@ def _validate_models(models_raw, where: str, server_name: str,
                     f"{mwhere}.alias {alias!r} duplicates the alias on {seen_aliases[alias]!r}")
             seen_aliases[alias] = server_name
 
+        # P1.13 revision: the explicitly approved human-readable public label.
+        # Native Strata is the source of truth for model names — when this is
+        # omitted, clients see the native model's own name (the safe native id
+        # when the native reports no name). An approved label here takes
+        # precedence. Unlike the alias it is a display value, not a routing
+        # key: duplicates across servers are allowed (two workers serving the
+        # same model may carry the same label). Non-empty string only; stored
+        # stripped. The safety check (an infrastructure-bearing label never
+        # becomes a public label) is resolved by the registry at publication,
+        # exactly like server display names — an unsafe label falls back with
+        # a local warning, it is never rejected here.
+        display_name = m_entry.get("display_name")
+        if display_name is not None:
+            if not isinstance(display_name, str) or not display_name.strip():
+                raise ConfigError(
+                    f"{mwhere}.display_name must be a non-empty string, "
+                    f"got {display_name!r}")
+            display_name = display_name.strip()
+
         enabled = m_entry.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ConfigError(f"{mwhere}.enabled must be true or false, got {enabled!r}")
@@ -190,7 +214,8 @@ def _validate_models(models_raw, where: str, server_name: str,
             raise ConfigError(f"{mwhere}.monitor must be true or false, got {monitor!r}")
 
         models.append(ModelConfig(id=model_id, alias=alias,
-                                  enabled=enabled, monitor=monitor))
+                                  enabled=enabled, monitor=monitor,
+                                  display_name=display_name))
     return tuple(models)
 
 
@@ -406,13 +431,21 @@ class ModelConfig:
 
     ``alias`` is pinned to this (server, model) pair config-wide; ``enabled``
     false persists an exclusion across rediscovery; ``monitor`` false opts the
-    model out of telemetry sampling.
+    model out of telemetry sampling. ``display_name`` is the explicitly
+    approved human-readable public label (P1.13 revision) — native Strata is
+    the source of truth for model names, so when ``display_name`` is omitted
+    clients see the native model's own name (the safe native id when the
+    native reports no name); an approved label takes precedence. The registry
+    resolves label safety at publication; an unsafe label never becomes a
+    public label (it falls back with a local warning), exactly like server
+    display names.
     """
 
     id: str
     alias: str | None = None
     enabled: bool = True
     monitor: bool = True
+    display_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -523,6 +556,12 @@ def example_config() -> dict:
     P1.7: single-port mode — ``public_read_only_port`` is omitted, so one
     listener serves public monitoring and authenticated admin/inference.
     Legacy dual listeners: add an explicit ``public_read_only_port``.
+
+    P1.13 revision: ``pageTitle`` sets the browser-tab title and page header
+    of every page (omitted -> ``Strata Gateway``); the per-model ``models``
+    entry demonstrates ``display_name`` — the explicitly approved
+    human-readable public label. Native Strata is the source of truth for
+    model names, so omitting it publishes the native model's own name.
     """
     return json.loads(
         """
@@ -535,10 +574,12 @@ def example_config() -> dict:
           "max_public_streams": 32,
           "max_streams_per_ip": 3,
           "api_key": "owner-secret",
+          "pageTitle": "Strata Gateway",
           "discovery_interval_seconds": 10,
           "probe_timeout_seconds": 3,
           "servers": [
-            {"name": "local", "origin": "http://127.0.0.1:8081"},
+            {"name": "local", "origin": "http://127.0.0.1:8081",
+             "models": [{"id": "qwen4-iq3-s", "display_name": "Qwen4 IQ3"}]},
             {"name": "remote", "origin": "https://worker.example.ts.net",
              "api_key_env": "STRATA_REMOTE_KEY"}
           ]

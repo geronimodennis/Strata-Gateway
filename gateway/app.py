@@ -3,19 +3,35 @@
 P1.7 single-port mode (default): when ``public_read_only_port`` is omitted,
 exactly ONE listener binds ``port``. Access is decided server-side per request:
 
-- Anonymous clients get public monitoring only: the dashboard page, health,
-  the sanitized model list and the sanitized overview — rate-limited per
-  client IP (P0.4 parity). Protected routes answer 401 (API clients) or the
-  unlock page (browsers). No private data is served without credentials.
+- Anonymous clients get public monitoring ONLY while the owner has enabled
+  ``allow_public_monitoring`` (P1.7 follow-up, gateway/state.py): the public
+  dashboard page, ``/public/overview`` and ``/gateway/public/metrics`` —
+  rate-limited per client IP (P0.4 parity). When disabled, those paths answer
+  the disabled notice page (browsers) or 401 (API clients); ``/health``,
+  model discovery, inference and sign-in stay independent of the toggle.
+  Protected routes answer 401 (API clients) or the unlock page (browsers).
+  No private data is served without credentials.
 - ``Authorization: Bearer <api_key>`` (API clients, unchanged) or a valid
   session cookie (browsers unlocked once via ``/admin/unlock``) grants the
   full surface: detailed telemetry, history, backend details, admin config
-  and inference. Authenticated requests bypass the public rate limit.
+  and inference. Authenticated requests bypass the public rate limit and
+  the monitoring toggle.
 - ``GET /dashboard`` (and ``/``) is one endpoint for everyone: the page
-  renders public or admin depending on the server-side auth state. Sign-out
-  returns to public monitoring mode. Remote credential transmission requires
-  HTTPS — directly or through a trusted TLS-terminating ingress; loopback
-  clients are exempt (network-agnostic: owner directive 20 December).
+  renders public or admin depending on the server-side auth state — one
+  Monitor implementation, no second public page (P1.7 follow-up). Sign-out
+  returns to public monitoring mode and never changes the toggle. Credentials
+  are not gated on transport (owner directive, 20 December 2026,
+  trust-the-network): the gateway accepts the protocol that actually arrives
+  and protecting the wire is the deployment's responsibility; the session
+  cookie's ``Secure`` flag and the proxy's image-file URL scheme still mirror
+  the real transport.
+- Runtime preferences (P1.7 follow-up, 21 December 2026): the gateway-wide
+  ``allow_public_monitoring`` toggle is persisted in ``gateway.state.json``
+  beside the active config — the owner's ``gateway.json`` is never written.
+  One ``RuntimeState`` instance per process is shared by every listener,
+  loaded once at startup (missing/invalid/corrupted/unreadable fails closed
+  to disabled) and written only on an authenticated-owner change
+  (``POST /admin/state``, Origin-validated, atomic, strict boolean).
 
 Legacy dual-listener mode (explicit ``public_read_only_port``): the private
 listener (``port``) serves admin + generation; the public one is read-only
@@ -42,10 +58,12 @@ onto them by default.
   ``GET /admin/config`` (owner key only) exposes reload status for the
   dashboard and CLI, and the embedded dashboard at ``GET /admin`` shows the
   persistent warning banner. No config-management write endpoints exist:
-  changes come only from the filesystem via the reloader. Listener fields
-  (``listen``, ``port``, ``public_read_only_port``) are restart-required and
-  never half-applied; adding or removing ``public_read_only_port`` therefore
-  switches mode only on restart.
+  configuration changes come only from the filesystem via the reloader —
+  ``POST /admin/state`` writes runtime preferences only (the P1.7
+  follow-up toggle in gateway.state.json), never gateway.json. Listener
+  fields (``listen``, ``port``, ``public_read_only_port``) are
+  restart-required and never half-applied; adding or removing
+  ``public_read_only_port`` therefore switches mode only on restart.
 """
 from __future__ import annotations
 
@@ -62,11 +80,12 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from .config import DEFAULT_PAGE_TITLE, GatewayConfig
-from .dashboard import DASHBOARD_HTML, PUBLIC_HTML, UNLOCK_HTML
-from .metrics import MetricsCollector
+from .dashboard import DASHBOARD_HTML, DISABLED_HTML, UNLOCK_HTML
+from .metrics import MetricsCollector, _asdict
 from .proxy import GatewayError, Proxy, error_response, new_session
-from .registry import Registry
+from .registry import Registry, public_label
 from .reload import DEBOUNCE_SECONDS, ConfigReloader
+from .state import STATE_FILENAME, RuntimeState, state_path_for
 
 log = logging.getLogger("gateway.app")
 
@@ -92,6 +111,10 @@ class LiveConfig:
 CONFIG_KEY = web.AppKey("config", LiveConfig)
 PROXY_KEY = web.AppKey("proxy", Proxy)
 RELOADER_KEY = web.AppKey("reloader", ConfigReloader)
+#: P1.7 follow-up (21 December 2026): the gateway-wide runtime preferences
+#: (gateway.state.json). ONE instance per process is shared by every
+#: listener, so all browser sessions and visitors see the same state.
+STATE_KEY = web.AppKey("runtime_state", RuntimeState)
 
 SESSION_COOKIE = "strata_gateway_session"
 SESSION_TTL_S = 12 * 3600          # 12 hours; expiry enforced per request
@@ -304,19 +327,52 @@ _PUBLIC_HEADER_SINGLE = ("Public monitoring &mdash; no credentials required."
                          ' <a href="/admin/unlock">Unlock admin access</a>')
 
 
-def _dashboard_html(single_port: bool,
-                    page_title: str = DEFAULT_PAGE_TITLE) -> str:
+def _session_html(single_port: bool, public_mode: bool) -> str:
+    """The header session slot (P1.7 follow-up, 21 December 2026).
+
+    Signed-in owners keep the previous note and the sign-out control
+    byte-for-byte; anonymous visitors get the public note, with the unlock
+    link only where sign-in is supported (single-port mode — the legacy
+    public listener never offers unlock).
+    """
+    if public_mode:
+        return _PUBLIC_HEADER_SINGLE if single_port else _PUBLIC_HEADER_DUAL
     note = _DASHBOARD_NOTE_SINGLE if single_port else _DASHBOARD_NOTE_DUAL
+    return (note + " &mdash; signed in via session cookie."
+            ' <a href="/admin/logout">Sign out</a>')
+
+
+def _dashboard_html(single_port: bool,
+                    page_title: str = DEFAULT_PAGE_TITLE,
+                    public_mode: bool = False) -> str:
+    """The dashboard page (P1.7 single-port + the P1.7 follow-up unified
+    public monitoring).
+
+    ``public_mode`` renders the SAME Monitor components for anonymous
+    visitors — no second implementation: the session slot carries the
+    public note instead of the sign-out control, the title gains the
+    public suffix, and the emitted script switches to the public polling
+    branch (``PUBLIC_MODE``). The title is substituted last so a
+    configured title containing another placeholder is never rescanned.
+    """
     return (DASHBOARD_HTML
-            .replace("{{MODE_NOTE}}", note)
+            .replace("{{TITLE_SUFFIX}}",
+                     " &mdash; public monitoring" if public_mode else "")
+            .replace("{{SESSION}}", _session_html(single_port, public_mode))
+            .replace("{{PUBLIC_MODE}}", "true" if public_mode else "false")
             .replace("{{PAGE_TITLE}}", _html_escape(page_title)))
 
 
-def _public_html(single_port: bool,
-                 page_title: str = DEFAULT_PAGE_TITLE) -> str:
-    header = _PUBLIC_HEADER_SINGLE if single_port else _PUBLIC_HEADER_DUAL
-    return (PUBLIC_HTML
-            .replace("{{HEADER}}", header)
+def _monitoring_disabled_html(page_title: str = DEFAULT_PAGE_TITLE,
+                              single_port: bool = True) -> str:
+    """The anonymous page shown when public monitoring is OFF (P1.7
+    follow-up): the gateway title plus the notice. The sign-in option
+    appears only where sign-in is supported — single-port mode; the legacy
+    public listener stays read-only without unlock."""
+    signin = ('<p><a href="/admin/unlock">Sign in</a> to open the private '
+              'dashboard.</p>' if single_port else "")
+    return (DISABLED_HTML
+            .replace("{{SIGNIN}}", signin)
             .replace("{{PAGE_TITLE}}", _html_escape(page_title)))
 
 
@@ -418,12 +474,14 @@ def _owner_auth_middleware():
 
 
 def _admin_handlers(registry: Registry, metrics: MetricsCollector,
-                    proxy: Proxy, single_port: bool) -> dict:
+                    proxy: Proxy, state: RuntimeState,
+                    single_port: bool) -> dict:
     """Admin route handlers shared by the private (legacy dual) listener and
     the single-port listener (P1.7). ``single_port`` only changes the
     dashboard note and the post-unlock / post-logout redirect targets; the
     credentials themselves are enforced by the listener middleware and are
-    identical in both modes."""
+    identical in both modes. ``state`` is the gateway-wide runtime state
+    (P1.7 follow-up): the same instance both listeners share."""
 
     async def admin_servers(request: web.Request) -> web.Response:
         # Server-side upstream isolation (owner directive, 20 December 2026):
@@ -438,6 +496,10 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
         return web.json_response({
             "published_at": snapshot.published_at,
             "active_streams": proxy.active_streams(),
+            # P1.7 follow-up: the gateway-wide runtime preference rides the
+            # polled fleet payload so the dashboard toggle stays synchronised
+            # across every admin session without an extra request.
+            "allow_public_monitoring": state.allow_public_monitoring,
             "servers": [{
                 "name": registry.safe_display_name(info.name),
                 "label": registry.public_server_label(info.name),
@@ -455,7 +517,16 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
                 "last_error": (registry.sanitize_error(info.last_error, info.name)
                                if info.last_error else info.last_error),
                 "busy_detail": info.busy_detail,
-                "models": [{"public_id": r.public_id, "model_id": r.model_id,
+                "models": [{"public_id": r.public_id,
+                            # Owner decision (21 December 2026): the readable
+                            # public ID advertised by the catalog; None only
+                            # for synthetic routes (never published here).
+                            "readable_id": r.readable_id,
+                            "model_id": r.model_id,
+                            # P1.13 revision: the client display label — the
+                            # approved config label, the native name, or the
+                            # safe native id (registry.public_label).
+                            "display_name": public_label(r),
                             "context": r.context, "output_limit": r.output_limit}
                            for r in info.routes],
             } for info in snapshot.servers],
@@ -485,6 +556,54 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
         on = bool(body.get("all")) if isinstance(body, dict) else False
         metrics.set_requests_all(on)
         return _no_store(web.json_response({"requests_all": on}))
+
+    async def admin_state(request: web.Request) -> web.Response:
+        """GET/POST /admin/state — the gateway-level runtime preferences
+        (P1.7 follow-up, 21 December 2026).
+
+        GET reports the current value; POST applies an authenticated-owner
+        change: a strict boolean body, Origin validation for browser state
+        changes (the same rule every other POST carries) and atomic
+        persistence into gateway.state.json — gateway.json stays untouched.
+        Only the explicitly supported setting is exposed; there is no
+        arbitrary file or configuration write. Enabling that fails to
+        persist leaves public monitoring disabled; disabling revokes
+        immediately and reports a warning when the write failed. The
+        response carries the effective value, the saved flag and the
+        warning — never a path, a key or a raw traceback.
+        """
+        if request.method == "POST":
+            if not _origin_matches_host(request):
+                return _no_store(error_response(GatewayError(
+                    403, "origin_mismatch",
+                    "the request Origin does not match the gateway host")))
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001 - a non-JSON body is invalid
+                return _no_store(error_response(GatewayError(
+                    400, "invalid_body",
+                    "expected a JSON object "
+                    "{'allow_public_monitoring': true|false}")))
+            if (not isinstance(body, dict)
+                    or "allow_public_monitoring" not in body):
+                return _no_store(error_response(GatewayError(
+                    400, "invalid_body",
+                    "expected {'allow_public_monitoring': true|false}")))
+            value = body["allow_public_monitoring"]
+            if not isinstance(value, bool):
+                return _no_store(error_response(GatewayError(
+                    400, "invalid_body",
+                    "'allow_public_monitoring' must be true or false")))
+            saved, warning = await state.update_async(value)
+            return _no_store(web.json_response({
+                "allow_public_monitoring": state.allow_public_monitoring,
+                "saved": saved,
+                "warning": warning,
+            }))
+        return _no_store(web.json_response({
+            "allow_public_monitoring": state.allow_public_monitoring,
+            "state_file": STATE_FILENAME,
+        }))
 
     async def admin_config(request: web.Request) -> web.Response:
         """Configuration reload status. Owner credentials only; anonymous
@@ -618,6 +737,7 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
     return {"servers": admin_servers, "metrics": admin_metrics,
             "requests_all": admin_requests_all,
             "config": admin_config, "dashboard": admin_dashboard,
+            "state": admin_state,
             "unlock_form": unlock_form, "unlock_submit": unlock_submit,
             "logout": logout, "gateway_status": gateway_status}
 
@@ -707,20 +827,24 @@ def _mount_worker_settings(app: web.Application, registry: Registry,
 
 
 def build_private_app(config: GatewayConfig, registry: Registry,
-                      metrics: MetricsCollector, session, proxy: Proxy | None = None
-                      ) -> web.Application:
+                      metrics: MetricsCollector, session, proxy: Proxy | None = None,
+                      state: RuntimeState | None = None) -> web.Application:
     """The owner-facing listener (legacy dual mode): inference, admin views,
-    gateway health."""
+    gateway health. P1.7 follow-up: the shared runtime state instance gates
+    the public listener's monitoring surface and serves /admin/state."""
     proxy = proxy if proxy is not None else Proxy(config, registry, session)
+    state = state if state is not None else RuntimeState()
     app = web.Application(middlewares=[_owner_auth_middleware()],
                           client_max_size=0)  # the proxy enforces its own bound
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[SESSIONS_KEY] = SessionStore()
+    app[STATE_KEY] = state                # the shared runtime state instance
     app.router.add_get("/health", proxy.health)
     app.router.add_get("/v1/models", proxy.models)
     app.router.add_post("/v1/chat/completions", proxy.chat_completions)
     _add_serving_routes(app, proxy)
-    handlers = _admin_handlers(registry, metrics, proxy, single_port=False)
+    handlers = _admin_handlers(registry, metrics, proxy, state,
+                               single_port=False)
     _mount_worker_settings(app, registry, session)
     app.router.add_get("/admin/servers", handlers["servers"])
     app.router.add_get("/admin/metrics", handlers["metrics"])
@@ -732,8 +856,106 @@ def build_private_app(config: GatewayConfig, registry: Registry,
     app.router.add_post("/admin/unlock", handlers["unlock_submit"])
     app.router.add_get("/admin/logout", handlers["logout"])
     app.router.add_post("/admin/logout", handlers["logout"])
+    app.router.add_get("/admin/state", handlers["state"])
+    app.router.add_post("/admin/state", handlers["state"])
     app[PROXY_KEY] = proxy
     return app
+
+
+#: P1.7 follow-up (21 December 2026): the trend-series cap for the public
+#: snapshot — smaller than the private ``SERIES_CAP`` so the public payload
+#: stays light while the charts still draw (bounded shared history).
+PUBLIC_SERIES_CAP = 120
+
+#: P1.7 follow-up: engine fields withheld from the public snapshot — the raw
+#: backend model id (the approved display label is published via the catalog
+#: instead) and the internal engine version.
+_PUBLIC_ENGINE_SKIP = frozenset(("model", "version"))
+
+
+def _public_request_row(timing) -> dict | None:
+    """The last-request timing row without its identifier: request ids and
+    client identifiers stay private; counts, times and rates are anonymized
+    aggregates."""
+    if timing is None:
+        return None
+    row = _asdict(timing)
+    row.pop("id", None)
+    return row
+
+
+def _public_overview(registry: Registry, metrics: MetricsCollector,
+                     proxy: Proxy) -> dict:
+    """The allowlisted public snapshot (P1.7 follow-up, 21 December 2026).
+
+    Built from the SAME shared per-worker samples the private views read —
+    one upstream poll per worker feeds every viewer, so anonymous pages
+    never trigger extra worker requests. The pre-existing fields are kept
+    (compatibility); the monitoring fields mirror the admin payload shapes
+    the Monitor renderer already consumes, restricted to the approved
+    allowlist: no keys, addresses, raw backend ids, internal versions,
+    prompts, outputs, reasoning, tool content, client ids or raw request
+    rows. Missing telemetry stays explicit (``metrics_missing``), never
+    synthesized.
+    """
+    snapshot = registry.snapshot()
+    servers = []
+    for info in snapshot.servers:
+        m = metrics.metrics_of(info.name)
+        entry = {
+            # Safe display name: a configured name that carries
+            # infrastructure itself is replaced with the opaque worker
+            # label (owner directive, 20 December 2026).
+            "name": registry.safe_display_name(info.name),
+            "server": registry.public_server_label(info.name),
+            # P1.5: the opaque worker-revision token — the public page
+            # persists worker identity without the raw origin.
+            "rev": registry.public_server_revision(info.name),
+            "health": info.state.value,
+            "monitoring": info.monitoring,
+            "models": [{"id": r.readable_id or r.public_id,
+                        # Owner decision (21 December 2026): advertise the
+                        # readable public ID by default; the opaque m_ token
+                        # stays a valid routing key.
+                        # P1.13 revision: the client display label — the
+                        # approved config label, the native name, or the
+                        # safe native id (registry.public_label), with the
+                        # worker display name appended.
+                        "name": public_label(r),
+                        "context": r.context,
+                        "output": r.output_limit} for r in info.routes],
+            "decode_tok_s": (round(m.live_decode_tok_s, 1)
+                             if m and m.live_decode_tok_s is not None else None),
+            "prefill_tok_s": (round(m.live_prefill_tok_s, 1)
+                              if m and m.live_prefill_tok_s is not None else None),
+        }
+        if m is None:
+            entry["metrics_missing"] = True
+        else:
+            entry.update({
+                "state": m.state,
+                "metrics_missing": m.metrics_missing,
+                "last_updated": m.last_updated,
+                "live_decode_tok_s": m.live_decode_tok_s,
+                "live_prefill_tok_s": m.live_prefill_tok_s,
+                "live": {k: v for k, v in m.live.items()
+                         if not k.startswith("_")},
+                "last_request": _public_request_row(m.last_request),
+                "engine": {k: v for k, v in m.engine.items()
+                           if k not in _PUBLIC_ENGINE_SKIP},
+                "hardware": dict(m.hardware),
+                "totals": dict(m.totals),
+                "conversation_cache": dict(m.conversation_cache),
+                "restarts": m.restarts,
+                "series": {k: list(v)[-PUBLIC_SERIES_CAP:]
+                           for k, v in m.series.items()},
+            })
+        servers.append(entry)
+    return {
+        "uptime_s": round(time.time() - proxy.started_at, 1),
+        "active_streams": proxy.active_streams(),
+        "servers": servers,
+    }
 
 
 def _public_middleware():
@@ -758,8 +980,19 @@ def _public_middleware():
 
 
 def build_public_app(config: GatewayConfig, registry: Registry,
-                     metrics: MetricsCollector, proxy: Proxy) -> web.Application:
-    """The anonymous read-only listener. No generation, no unlock, no secrets."""
+                     metrics: MetricsCollector, proxy: Proxy,
+                     state: RuntimeState | None = None) -> web.Application:
+    """The anonymous read-only listener. No generation, no unlock, no secrets.
+
+    P1.7 follow-up (21 December 2026): the monitoring surface is gated by
+    the gateway-wide runtime state — the SAME ``RuntimeState`` instance the
+    private listener holds. When public monitoring is disabled, anonymous
+    clients get the disabled notice page (no sign-in here: the legacy
+    public listener stays read-only without unlock) and the monitoring
+    endpoints answer 401. Model discovery (``/v1/models``) stays open —
+    discovery and inference authentication are independent of the toggle.
+    """
+    state = state if state is not None else RuntimeState()
 
     async def health(request: web.Request) -> web.Response:
         return web.json_response({
@@ -773,45 +1006,48 @@ def build_public_app(config: GatewayConfig, registry: Registry,
         # Public IDs, verified limits: no keys, addresses or versions.
         return await proxy.models(request)
 
+    def _disabled(request: web.Request) -> web.Response:
+        cfg = request.app[CONFIG_KEY].config
+        return web.Response(
+            text=_monitoring_disabled_html(page_title=cfg.page_title,
+                                           single_port=False),
+            content_type="text/html",
+            headers={"Cache-Control": "no-store"})
+
     async def overview(request: web.Request) -> web.Response:
-        snapshot = registry.snapshot()
-        servers = []
-        for info in snapshot.servers:
-            m = metrics.metrics_of(info.name)
-            servers.append({
-                # Safe display name: a configured name that carries
-                # infrastructure itself is replaced with the opaque worker
-                # label (owner directive, 20 December 2026).
-                "name": registry.safe_display_name(info.name),
-                "server": registry.public_server_label(info.name),
-                "health": info.state.value,
-                "monitoring": info.monitoring,
-                "models": [{"id": r.public_id, "context": r.context,
-                            "output": r.output_limit} for r in info.routes],
-                "decode_tok_s": (round(m.live_decode_tok_s, 1)
-                                 if m and m.live_decode_tok_s is not None else None),
-                "prefill_tok_s": (round(m.live_prefill_tok_s, 1)
-                                  if m and m.live_prefill_tok_s is not None else None),
-            })
-        return web.json_response({
-            "uptime_s": round(time.time() - proxy.started_at, 1),
-            "active_streams": proxy.active_streams(),
-            "servers": servers,
-        })
+        if not state.allow_public_monitoring:
+            return error_response(GatewayError(
+                401, "public_monitoring_disabled",
+                "public monitoring is disabled "
+                "(the owner can enable it in the dashboard)"))
+        # Server-side allowlist over the shared samples: no keys, addresses,
+        # versions, prompts or raw request rows; no-store keeps browsers from
+        # serving a stale cached snapshot.
+        return web.json_response(_public_overview(registry, metrics, proxy),
+                                 headers={"Cache-Control": "no-store"})
 
     async def public_dashboard(request: web.Request) -> web.Response:
-        """Anonymous read-only page (plan: GET /dashboard). Bundled HTML that
-        polls the sanitized /public/overview snapshot: no keys, addresses,
-        versions or prompts, and no credentials are ever required. The legacy
-        public listener never offers unlock (P1.7 keeps it read-only)."""
+        """Anonymous read-only page (plan: GET /dashboard). P1.7 follow-up:
+        the unified Monitor page in public mode — the same components,
+        layout and rendering logic the authenticated dashboard uses, fed
+        by the sanitized /public/overview snapshot only. No keys, addresses,
+        versions or prompts, and no credentials are ever required. The
+        legacy public listener never offers unlock (P1.7 keeps it
+        read-only)."""
+        if not state.allow_public_monitoring:
+            return _disabled(request)
         cfg = request.app[CONFIG_KEY].config
-        return web.Response(text=_public_html(False, page_title=cfg.page_title),
-                            content_type="text/html")
+        return web.Response(
+            text=_dashboard_html(False, page_title=cfg.page_title,
+                                 public_mode=True),
+            content_type="text/html",
+            headers={"Cache-Control": "no-store"})
 
     app = web.Application(middlewares=[_public_middleware()],
                           client_max_size=PUBLIC_MAX_BODY_BYTES)
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[RATE_LIMITER_KEY] = PublicRateLimiter()
+    app[STATE_KEY] = state                # the shared runtime state instance
     app.router.add_get("/health", health)
     app.router.add_get("/v1/models", models)
     app.router.add_get("/public/overview", overview)
@@ -831,6 +1067,14 @@ _SINGLE_OPEN_PATHS = frozenset(("/health", "/v1/models", "/public/overview",
                                 "/gateway/public/metrics", "/dashboard", "/"))
 _SINGLE_OPEN_PREFIXES = ("/admin/unlock", "/admin/logout",
                          "/v1/models/", "/v1/images/files/")
+
+#: P1.7 follow-up (21 December 2026): the monitoring surface an anonymous
+#: client may reach ONLY when the owner has enabled public monitoring
+#: (gateway/state.py). Model discovery (/v1/models*), gateway liveness
+#: (/health) and the image-file route stay open regardless — discovery and
+#: inference authentication are independent of the toggle.
+_MONITORING_PATHS = frozenset(("/", "/dashboard", "/public/overview",
+                               "/gateway/public/metrics"))
 
 #: P1.18: every inference route. A browser session unlocks monitoring and
 #: admin views only — these require the bearer credential (route matrix),
@@ -872,6 +1116,12 @@ def _single_port_middleware():
       limit is read per request from the live config) and may only use the
       open public routes; protected routes answer 401 for API clients or the
       unlock page for browser navigations.
+    - P1.7 follow-up (21 December 2026): anonymous access to the monitoring
+      routes additionally requires the gateway-wide ``allow_public_monitoring``
+      runtime state (gateway/state.py, shared by every listener). When
+      disabled they answer the disabled page (browsers) or 401 (API
+      clients); model discovery, inference and sign-in stay independent of
+      the toggle.
     - Private (authenticated) responses carry Cache-Control: no-store.
     """
 
@@ -920,7 +1170,27 @@ def _single_port_middleware():
         if not allowed:
             return _rate_limited_response(limit, retry_after)
 
+        # P1.7 follow-up (21 December 2026): the public-monitoring toggle.
+        # Anonymous visitors reach the monitoring surface only while the
+        # owner has enabled it; the runtime state is gateway-wide and shared
+        # by every listener. When disabled, monitoring paths answer the
+        # disabled page (browsers) or 401 (API clients) — server-side, never
+        # by frontend visibility. Model discovery and inference stay
+        # independent of the toggle (bearer/session rules above are
+        # untouched).
+        state = request.app[STATE_KEY]
         path = request.path
+        if not state.allow_public_monitoring and path in _MONITORING_PATHS:
+            if _wants_html(request):
+                return _no_store(web.Response(
+                    text=_monitoring_disabled_html(page_title=cfg.page_title),
+                    content_type="text/html",
+                    headers={"Cache-Control": "no-store"}))
+            return _no_store(error_response(GatewayError(
+                401, "public_monitoring_disabled",
+                "public monitoring is disabled "
+                "(the owner can enable it in the dashboard)")))
+
         if path in _SINGLE_OPEN_PATHS or path.startswith(_SINGLE_OPEN_PREFIXES):
             return await handler(request)
 
@@ -938,19 +1208,29 @@ def _single_port_middleware():
 
 def build_single_port_app(config: GatewayConfig, registry: Registry,
                           metrics: MetricsCollector, session,
-                          proxy: Proxy | None = None) -> web.Application:
+                          proxy: Proxy | None = None,
+                          state: RuntimeState | None = None) -> web.Application:
     """P1.7: the default single listener. One HTTP endpoint serves public
     monitoring (anonymous, rate-limited) and the authenticated admin +
     inference surface (bearer or session). ``GET /dashboard`` (and ``/``) is
     the same endpoint for everyone — the page renders public or admin from
-    the server-side auth state; sign-out returns to public monitoring."""
+    the server-side auth state; sign-out returns to public monitoring.
+
+    P1.7 follow-up (21 December 2026): anonymous monitoring additionally
+    requires the gateway-wide ``allow_public_monitoring`` runtime state
+    (gateway/state.py) — the middleware gates the monitoring paths, the
+    owner changes it through /admin/state, and model discovery and
+    inference authentication stay independent of the toggle."""
     proxy = proxy if proxy is not None else Proxy(config, registry, session)
+    state = state if state is not None else RuntimeState()
     app = web.Application(middlewares=[_single_port_middleware()],
                           client_max_size=0)  # the proxy enforces its own bound
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[SESSIONS_KEY] = SessionStore()
     app[RATE_LIMITER_KEY] = PublicRateLimiter()
-    handlers = _admin_handlers(registry, metrics, proxy, single_port=True)
+    app[STATE_KEY] = state                # the shared runtime state instance
+    handlers = _admin_handlers(registry, metrics, proxy, state,
+                               single_port=True)
     _mount_worker_settings(app, registry, session)
 
     async def health(request: web.Request) -> web.Response:
@@ -961,40 +1241,23 @@ def build_single_port_app(config: GatewayConfig, registry: Registry,
         return await proxy.models(request)
 
     async def overview(request: web.Request) -> web.Response:
-        snapshot = registry.snapshot()
-        servers = []
-        for info in snapshot.servers:
-            m = metrics.metrics_of(info.name)
-            servers.append({
-                # Safe display name: a configured name that carries
-                # infrastructure itself is replaced with the opaque worker
-                # label (owner directive, 20 December 2026).
-                "name": registry.safe_display_name(info.name),
-                "server": registry.public_server_label(info.name),
-                "health": info.state.value,
-                "monitoring": info.monitoring,
-                "models": [{"id": r.public_id, "context": r.context,
-                            "output": r.output_limit} for r in info.routes],
-                "decode_tok_s": (round(m.live_decode_tok_s, 1)
-                                 if m and m.live_decode_tok_s is not None else None),
-                "prefill_tok_s": (round(m.live_prefill_tok_s, 1)
-                                  if m and m.live_prefill_tok_s is not None else None),
-            })
-        return web.json_response({
-            "uptime_s": round(time.time() - proxy.started_at, 1),
-            "active_streams": proxy.active_streams(),
-            "servers": servers,
-        })
+        # Server-side allowlist over the shared samples (no keys, addresses,
+        # versions, prompts or raw request rows); no-store keeps browsers
+        # from serving a stale cached snapshot.
+        return web.json_response(_public_overview(registry, metrics, proxy),
+                                 headers={"Cache-Control": "no-store"})
 
     async def dashboard(request: web.Request) -> web.Response:
         """GET /dashboard and /: the adaptive endpoint (P1.7). Authenticated
         clients receive the full admin dashboard; anonymous clients receive
-        the sanitized public page with an unlock link. The decision is made
-        here, server-side, from the live credentials."""
+        the SAME Monitor page in public mode (P1.7 follow-up — one Monitor
+        implementation, server-side decision from the live credentials).
+        The middleware has already gated the monitoring paths when public
+        monitoring is disabled, so an anonymous client reaching here always
+        has the toggle enabled."""
         cfg = request.app[CONFIG_KEY].config
-        body = (_dashboard_html(True, page_title=cfg.page_title)
-                if request.get(GATEWAY_AUTHED_KEY)
-                else _public_html(True, page_title=cfg.page_title))
+        body = _dashboard_html(True, page_title=cfg.page_title,
+                               public_mode=not request.get(GATEWAY_AUTHED_KEY))
         return web.Response(text=body, content_type="text/html",
                             headers={"Cache-Control": "no-store"})
 
@@ -1016,22 +1279,29 @@ def build_single_port_app(config: GatewayConfig, registry: Registry,
     app.router.add_post("/admin/unlock", handlers["unlock_submit"])
     app.router.add_get("/admin/logout", handlers["logout"])
     app.router.add_post("/admin/logout", handlers["logout"])
+    app.router.add_get("/admin/state", handlers["state"])
+    app.router.add_post("/admin/state", handlers["state"])
     app[PROXY_KEY] = proxy
     return app
 
 
 def build_listeners(config: GatewayConfig, registry: Registry,
                     metrics: MetricsCollector, proxy: Proxy,
-                    session) -> list[tuple[web.Application, str, int]]:
+                    session, state: RuntimeState | None = None
+                    ) -> list[tuple[web.Application, str, int]]:
     """The listener set for a config (P1.7): exactly one app in single-port
     mode (``public_read_only_port`` omitted — the default) or two in legacy
     dual mode (explicit ``public_read_only_port``). Returns
-    ``[(app, host, port), ...]``; ``run`` binds each entry."""
+    ``[(app, host, port), ...]``; ``run`` binds each entry. ``state`` is the
+    gateway-wide runtime state (P1.7 follow-up) — ONE instance shared by
+    every listener, so public and private surfaces never diverge."""
     if config.public_read_only_port is None:
-        single = build_single_port_app(config, registry, metrics, session, proxy)
+        single = build_single_port_app(config, registry, metrics, session,
+                                       proxy, state)
         return [(single, config.listen, config.port)]
-    private = build_private_app(config, registry, metrics, session, proxy)
-    public = build_public_app(config, registry, metrics, proxy)
+    private = build_private_app(config, registry, metrics, session, proxy,
+                                state)
+    public = build_public_app(config, registry, metrics, proxy, state)
     return [(private, config.listen, config.port),
             (public, config.listen, config.public_read_only_port)]
 
@@ -1108,10 +1378,22 @@ async def run(config: GatewayConfig, config_path: str = "") -> None:
     metrics = MetricsCollector(config, registry, session)
     proxy = Proxy(config, registry, session)
 
+    # P1.7 follow-up (21 December 2026): the gateway-wide runtime
+    # preferences load ONCE at startup from gateway.state.json beside the
+    # active config — a missing, invalid, corrupted or unreadable file
+    # fails closed to disabled with a local warning. ONE instance is shared
+    # by every listener; the file is never read again per request and the
+    # owner's gateway.json is never written.
+    state = RuntimeState(state_path_for(config_path or config.source_path))
+    state.load()
+    log.info("public monitoring %s",
+             "enabled" if state.allow_public_monitoring else "disabled")
+
     await registry.start()
     await metrics.start()
 
-    listeners = build_listeners(config, registry, metrics, proxy, session)
+    listeners = build_listeners(config, registry, metrics, proxy, session,
+                                state)
     primary_app = listeners[0][0]
     secondary_app = listeners[1][0] if len(listeners) > 1 else None
 

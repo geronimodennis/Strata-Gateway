@@ -573,7 +573,8 @@ def test_add_model_discovery_select_all(tmp_path, monkeypatch):
     console, _, out, _ = make_console(
         ["1",        # pick server mf
          "a",        # all models
-         "", "",     # aliases: none
+         "", "",     # aliases: none (per model)
+         "", "",     # display names: none (per model)
          "",         # enable all
          "",         # monitor all
          "",         # confirm save
@@ -595,7 +596,7 @@ def test_add_model_manual_offline_entry(tmp_path, monkeypatch):
     console, _, out, _ = make_console(
         ["1",              # pick server mf
          "offline-model",  # manual id
-         "", "", "", "",   # alias, enable, monitor, save
+         "", "", "", "", "",  # alias, display name, enable, monitor, save
          ])
     outcome, code = cli.run_add_model(console, str(cfg),
                                       cli.inspect_config(str(cfg)).data,
@@ -626,7 +627,7 @@ def test_add_model_new_server_duplicate_name_retries(tmp_path, monkeypatch):
          "n",              # no env var
          "",               # anonymous backend key
          "1",              # select discovered model
-         "", "", "", "",
+         "", "", "", "", "",
          ])
     outcome, code = cli.run_add_model(console, str(cfg),
                                       cli.inspect_config(str(cfg)).data,
@@ -647,7 +648,7 @@ def test_add_model_alias_collision_retries(tmp_path, monkeypatch):
          "1",       # select m2
          "taken",   # collision -> retry
          "fresh",   # accepted
-         "", "", "",
+         "", "", "", "",
          ])
     outcome, code = cli.run_add_model(console, str(cfg),
                                       cli.inspect_config(str(cfg)).data,
@@ -668,6 +669,7 @@ def test_edit_model_updates_entry_and_warns_shared(tmp_path):
     console, _, out, _ = make_console(
         ["1",       # edit mf / m1
          "",        # alias: keep current
+         "",        # display name: keep current (none)
          "",        # enabled: keep current (True)
          "n",       # monitor -> False
          "",        # confirm save
@@ -690,6 +692,7 @@ def test_edit_creates_entry_for_default_server(tmp_path):
         ["1",        # edit mf (all discovered models)
          "pinned",   # model id to pin
          "",         # alias none
+         "",         # display name none
          "",         # enabled default yes
          "",         # monitor default yes
          "",         # confirm save
@@ -1004,6 +1007,7 @@ def test_add_model_missing_config_runs_setup_then_registers(tmp_path, machine_lo
         "",                   # anonymous backend key
         "model-x",            # manual model id
         "",                   # alias none
+        "",                   # display name none
         "",                   # enable yes
         "",                   # monitor yes
         "",                   # confirm save

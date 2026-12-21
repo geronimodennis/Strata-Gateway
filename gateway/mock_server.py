@@ -65,6 +65,21 @@ class MockModel:
     #: vision support (``architecture.input_modalities``); the mock mirrors
     #: it so the gateway's verified capability capture can be tested.
     vision: bool = False
+    #: Test-local extension (NOT part of the Strata contract): top-level keys
+    #: merged into the served entry — mirrors native fields the mock does not
+    #: model (``aliases``, extra ``meta`` keys) so sanitization tests can
+    #: inject infrastructure-bearing values into a native entry.
+    extra: dict = field(default_factory=dict)
+    #: P2.7: the native ``/props`` ``chat_template_caps`` booleans the worker
+    #: reports for the LOADED model (``supports_tool_calls``,
+    #: ``supports_preserve_reasoning``, ...). ``None`` keeps the mock silent
+    #: — no template-capability evidence, exactly like a worker whose probe
+    #: answer carries none.
+    caps: dict | None = None
+    #: P2.7: the native ``/props`` ``chat_template`` source for the loaded
+    #: model. ``None`` keeps the mock's placeholder template (no
+    #: reasoning-effort membership check, so no effort vocabulary).
+    chat_template: str | None = None
 
 
 @dataclass
@@ -115,6 +130,11 @@ class MockState:
     #: P1.18: generated image name -> PNG bytes (the native keeps the newest
     #: images only; the mock prunes like it).
     image_files: dict[str, bytes] = field(default_factory=dict)
+    #: P2.7: the worker's shared client defaults (native GET /settings →
+    #: ``{"shared": bool, "defaults": {...}}``). Empty by default — the live
+    #: workers report no shared defaults. ``defaults.reasoning_effort`` is
+    #: the currently selected effort level the gateway catalog publishes.
+    shared_defaults: dict = field(default_factory=dict)
 
     @property
     def loaded_model(self) -> MockModel | None:
@@ -320,6 +340,8 @@ def _make_app(state: MockState) -> web.Application:
                         "input_modalities": ["text", "image"] if model.vision else ["text"],
                         "output_modalities": ["text"],
                     },
+                    # Test-local: extra top-level keys (see MockModel.extra).
+                    **model.extra,
                 })
         # The native lists the image model even when the chat engine is
         # unloaded (the image entry is appended after the loaded-model list
@@ -362,7 +384,7 @@ def _make_app(state: MockState) -> web.Application:
         if not authed(request):
             return unauthorized_response()
         model = state.loaded_model
-        return web.json_response({
+        payload = {
             "default_generation_settings": {
                 "n_ctx": model.context if model else 0,
                 "params": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "n_predict": -1},
@@ -370,7 +392,23 @@ def _make_app(state: MockState) -> web.Application:
             "total_slots": 1,
             "model_alias": model.id if model else None,
             "chat_template": "{mock chat template}",
-        })
+        }
+        # P2.7: the loaded model's native template evidence — the mock serves
+        # it only when the test opts in (MockModel.caps / .chat_template), so
+        # the default mock stays silent exactly like a worker without it.
+        if model is not None:
+            if model.caps is not None:
+                payload["chat_template_caps"] = dict(model.caps)
+            if model.chat_template is not None:
+                payload["chat_template"] = model.chat_template
+        return web.json_response(payload)
+
+    async def settings(request: web.Request) -> web.Response:
+        log_request(request)
+        if not authed(request):
+            return unauthorized_response()
+        defaults = dict(state.shared_defaults)
+        return web.json_response({"shared": bool(defaults), "defaults": defaults})
 
     async def status(request: web.Request) -> web.Response:
         log_request(request)
@@ -1077,6 +1115,10 @@ def _make_app(state: MockState) -> web.Application:
     app.router.add_get("/models", v1_models)
     app.router.add_get("/v1/models/{model_id}", v1_model_one)
     app.router.add_get("/props", props)
+    # P2.7: the native shared client defaults (the selected reasoning-effort
+    # level the gateway catalog publishes). Empty by default, like the live
+    # workers.
+    app.router.add_get("/settings", settings)
     app.router.add_get("/status", status)
     app.router.add_get("/slots", slots)
     app.router.add_get("/metrics", metrics)
@@ -1104,16 +1146,32 @@ def _fragment_arguments(arguments: str, size: int = 5) -> list[str]:
     return [arguments[i:i + size] for i in range(0, len(arguments), size)] or ["{}"]
 
 
+def _mock_model(entry: dict) -> MockModel:
+    """Build a MockModel from a control body entry.
+
+    P2.7: the native ``/props`` evidence (``caps`` / ``chat_template``) passes
+    through when present, so a test can swap the worker's loaded model WITH
+    its template evidence — the replacement-without-stale-capabilities gate.
+    """
+    kwargs = {"id": entry["id"], "context": entry.get("context", 262144),
+              "output": entry.get("output", 262136)}
+    caps = entry.get("caps")
+    if isinstance(caps, dict):
+        kwargs["caps"] = caps
+    template = entry.get("chat_template")
+    if isinstance(template, str):
+        kwargs["chat_template"] = template
+    return MockModel(**kwargs)
+
+
 def _apply_action(state: MockState, action: str, body: dict) -> None:
     if action == "set_models":
         entries = body.get("models")
         if not isinstance(entries, list):
             raise ValueError("models must be a list")
-        state.models = [MockModel(id=e["id"], context=e.get("context", 262144),
-                                  output=e.get("output", 262136)) for e in entries]
+        state.models = [_mock_model(e) for e in entries]
     elif action == "add_model":
-        state.models.append(MockModel(id=body["id"], context=body.get("context", 262144),
-                                      output=body.get("output", 262136)))
+        state.models.append(_mock_model(body))
     elif action == "remove_model":
         state.models = [m for m in state.models if m.id != body["id"]]
     elif action == "rename_model":
@@ -1130,12 +1188,21 @@ def _apply_action(state: MockState, action: str, body: dict) -> None:
         # P0.5: the worker loads a named model — the worker-swap gate. A known
         # id keeps its configured limits; an unknown id becomes the single
         # loaded model, exactly as a Strata load replaces the worker's model.
+        # P2.7: ``caps``/``chat_template`` in the body attach the native
+        # template evidence to a freshly loaded model.
         mid = body["model"]
         if not isinstance(mid, str) or not mid.strip():
             raise ValueError("model must be a non-empty string")
         mid = mid.strip()
         known = [m for m in state.models if m.id == mid]
-        state.models = known or [MockModel(id=mid)]
+        fresh: dict = {"id": mid}
+        caps = body.get("caps")
+        if isinstance(caps, dict):
+            fresh["caps"] = caps
+        template = body.get("chat_template")
+        if isinstance(template, str):
+            fresh["chat_template"] = template
+        state.models = known or [_mock_model(fresh)]
         state.loaded = bool(body.get("loaded", True))
     elif action == "set_busy":
         state.busy = bool(body.get("busy", True))
@@ -1144,6 +1211,13 @@ def _apply_action(state: MockState, action: str, body: dict) -> None:
         state.generated = int(body.get("generated", 0))
     elif action == "set_unauthorized":
         state.unauthorized = bool(body.get("unauthorized", True))
+    elif action == "set_shared_defaults":
+        # P2.7: the worker's shared client defaults (native /settings) — the
+        # currently selected reasoning-effort level the catalog publishes.
+        defaults = body.get("defaults")
+        if not isinstance(defaults, dict):
+            raise ValueError("defaults must be an object")
+        state.shared_defaults = dict(defaults)
     elif action == "set_image_model":
         # P1.18: give (or take away) the worker's image model — the two
         # workers with different capabilities the acceptance tests need.

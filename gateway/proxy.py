@@ -44,8 +44,9 @@ payloads, errors, streaming and cancellation (verified against
 - ``POST /v1/messages/count_tokens``  Anthropic token counting; the native
   never checks the model name and never streams — the count reflects
   whatever model is loaded, so the P0.5 identity guard does not apply.
-- ``GET  /v1/models/{id}``       the catalog entry (public ID or alias) with
-  sanitized per-model capabilities; unknown capabilities are null.
+- ``GET  /v1/models/{id}``       the catalog entry (public ID or alias): the
+  worker's own native model object with the gateway's opaque ``id`` override,
+  display ``name`` and verified capabilities; unknown capabilities are null.
 - ``POST /v1/images/generations`` conditional image generation: the worker
   ignores the requested model and runs its own image model, so the gateway
   requires the model field only to pick the worker (never an arbitrary one)
@@ -80,7 +81,8 @@ from .config import GatewayConfig
 from .ingress import request_is_secure
 from .redact import mask_infrastructure, mask_infrastructure_obj
 from .registry import (Registry, Route, ServerUnavailable, StaleIdentity,
-                       UnknownModel, WORKER_IDENTITY_OK, WORKER_IDENTITY_STALE)
+                       UnknownModel, WORKER_IDENTITY_OK, WORKER_IDENTITY_STALE,
+                       public_label)
 
 log = logging.getLogger("gateway.proxy")
 
@@ -237,25 +239,66 @@ def _identity_from_event(parsed: dict, dialect: str):
 
 
 def catalog_entry(route: Route) -> dict:
-    """One ``/v1/models`` entry (P1.17): the standard model metadata the
-    gateway publishes — stable public ID, verified limits — plus the
-    sanitized per-model capabilities. Unknown capabilities are null: the
-    catalog never guesses from a model name or a context size."""
-    entry = {
-        "id": route.public_id,
-        "object": "model",
-        "created": int(route.published_at),
-        "owned_by": "strata",
-        "status": {"value": "loaded"},
-    }
-    if route.context is not None:
-        entry["max_model_len"] = route.context
-        entry["context_length"] = route.context
-        entry["max_context_length"] = route.context
-        entry["limit"] = {"context": route.context}
-        entry["meta"] = {"n_ctx": route.context}
-    if route.output_limit is not None:
-        entry.setdefault("limit", {})["output"] = route.output_limit
+    """One ``/v1/models`` entry (P1.13 revision): the worker's OWN native
+    Strata model object — sanitized server-side at discovery — with only the
+    overrides the gateway requires.
+
+    Native Strata is the source of truth for model metadata: every property,
+    nested object, array, value and data type passes through untouched. The
+    gateway overrides exactly what it must and adds the existing extensions:
+
+    - ``id`` — the stable public ID. Owner decision (21 December 2026):
+      the readable ID ``{model}-{server}-{computed-id}``
+      (:attr:`Route.readable_id`) is advertised by default; the opaque
+      ``m_`` token remains a valid routing key (both resolve to this same
+      route) and the native model id stays server-side for upstream routing.
+    - ``name`` / ``display_name`` — the client display label
+      (:func:`registry.public_label`): the explicitly approved config label,
+      then the native ``name``, then the safe native id, then the opaque ID,
+      with the approved worker display name appended — ``"label (worker)"``
+      — so every model-worker combination is distinct. When the native
+      reports no ``name`` and its id is its only model name, the safe
+      human-readable id value is retained in ``name`` before ``id`` is
+      overridden; an infrastructure-bearing id is never published as a
+      name.
+    - ``capabilities`` — the verified capability block (P1.17/P2.7), unchanged
+      shape; unknown stays null, never guessed. ``reasoning_effort`` carries
+      the model family's effort evidence from the worker's own ``/props`` and
+      shared settings (P2.7 follow-up): ``{"supported": [levels] | null,
+      "selected": level | null}`` or null when the worker reports no template
+      evidence for this model. Support (``reasoning``) stays true even when
+      the selected level is ``off`` — support and active effort are distinct.
+    - OpenRouter vocabulary aliases (P2.7 follow-up) so clients that read
+      OpenRouter-style listings — e.g. OpenCode's gateway discovery with
+      ``"format": "openrouter"`` — pick up the same verified evidence
+      instead of their own defaults: ``supported_parameters`` (``tools`` /
+      ``reasoning`` when verified true), ``reasoning.supported_efforts`` (the
+      template's own effort vocabulary), and the native output limit under
+      both ``max_output_tokens`` and OpenRouter's ``top_provider`` shape
+      (``top_provider.max_completion_tokens``), when the native entry does
+      not already carry it. Only evidenced values appear: unknown stays
+      absent, never guessed.
+
+    A route without a native object (defensive fallback — a synthetic route
+    is never published as a catalog entry) keeps the reconstructed limits
+    shape."""
+    entry = dict(route.native) if route.native is not None else {}
+    # Owner decision (21 December 2026): advertise the readable public ID by
+    # default; the opaque m_ token stays a valid routing key for existing
+    # clients (registry.admit resolves both to this same route).
+    entry["id"] = route.readable_id or route.public_id
+    label = public_label(route)
+    entry["name"] = label
+    entry["display_name"] = label
+    if route.native is None:
+        if route.context is not None:
+            entry["max_model_len"] = route.context
+            entry["context_length"] = route.context
+            entry["max_context_length"] = route.context
+            entry["limit"] = {"context": route.context}
+            entry["meta"] = {"n_ctx": route.context}
+        if route.output_limit is not None:
+            entry.setdefault("limit", {})["output"] = route.output_limit
     caps = route.capabilities or {}
     entry["capabilities"] = {
         "input_modalities": caps.get("input_modalities"),
@@ -264,7 +307,30 @@ def catalog_entry(route: Route) -> dict:
         "image_generation": caps.get("image_generation"),
         "tool_calling": caps.get("tool_calling"),
         "reasoning": caps.get("reasoning"),
+        "reasoning_effort": route.effort,
     }
+    # OpenRouter vocabulary aliases: only evidenced values appear, so an
+    # unknown capability stays absent here exactly as it stays null above.
+    parameters = []
+    if caps.get("tool_calling") is True:
+        parameters.append("tools")
+    if caps.get("reasoning") is True:
+        parameters.append("reasoning")
+    if parameters:
+        entry["supported_parameters"] = parameters
+    supported = (route.effort or {}).get("supported")
+    if supported:
+        entry["reasoning"] = {"supported_efforts": list(supported)}
+    if route.output_limit is not None:
+        entry.setdefault("max_output_tokens", route.output_limit)
+        # OpenRouter's own listing shape carries the completion limit under
+        # ``top_provider`` — the field OpenCode's openrouter-format discovery
+        # reads; without it the client's default output limit wins instead.
+        top = entry.get("top_provider")
+        if not isinstance(top, dict):
+            top = {}
+            entry["top_provider"] = top
+        top.setdefault("max_completion_tokens", route.output_limit)
     return entry
 
 
@@ -492,9 +558,12 @@ class Proxy:
     async def models(self, request: web.Request) -> web.Response:
         """OpenAI-style list from the current registry, no network wait.
 
-        P1.17: the client-neutral catalog — stable public IDs, verified
-        limits and sanitized per-model capabilities (null = unknown, never
-        guessed). Refreshed with every discovery cycle, so reloads, model
+        P1.13 revision: each entry is the worker's OWN native Strata model
+        object (sanitized at discovery) with only the gateway-required
+        overrides — the stable opaque ``id`` and the display ``name`` — plus
+        the verified capabilities block (P1.17/P2.7). Native Strata is the
+        source of truth for model metadata; nothing is reconstructed or
+        fabricated. Refreshed with every discovery cycle, so reloads, model
         switches and worker restarts republish it automatically.
         """
         snapshot = self._registry.snapshot()
@@ -504,8 +573,8 @@ class Proxy:
     async def model_detail(self, request: web.Request) -> web.Response:
         """GET /v1/models/{id} — one catalog entry (P1.17/P1.18).
 
-        The same sanitized shape ``/v1/models`` serves, resolved by public ID
-        or config alias; anything else is a 404 in the native's shape. No
+        The same native-object entry ``/v1/models`` serves, resolved by public
+        ID or config alias; anything else is a 404 in the native's shape. No
         network wait: the catalog is the registry snapshot.
         """
         wanted = request.match_info["model_id"]

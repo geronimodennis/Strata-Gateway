@@ -1151,6 +1151,12 @@ let navOut = null;
   if (scenario === "admin-quoted") {
     clickDetails();
     await drain();
+  } else if (scenario === "public-happy" || scenario === "public-fail") {
+    // P1.7 follow-up: the anonymous public view ships the same Monitor
+    // script, so prove the public branch never persists navigation state —
+    // the tab's sessionStorage must stay untouched by the public render.
+    navOut = { session_storage: sessionStorageStub.dump(),
+               console_errors: consoleErrors.slice() };
   } else if (scenario === "admin-drilldown") {
     clickDetails();
     await drain();

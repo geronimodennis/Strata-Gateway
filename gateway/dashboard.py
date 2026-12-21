@@ -56,18 +56,30 @@ configuration (next model start), distinguish unavailable/read-only/inherited
 values, confirm before writing, reject stale revisions and never restart a
 model as part of a save (worker_settings.py).
 
-Public listener (``GET /dashboard`` and ``GET /``) — the anonymous read-only
-page: it polls the sanitized ``/public/overview`` snapshot and shows server
-health, model ids and rates only. No keys, addresses, versions or prompts,
-and no credentials are ever required.
+Public monitoring (P1.7 follow-up, owner decision 21 December 2026) — the
+SAME Monitor page renders for anonymous visitors when the owner has
+enabled ``allow_public_monitoring`` (gateway/state.py, persisted in
+gateway.state.json): one Monitor implementation, no second page. The
+public branch (``PUBLIC_MODE``) polls only the sanitized ``/public/overview``
+snapshot — the server-side allowlist over the shared samples — and adapts
+it onto the admin payload shapes the renderer already consumes; fields the
+snapshot omits render their missing-state markers. No keys, addresses,
+versions, prompts or credentials ever appear, and the public page never
+redirects: a 401 means monitoring is disabled, the displayed information
+clears on the next tick and the banner says so. When disabled, anonymous
+visitors get the static ``DISABLED_HTML`` notice (gateway.app) instead.
 
 Single-port mode (P1.7): with ``public_read_only_port`` omitted there is one
 listener. ``GET /dashboard`` (and ``/``) is the same endpoint for everyone —
-anonymous clients get the public page above (with an unlock link), and
-authenticated clients (bearer or a valid session) get the full admin
-dashboard. The choice is made server-side per request; the pages carry
-``{{MODE_NOTE}}`` / ``{{HEADER}}`` / ``{{PAGE_TITLE}}`` slots filled by
-gateway.app (the page title comes from the ``pageTitle`` config field).
+anonymous clients get the public monitoring branch above (with an unlock
+link, and only while the owner allows it), and authenticated clients
+(bearer or a valid session) get the full admin dashboard. The choice is
+made server-side per request; the pages carry ``{{SESSION}}`` /
+``{{TITLE_SUFFIX}}`` / ``{{PUBLIC_MODE}}`` / ``{{PAGE_TITLE}}`` slots filled
+by gateway.app (the page title comes from the ``pageTitle`` config field).
+The authenticated dashboard additionally carries the gateway-level
+"Allow public monitoring" toggle card (owner-only; the state is read from
+the polled fleet payload, never from browser storage).
 
 Authentication (P0.3): the private page itself carries no credentials. A
 browser that reaches the private listener without a session is shown the
@@ -124,7 +136,7 @@ DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{PAGE_TITLE}}</title>
+<title>{{PAGE_TITLE}}{{TITLE_SUFFIX}}</title>
 <style>
   :root {
     --bg: #14161a; --surface: #1a1e24; --surface-2: #22262d; --line: #2a2e36;
@@ -153,16 +165,24 @@ DASHBOARD_HTML = """<!doctype html>
   .num { text-align: right; font-variant-numeric: tabular-nums; }
 
   /* L01 header + banner */
-  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: baseline;
+  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center;
+            overflow-wrap: anywhere;
             border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
   .topbar h1 { font-size: 1.2rem; margin: 0; }
   .session { color: var(--muted); font-size: 0.85rem; }
-  .banner { padding: 0.6rem 1rem; border-radius: 6px; margin: 0.9rem 0 0.4rem;
-            white-space: pre-wrap; font-size: 0.9rem; border: 1px solid transparent; }
+  .banner { padding: 0.25rem 0.65rem; border-radius: 6px; min-width: 0;
+            white-space: pre-wrap; font-size: 0.85rem; border: 1px solid transparent; }
   .valid { background: #12291a; border-color: #2e7d32; }
   .invalid { background: #2d1517; border-color: #c62828; }
   .reloading { background: #2d2a12; border-color: #f9a825; }
   .metabar { margin: 0.2rem 0 1rem; }
+
+  /* P1.7 follow-up: the gateway-level runtime-preference card (private
+     dashboard only — the owner toggles public monitoring here). */
+  .gateway-card { margin-top: 0.8rem; max-width: 620px; }
+  .toggle-row { display: flex; align-items: center; gap: 0.5rem;
+                font-weight: 600; cursor: pointer; }
+  .toggle-desc { margin-top: 0.4rem; }
 
   /* cards — native Strata proportions: roomy padding, 10px radius, dark
      theme preserved. */
@@ -415,14 +435,27 @@ DASHBOARD_HTML = """<!doctype html>
 <main>
   <header class="topbar">
     <h1>{{PAGE_TITLE}}</h1>
-    <div class="session">{{MODE_NOTE}} &mdash; signed in via session cookie.
-      <a href="/admin/logout">Sign out</a></div>
+    <div class="session">{{SESSION}}</div>
+    <div id="banner" class="banner reloading">Loading&hellip;</div>
   </header>
-  <div id="banner" class="banner reloading">Loading&hellip;</div>
   <div class="metabar"><span id="meta" class="muted"></span></div>
   <section id="fleet" aria-label="Fleet overview">
     <div id="servers"></div>
     <div id="metrics"></div>
+  </section>
+  <section id="gateway-settings" aria-label="Gateway settings" hidden>
+    <div class="card gateway-card">
+      <div class="card-title">Gateway</div>
+      <label class="toggle-row">
+        <input type="checkbox" id="allow-public-monitoring">
+        <span>Allow public monitoring</span>
+      </label>
+      <div class="muted toggle-desc">Allow anyone to view read-only
+        performance metrics, worker availability and approved model and
+        worker names. Applies gateway-wide to every visitor and survives
+        restarts.</div>
+      <div class="msg" id="gateway-msg" hidden></div>
+    </div>
   </section>
   <section id="detail-section" aria-label="Selected worker">
     <div id="detail"></div>
@@ -431,6 +464,12 @@ DASHBOARD_HTML = """<!doctype html>
 <script>
 (function () {
   "use strict";
+  // P1.7 follow-up (21 December 2026): the server-rendered mode flag. True
+  // for anonymous visitors — the SAME Monitor components render from the
+  // sanitized /public/overview snapshot instead of the admin endpoints,
+  // and the page never redirects (a 401 means the owner disabled public
+  // monitoring). False for the authenticated dashboard.
+  var PUBLIC_MODE = {{PUBLIC_MODE}};
   // ---- escaping ---------------------------------------------------------
   function esc(value) {
     return String(value === null || value === undefined ? "" : value)
@@ -752,6 +791,11 @@ DASHBOARD_HTML = """<!doctype html>
   var requestsAll = false;      // retained-request checkbox (M09 shared flag)
   var settingsDraft = {};       // unsaved settings edits per worker (M06)
   var tickSeq = 0;              // newest poll sequence (out-of-order guard)
+  // P1.7 follow-up: the gateway-wide runtime preference. The checkbox in
+  // the private dashboard mirrors the server-reported value only — browser
+  // storage is never the authoritative source.
+  var lastAllowPublic = null;   // newest /admin/servers-reported toggle value
+  var toggleBusy = false;       // an owner save is in flight
 
   // ---- P1.5 navigation-state persistence (owner directive, 20 December) ----
   // sessionStorage keeps THIS TAB's navigation state across refreshes and
@@ -807,7 +851,11 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   function navSave(state) {
-    if (!navStore) { return; }
+    // P1.7 follow-up: public mode never persists navigation — the anonymous
+    // view shares this tab's sessionStorage with the owner's private
+    // dashboard (single-port mode), so neither the owner's saved selection
+    // nor the visitor's own navigation may leak across the boundary.
+    if (!navStore || PUBLIC_MODE) { return; }
     // Persist only the permitted navigation fields — never the raw origin,
     // the transient legacy-migration flag, keys, telemetry or drafts.
     try {
@@ -823,7 +871,9 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   function navClear() {
-    if (!navStore) { return; }
+    // Public mode must not delete the owner's private navigation state —
+    // it never wrote any (navSave is gated the same way).
+    if (!navStore || PUBLIC_MODE) { return; }
     try { navStore.removeItem(NAV_KEY); } catch (err) { }
   }
 
@@ -1097,27 +1147,36 @@ DASHBOARD_HTML = """<!doctype html>
   var detailCache = Object.create(null);   // worker name -> skeleton refs
 
   function detailHeadHtml(name) {
+    // P1.7 follow-up: anonymous visitors get the Monitor tab only — About
+    // and Settings are private panes, and the retained-request checkbox is
+    // a management control (POST /admin/requests-all).
+    var tabs = PUBLIC_MODE ? ["monitor"] : TABS;
     return '<div class="detail-head"><div class="detail-who">Server: '
       + esc(name) + ' <span class="muted" data-ref="sample"></span></div>'
       + '<div class="detail-tabs">'
-      + TABS.map(function (t) {
+      + tabs.map(function (t) {
           return '<button type="button" class="tab" data-action="tab"'
             + ' data-tab="' + t + '">' + cap(t) + "</button>";
         }).join("")
       + '<button type="button" data-action="overview">Overview</button>'
       + "</div></div>"
-      + '<div class="retain-line"><label><input type="checkbox"'
-      + ' data-action="retain"> Retain full request history (shared'
-      + " sample)</label></div>";
+      + (PUBLIC_MODE ? ""
+        : '<div class="retain-line"><label><input type="checkbox"'
+          + ' data-action="retain"> Retain full request history (shared'
+          + " sample)</label></div>");
   }
 
   function buildDetail(name) {
     var root = document.createElement("div");
     root.className = "detail-worker";
+    // P1.7 follow-up: public mode builds the Monitor pane only — the About
+    // and Settings panes fetch admin endpoints anonymous clients cannot
+    // reach, so they are never built and never polled.
     root.innerHTML = detailHeadHtml(name)
       + '<div data-pane="monitor"></div>'
-      + '<div data-pane="about" hidden></div>'
-      + '<div data-pane="settings" hidden></div>';
+      + (PUBLIC_MODE ? ""
+        : '<div data-pane="about" hidden></div>'
+          + '<div data-pane="settings" hidden></div>');
     var refs = {
       root: root,
       name: name,
@@ -1127,15 +1186,18 @@ DASHBOARD_HTML = """<!doctype html>
       retain: root.querySelector("[data-action='retain']"),
       settingsLoaded: false,
     };
-    for (var i = 0; i < TABS.length; i++) {
-      refs.tabButtons[TABS[i]] =
-        root.querySelector("[data-tab='" + TABS[i] + "']");
-      refs.panes[TABS[i]] =
-        root.querySelector("[data-pane='" + TABS[i] + "']");
+    var tabs = PUBLIC_MODE ? ["monitor"] : TABS;
+    for (var i = 0; i < tabs.length; i++) {
+      refs.tabButtons[tabs[i]] =
+        root.querySelector("[data-tab='" + tabs[i] + "']");
+      refs.panes[tabs[i]] =
+        root.querySelector("[data-pane='" + tabs[i] + "']");
     }
     refs.monitor = buildMonitorPane(refs.panes.monitor);
-    refs.about = buildAboutPane(refs.panes.about);
-    refs.settings = buildSettingsPane(refs.panes.settings);
+    if (!PUBLIC_MODE) {
+      refs.about = buildAboutPane(refs.panes.about);
+      refs.settings = buildSettingsPane(refs.panes.settings);
+    }
     return refs;
   }
 
@@ -1166,8 +1228,10 @@ DASHBOARD_HTML = """<!doctype html>
       cache = detailCache[selected] = buildDetail(selected);
       // Settings load once on selection (and after saves), never on the
       // monitoring tick, so typing in a field is never interrupted (M06).
+      // P1.7 follow-up: public mode has no settings pane — never fetch the
+      // admin settings endpoints for anonymous clients.
       cache.settingsLoaded = true;
-      loadSettings(cache);
+      if (!PUBLIC_MODE) { loadSettings(cache); }
     }
     if (cache.root.parentNode !== box) { box.appendChild(cache.root); }
     // Only the selected skeleton is mounted; the others detach but stay
@@ -1181,11 +1245,15 @@ DASHBOARD_HTML = """<!doctype html>
         cached.root.parentNode.removeChild(cached.root);
       }
     }
+    // P1.7 follow-up: the public page has no About/Settings tabs — clamp a
+    // persisted private tab so the anonymous view never shows an empty pane.
+    if (PUBLIC_MODE && activeTab !== "monitor") { activeTab = "monitor"; }
     var srv = serverFor(selected);
     var met = metricFor(selected);
     updateDetailHead(cache, met);
-    for (var t = 0; t < TABS.length; t++) {
-      var tab = TABS[t];
+    var tabs = PUBLIC_MODE ? ["monitor"] : TABS;
+    for (var t = 0; t < tabs.length; t++) {
+      var tab = tabs[t];
       setHidden(cache.panes[tab], tab !== activeTab);
       setCls(cache.tabButtons[tab],
         "tab" + (tab === activeTab ? " active" : ""));
@@ -1671,7 +1739,8 @@ DASHBOARD_HTML = """<!doctype html>
     var eng = (met && met.engine) || {};
     var models = (srv && srv.models) || [];
     var modelId = eng.model || (models[0]
-      ? (models[0].public_id || models[0].model_id) : null);
+      ? (models[0].readable_id || models[0].public_id
+         || models[0].model_id) : null);
     setText(refs.model.num, modelId || DASH);
     setAttr(refs.model.num, "title", modelId || "");
     var subParts = [];
@@ -2607,7 +2676,8 @@ DASHBOARD_HTML = """<!doctype html>
         values[i] === null || values[i] === "" ? DASH : values[i]);
     }
     var modelId = models.length
-      ? (models[0].public_id || models[0].model_id) : null;
+      ? (models[0].readable_id || models[0].public_id
+         || models[0].model_id) : null;
     var base = gatewayBase();
     setText(refs.url, base);
     setText(refs.model, modelId || DASH);
@@ -2847,6 +2917,9 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   function tick() {
+    // P1.7 follow-up: anonymous visitors render from the sanitized public
+    // snapshot — one request per tick, no admin endpoints, no redirect ever.
+    if (PUBLIC_MODE) { tickPublic(); return; }
     // Review P1.5: prevent overlapping/out-of-order updates — a slow tick
     // that finishes after a newer one is dropped, never applied over it.
     var seq = ++tickSeq;
@@ -2895,6 +2968,14 @@ DASHBOARD_HTML = """<!doctype html>
         if (labels[li].indexOf("session expired") >= 0) { navClear(); }
       }
       if (srvR.ok) { lastServers = srvR.data; }
+      if (srvR.ok && srvR.data && typeof srvR.data === "object"
+          && typeof srvR.data.allow_public_monitoring === "boolean") {
+        // P1.7 follow-up: the gateway-wide runtime preference rides the
+        // polled fleet payload — every admin session stays synchronised
+        // without an extra request, and browser storage is never the
+        // authoritative source.
+        lastAllowPublic = srvR.data.allow_public_monitoring;
+      }
       if (metR.ok && metR.data && typeof metR.data === "object") {
         lastMetrics = metR.data;
         lastTelemetryAt = Date.now();
@@ -2969,6 +3050,8 @@ DASHBOARD_HTML = """<!doctype html>
         function () { renderFleet(); });
       guard("detail", document.getElementById("detail"),
         function () { renderDetail(); });
+      guard("gateway-toggle", document.querySelector(".gateway-card"),
+        function () { renderGatewayToggle(); });
       indicator();
     }).catch(function (err) {
       if (seq !== tickSeq) { return; }
@@ -2976,6 +3059,246 @@ DASHBOARD_HTML = """<!doctype html>
       // It is a component failure, not a failed poll (P1.5 review).
       guard("render-pass", null, function () { throw err; });
       indicator();
+    });
+  }
+
+  // ---- public monitoring branch (P1.7 follow-up, 21 December 2026) -------
+  // Anonymous visitors render the SAME Monitor components from the
+  // sanitized /public/overview snapshot: one request per tick, no admin
+  // endpoints, no worker connections, and the page never redirects. A
+  // 401/403 means the owner disabled public monitoring — the feed stops
+  // and every displayed public value clears on this tick. A transient
+  // failure keeps the previous content and says "reconnecting...".
+  function mapPublicSnapshot(data) {
+    // Adapt the public snapshot onto the admin payload shapes the Monitor
+    // renderer already consumes. The renderer itself is unchanged; every
+    // field the snapshot omits renders its existing missing-state marker
+    // (en dash, "metrics unavailable", "telemetry stale"), never a
+    // synthesized value.
+    var servers = [];
+    var metrics = [];
+    var list = (data && data.servers) || [];
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i];
+      var models = (s.models || []).map(function (m) {
+        // The snapshot publishes the approved display label (name) and the
+        // opaque id; the card consumes the display label, falling back to
+        // the opaque id exactly like the native Monitor falls back.
+        return { public_id: m.id, model_id: m.name || m.id || "",
+                 display_name: m.name || m.id || "",
+                 context: m.context, output_limit: m.output };
+      });
+      servers.push({
+        // Owner directive (19 December 2026): the configured name is shown;
+        // the opaque public label is the fallback when no name is published.
+        name: s.name || s.server || "", label: s.server || null,
+        rev: s.rev || null,
+        state: s.health || "unknown", monitoring: !!s.monitoring,
+        models: models, last_error: null, busy_detail: null,
+        last_probe: null, last_success: null, consecutive_failures: 0,
+      });
+      metrics.push({
+        server: s.name || "",
+        state: s.state || s.health || "unknown",
+        engine_version: null,
+        live_decode_tok_s: s.live_decode_tok_s !== undefined
+          ? s.live_decode_tok_s
+          : (s.decode_tok_s !== undefined ? s.decode_tok_s : null),
+        live_prefill_tok_s: s.live_prefill_tok_s !== undefined
+          ? s.live_prefill_tok_s
+          : (s.prefill_tok_s !== undefined ? s.prefill_tok_s : null),
+        live: s.live || {},
+        last_request: s.last_request || null,
+        metrics_missing: s.metrics_missing !== false,
+        restarts: s.restarts || 0,
+        last_updated: s.last_updated || 0,
+        revision: null,
+        history: [],
+        engine: s.engine || {},
+        hardware: s.hardware || {},
+        hardware_static: {},
+        totals: s.totals || {},
+        conversation_cache: s.conversation_cache || {},
+        requests: [],
+        requests_kept: 0,
+        series: s.series || {},
+      });
+    }
+    lastServers = { published_at: (data && data.published_at) || null,
+                    active_streams: (data && data.active_streams) || 0,
+                    servers: servers };
+    lastMetrics = { servers: metrics };
+    lastTelemetryAt = Date.now();
+  }
+
+  var publicDown = false;       // last public tick saw monitoring disabled
+
+  function publicDisabled() {
+    // The owner disabled public monitoring (or this gateway serves none):
+    // stop the feed, clear every displayed public monitoring value and the
+    // tab's navigation state, and say so on the banner. Idempotent — if
+    // the owner enables it again, the next tick re-renders.
+    publicDown = true;
+    lastServers = null;
+    lastMetrics = null;
+    selected = null;
+    activeTab = "monitor";
+    requestsAll = false;
+    navClear();
+    var banner = $("banner");
+    banner.className = "banner invalid";
+    banner.textContent = "Public monitoring is disabled.";
+    var meta = $("meta");
+    if (meta) { meta.textContent = ""; }
+    var serversBox = $("servers");
+    if (serversBox) { serversBox.innerHTML = ""; }
+    var metricsBox = $("metrics");
+    if (metricsBox) { metricsBox.innerHTML = ""; }
+    var detailBox = $("detail");
+    if (detailBox) { detailBox.innerHTML = ""; }
+    for (var key in detailCache) {
+      var gone = detailCache[key];
+      if (gone.root.parentNode) { gone.root.parentNode.removeChild(gone.root); }
+      delete detailCache[key];
+      delete settingsRevision[key];
+      delete settingsDraft[key];
+    }
+    fleetRefs = null;           // the next render rebuilds the skeleton
+    for (var card in fleetCards) {
+      var c = fleetCards[card];
+      if (c.root.parentNode) { c.root.parentNode.removeChild(c.root); }
+      delete fleetCards[card];
+    }
+    for (var rate in fleetRateRows) {
+      var r = fleetRateRows[rate];
+      if (r.root.parentNode) { r.root.parentNode.removeChild(r.root); }
+      delete fleetRateRows[rate];
+    }
+  }
+
+  function tickPublic() {
+    var seq = ++tickSeq;
+    fetch("/public/overview", { credentials: "same-origin" })
+      .then(function (resp) {
+        if (seq !== tickSeq) { return; }
+        if (resp.status === 401 || resp.status === 403) {
+          publicDisabled();     // owner disabled it — clear, never redirect
+          return;
+        }
+        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
+        return resp.json().then(function (data) {
+          if (seq !== tickSeq) { return; }
+          mapPublicSnapshot(data);
+          publicDown = false;
+          loadedOnce = true;
+          var banner = $("banner");
+          banner.hidden = true;          // no config banner in public mode
+          // The public meta line keeps the native public-page format:
+          // gateway uptime and the active stream count — no owner-side
+          // telemetry clock. P1.5 nav restore is deliberately NOT applied:
+          // public mode never reads or writes the tab's navigation state,
+          // so the owner's private selection never leaks into the anonymous
+          // view (and vice versa).
+          var up = (data && data.uptime_s !== null
+                    && data.uptime_s !== undefined)
+            ? fnum(data.uptime_s, 0) + " s" : DASH;
+          var streams = (data && data.active_streams !== null
+                         && data.active_streams !== undefined)
+            ? data.active_streams : DASH;
+          var metaEl = $("meta");
+          if (metaEl) {
+            metaEl.textContent = "Uptime " + up
+              + " | active streams: " + streams;
+          }
+          guard("fleet", $("servers"), function () { renderFleet(); });
+          guard("detail", $("detail"), function () { renderDetail(); });
+        });
+      })
+      .catch(function () {
+        if (seq !== tickSeq) { return; }
+        // Transient failure: keep the previous content, say reconnecting.
+        var meta = $("meta");
+        if (meta && !publicDown) { meta.textContent = "reconnecting..."; }
+        if (!loadedOnce) {
+          var banner = $("banner");
+          banner.hidden = false;
+          banner.className = "banner invalid";
+          banner.textContent = "Cannot load dashboard data - retrying...";
+        }
+      });
+  }
+
+  // ---- gateway runtime preference (P1.7 follow-up) ------------------------
+  // Owner-only card in the private dashboard: the gateway-wide
+  // "Allow public monitoring" toggle. The checkbox mirrors the server-
+  // reported value (polled with every fleet payload, so every admin
+  // session stays synchronised); a change POSTs /admin/state, which
+  // persists it atomically into gateway.state.json. A failed save shows a
+  // private error message and reverts the checkbox — the server value is
+  // never assumed from the click.
+  function gatewayMsg(text, isError) {
+    var el = $("gateway-msg");
+    if (!el) { return; }
+    if (!text) {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    el.hidden = false;
+    el.className = "msg " + (isError ? "err" : "ok");
+    el.textContent = text;
+  }
+
+  function renderGatewayToggle() {
+    if (PUBLIC_MODE) { return; }
+    setHidden($("gateway-settings"), false);
+    var box = $("allow-public-monitoring");
+    if (!box || toggleBusy) { return; }
+    if (lastAllowPublic !== null && box.checked !== lastAllowPublic) {
+      box.checked = lastAllowPublic;   // another session changed it
+    }
+  }
+
+  function wireGatewayToggle() {
+    var box = $("allow-public-monitoring");
+    if (!box) { return; }
+    box.addEventListener("change", function () {
+      var want = !!box.checked;
+      toggleBusy = true;
+      gatewayMsg("", false);
+      fetch("/admin/state", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow_public_monitoring: want }),
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; })
+          .then(function (body) {
+            return { status: resp.status, body: body };
+          });
+      }).then(function (out) {
+        var body = out.body || {};
+        if (typeof body.allow_public_monitoring === "boolean") {
+          lastAllowPublic = body.allow_public_monitoring;
+        }
+        box.checked = lastAllowPublic !== null ? lastAllowPublic : !want;
+        if (out.status >= 400) {
+          var err = body.error || {};
+          gatewayMsg("error: " + (err.message || err.code
+            || ("HTTP " + out.status)), true);
+        } else if (body.saved === false) {
+          gatewayMsg(body.warning || "the change could not be saved.", true);
+        } else {
+          gatewayMsg(lastAllowPublic
+            ? "Public monitoring enabled."
+            : "Public monitoring disabled.", false);
+        }
+      }).catch(function () {
+        // Network failure: the setting is unchanged — revert the checkbox.
+        box.checked = lastAllowPublic !== null ? lastAllowPublic : !want;
+        gatewayMsg("save failed - the setting is unchanged.", true);
+      }).then(function () {
+        toggleBusy = false;
+      });
     });
   }
 
@@ -3020,6 +3343,7 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   wireEvents();
+  wireGatewayToggle();
   tick();
   setInterval(tick, 1000);
 })();
@@ -3028,140 +3352,41 @@ DASHBOARD_HTML = """<!doctype html>
 </html>
 """
 
-PUBLIC_HTML = """<!doctype html>
+# P1.7 follow-up (21 December 2026): the anonymous page shown when public
+# monitoring is OFF. The gateway title plus the notice; the sign-in option
+# appears only where sign-in is supported (single-port mode — the legacy
+# public listener stays read-only without unlock). Filled by gateway.app
+# ({{SIGNIN}} / {{PAGE_TITLE}} slots, title substituted last).
+DISABLED_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{PAGE_TITLE}} &mdash; public monitoring</title>
+<title>{{PAGE_TITLE}}</title>
 <style>
   :root { --bg: #14161a; --surface: #1a1e24; --line: #2a2e36;
-          --ink: #e8eaee; --muted: #8a919e; --mint: #34d399; --blue: #3aa9ff;
+          --ink: #e8eaee; --muted: #8a919e; --blue: #3aa9ff;
           --font: system-ui, -apple-system, "Segoe UI", Roboto,
                   "Helvetica Neue", Arial, sans-serif; }
   * { box-sizing: border-box; }
-  html, body { max-width: 100%; overflow-x: hidden; }
-  body { font-family: var(--font); background: var(--bg);
-         color: var(--ink); margin: 0; padding: 1rem clamp(12px, 2vw, 24px);
-         font-size: 14px; }
-  /* P1.5 bounded layout: the same fluid-to-1920px centred container as the
-     admin dashboard. */
-  main { max-width: min(100%, 1920px); margin: 0 auto; }
+  body { font-family: var(--font); background: var(--bg); color: var(--ink);
+         margin: 0; padding: 1rem clamp(12px, 2vw, 24px); font-size: 14px; }
+  main { max-width: min(100%, 720px); margin: 0 auto; }
   a { color: var(--blue); }
-  .muted { color: var(--muted); font-size: 0.85rem; }
-  .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: baseline;
-            border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
+  .topbar { border-bottom: 1px solid var(--line); padding-bottom: 0.7rem;
+            margin-bottom: 1rem; }
   .topbar h1 { font-size: 1.2rem; margin: 0; }
-  .session { color: var(--muted); font-size: 0.85rem; }
-  .metabar { margin: 0.6rem 0 1rem; }
-  .card { background: var(--surface); border: 1px solid var(--line);
-          border-radius: 10px; padding: 0.9rem 1rem; }
-  .card-title { font-weight: 700; font-size: 0.95rem; margin-bottom: 0.5rem; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; padding: 0.3rem 0.6rem;
-           border-bottom: 1px solid var(--line); font-size: 0.85rem; }
-  th { color: var(--muted); font-weight: 600; }
-  .table-wrap { overflow-x: auto; }
+  .notice { background: #2d2a12; border: 1px solid #f9a825; border-radius: 6px;
+            padding: 0.8rem 1rem; }
+  .signin { margin-top: 1rem; }
 </style>
 </head>
 <body>
 <main>
-  <header class="topbar">
-    <h1>{{PAGE_TITLE}}</h1>
-    <div class="session">{{HEADER}}</div>
-  </header>
-  <div class="metabar"><span id="meta" class="muted">Loading&hellip;</span></div>
-  <section id="servers" aria-label="Fleet overview"></section>
+  <header class="topbar"><h1>{{PAGE_TITLE}}</h1></header>
+  <div class="notice">Public monitoring is disabled.</div>
+  {{SIGNIN}}
 </main>
-<script>
-(function () {
-  "use strict";
-  // Public read-only page: the sanitized /public/overview snapshot is the
-  // only data source — health, model ids and rates; no keys, addresses,
-  // versions or prompts, and no credentials are ever required. A failed poll
-  // shows "reconnecting..." while polling continues; the public page never
-  // redirects.
-  function esc(value) {
-    return String(value === null || value === undefined ? "" : value)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  }
-
-  function fmt(value, digits) {
-    if (value === null || value === undefined || !isFinite(value)) { return null; }
-    return Number(value).toFixed(digits === undefined ? 0 : digits);
-  }
-
-  function dash(value, suffix) {
-    return value === null || value === undefined
-      ? "\u2013" : fmt(value, suffix === " s" ? 0 : 1) + suffix;
-  }
-
-  function render(data) {
-    var servers = data.servers || [];
-    var rows = servers.map(function (s) {
-      var models = (s.models || []).map(function (m) {
-        return esc(m.id);
-      }).join(", ") || "\u2013";
-      // Owner directive (19 December 2026): show the configured server
-      // name in the Worker column; the opaque public label stays available
-      // as a tooltip and remains the fallback when no name is published.
-      var worker = s.name ? esc(s.name) : esc(s.server);
-      var tip = s.server ? ' title="' + esc(s.server) + '"' : "";
-      return "<tr><td" + tip + ">" + worker + "</td><td>" + esc(s.health)
-        + "</td><td>" + models + '</td><td class="num">'
-        + dash(s.decode_tok_s, " tok/s") + '</td><td class="num">'
-        + dash(s.prefill_tok_s, " tok/s") + "</td></tr>";
-    }).join("") || '<tr><td colspan="5">No workers reporting.</td></tr>';
-    document.getElementById("servers").innerHTML =
-      '<div class="card"><div class="card-title">Fleet</div>'
-      + '<div class="table-wrap"><table><thead><tr><th>Worker</th>'
-      + "<th>Health</th><th>Models</th><th>Decode</th><th>Prefill</th>"
-      + "</tr></thead><tbody>" + rows + "</tbody></table></div></div>";
-    var streams = data.active_streams === null || data.active_streams === undefined
-      ? "\u2013" : data.active_streams;
-    document.getElementById("meta").textContent =
-      "Uptime " + dash(data.uptime_s, " s") + " | active streams: " + streams;
-  }
-
-  // P1.5 review: a successful retrieval is never reported as a failed poll.
-  // The fetch category says "reconnecting..."; a rendering exception keeps
-  // the previous content and is logged once instead.
-  var renderFailedLogged = false;
-
-  function tick() {
-    fetch("/public/overview", { credentials: "same-origin" })
-      .then(function (resp) {
-        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
-        return resp.json();
-      })
-      .then(function (data) { return { ok: true, data: data }; },
-            function () { return { ok: false }; })
-      .then(function (out) {
-        var el = document.getElementById("meta");
-        if (!out.ok) {
-          el.textContent = "reconnecting...";
-          renderFailedLogged = false;
-          return;
-        }
-        try {
-          render(out.data);
-          renderFailedLogged = false;
-        } catch (err) {
-          if (!renderFailedLogged && typeof console !== "undefined"
-              && console.error) {
-            renderFailedLogged = true;
-            console.error("public dashboard render failed: "
-              + ((err && err.message) || err));
-          }
-        }
-      });
-  }
-
-  tick();
-  setInterval(tick, 1000);
-})();
-</script>
 </body>
 </html>
 """

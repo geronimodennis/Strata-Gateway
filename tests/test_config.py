@@ -36,7 +36,8 @@ def test_page_title_optional_and_stripped():
     from gateway.config import DEFAULT_PAGE_TITLE
 
     data = example_config()
-    assert "pageTitle" not in data                 # the sample omits it
+    assert data["pageTitle"] == DEFAULT_PAGE_TITLE   # the sample carries the default
+    del data["pageTitle"]                            # omitted -> the default
     assert validate_config(data, env=ENV).page_title == DEFAULT_PAGE_TITLE
     assert DEFAULT_PAGE_TITLE == "Strata Gateway"
 
@@ -226,6 +227,40 @@ def test_models_entries_validate():
     ]}]
     cfg = validate_config(data, env=ENV)
     assert not cfg.servers[0].monitored      # every enabled entry opts out
+
+
+def test_display_name_validation_and_duplicates():
+    """P1.13: ``display_name`` is the explicitly approved human-readable
+    public label. Non-empty string only, stored stripped; duplicates across
+    servers are allowed (it is a display value, not a routing key). Safety
+    (an infrastructure-bearing label never becomes a public label) is
+    resolved by the registry at publication, never rejected here."""
+    data = example_config()
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "models": [
+        {"id": "m1", "display_name": "  Lab Qwen4  "},
+    ]}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].models[0].display_name == "Lab Qwen4"   # stripped
+    # Duplicates across servers are allowed.
+    data["servers"] = [
+        {"name": "a", "origin": "http://a:1", "models": [{"id": "m", "display_name": "Same"}]},
+        {"name": "b", "origin": "http://b:2", "models": [{"id": "n", "display_name": "Same"}]},
+    ]
+    cfg = validate_config(data, env=ENV)
+    assert [m.display_name for m in cfg.servers[0].models] == ["Same"]
+    assert [m.display_name for m in cfg.servers[1].models] == ["Same"]
+    # An address-bearing label is accepted here (safety is a publication
+    # concern), but an empty or wrongly typed value is rejected.
+    data["servers"] = [{"name": "s", "origin": "http://a:1", "models": [
+        {"id": "m", "display_name": "10.0.0.5:8081"},
+    ]}]
+    cfg = validate_config(data, env=ENV)
+    assert cfg.servers[0].models[0].display_name == "10.0.0.5:8081"
+    for bad in ("", "   ", 5, True, ["x"], {"a": 1}):
+        data["servers"] = [{"name": "s", "origin": "http://a:1",
+                            "models": [{"id": "m", "display_name": bad}]}]
+        with pytest.raises(ConfigError):
+            validate_config(data, env=ENV)
 
 
 def test_models_defaults_and_no_entries():

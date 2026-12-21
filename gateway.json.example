@@ -7,10 +7,12 @@
   "max_public_streams": 32,
   "max_streams_per_ip": 3,
   "api_key": "owner-secret",
+  "pageTitle": "Strata Gateway",
   "discovery_interval_seconds": 10,
   "probe_timeout_seconds": 3,
   "servers": [
-    {"name": "local", "origin": "http://127.0.0.1:8081"},
+    {"name": "local", "origin": "http://127.0.0.1:8081",
+     "models": [{"id": "qwen4-iq3-s", "display_name": "Qwen4 IQ3"}]},
     {"name": "remote", "origin": "https://worker.example.ts.net",
      "api_key_env": "STRATA_REMOTE_KEY"}
   ]

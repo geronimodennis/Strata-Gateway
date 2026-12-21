@@ -58,6 +58,7 @@ from gateway.metrics import MetricsCollector
 from gateway.mock_server import MockModel, MockState
 from gateway.proxy import Proxy, new_session
 from gateway.registry import Registry
+from gateway.state import RuntimeState
 from tests.conftest import ID_SECRET, pid, start_app, start_mock
 
 AUTH = {"Authorization": "Bearer test-owner-key"}
@@ -106,15 +107,22 @@ async def harness(make_config, servers, **overrides):
     await registry.probe_all()
     metrics = MetricsCollector(cfg, registry, session)
     proxy = Proxy(cfg, registry, session)
-    private = build_private_app(cfg, registry, metrics, session, proxy)
-    public = build_public_app(cfg, registry, metrics, proxy)
+    # P1.7 follow-up: one gateway-wide runtime state shared by both
+    # listeners, public monitoring enabled so the anonymous monitoring
+    # surface is live (the disabled behaviour has its own tests).
+    runtime = RuntimeState()
+    runtime.allow_public_monitoring = True
+    private = build_private_app(cfg, registry, metrics, session, proxy,
+                                state=runtime)
+    public = build_public_app(cfg, registry, metrics, proxy, state=runtime)
     priv_runner, priv_origin = await start_app(private, handler_cancellation=True)
     pub_runner, pub_origin = await start_app(public, handler_cancellation=True)
     return Harness(priv_runner=priv_runner, priv_origin=priv_origin,
                    pub_runner=pub_runner, pub_origin=pub_origin,
                    mock_runner=mock_runner, mock_origin=mock_origin,
                    state=state, config=cfg, session=session, registry=registry,
-                   metrics=metrics, proxy=proxy, private=private, public=public)
+                   metrics=metrics, proxy=proxy, runtime=runtime,
+                   private=private, public=public)
 
 
 async def single_harness(make_config, servers, **overrides):
@@ -129,7 +137,13 @@ async def single_harness(make_config, servers, **overrides):
     await registry.probe_all()
     metrics = MetricsCollector(cfg, registry, session)
     proxy = Proxy(cfg, registry, session)
-    listeners = build_listeners(cfg, registry, metrics, proxy, session)
+    # P1.7 follow-up: public monitoring enabled through the production
+    # wiring — the shared RuntimeState instance (disabled behaviour and
+    # the toggle endpoint have their own tests).
+    runtime = RuntimeState()
+    runtime.allow_public_monitoring = True
+    listeners = build_listeners(cfg, registry, metrics, proxy, session,
+                                state=runtime)
     assert len(listeners) == 1          # no secondary listener (P1.7)
     app, host, port = listeners[0]
     runner, origin = await start_app(app, handler_cancellation=True)
@@ -137,7 +151,8 @@ async def single_harness(make_config, servers, **overrides):
                    priv_origin=origin, pub_origin=None,
                    mock_runner=mock_runner, mock_origin=mock_origin,
                    state=state, config=cfg, session=session, registry=registry,
-                   metrics=metrics, proxy=proxy, private=app, public=None)
+                   metrics=metrics, proxy=proxy, runtime=runtime,
+                   private=app, public=None)
 
 
 # ---------------------------------------------------------------------------
@@ -467,17 +482,20 @@ async def test_page_title_configured_and_hot_reloaded(make_config):
 
 
 async def test_public_overview_payload_is_opaque(make_config):
-    """P0.6 + owner directive (19 December 2026): the anonymous overview
-    carries the configured display name for presentation plus opaque labels
-    and ids — no backend model ids, addresses or keys anywhere in the
-    serialized payload."""
+    """P0.6 + owner directive (19 December 2026) + P1.13 revision and the
+    owner decision (21 December 2026): the anonymous overview carries the
+    configured server display name for presentation, the readable public model
+    ID ``{model}-{server}-{computed-id}`` advertised by default (the opaque
+    token stays the routing-key suffix), and the native model's human-readable
+    name with the worker display name appended — no addresses or keys anywhere
+    in the serialized payload. The raw backend id is not a routing key: the
+    advertised id and the opaque ``m_`` id both route."""
     h = await single_harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
     try:
         async with aiohttp.ClientSession() as s:
             async with s.get(h.priv_origin + "/public/overview") as resp:
                 assert resp.status == 200
                 text = await resp.text()
-                assert "qwen4-iq3-s" not in text         # no backend model id
                 assert h.mock_origin not in text         # no addresses
                 assert "test-owner-key" not in text      # no owner key
                 data = json.loads(text)
@@ -486,8 +504,18 @@ async def test_public_overview_payload_is_opaque(make_config):
                 assert servers[0]["name"] == "alpha"             # display name
                 assert servers[0]["server"].startswith("s_")   # opaque label
                 for model in servers[0]["models"]:
-                    assert model["id"].startswith("m_")        # opaque model id
+                    # Owner decision (21 December 2026): the readable public
+                    # ID is advertised by default; the FULL computed token
+                    # (m_ prefix stripped) stays the suffix of the routing
+                    # key, so the opaque id remains valid.
+                    assert model["id"].endswith(pid("alpha", "qwen4-iq3-s")[2:])
+                    assert model["id"].startswith("qwen4-iq3-s-alpha-")
                     assert model["id"] != "alpha--qwen4-iq3-s"
+                    # P1.13 revision: the native model name is published for
+                    # client display; the owner decision appends the worker
+                    # display name so every model-worker combination is
+                    # distinct.
+                    assert model["name"] == "qwen4-iq3-s (alpha)"
     finally:
         await h.close()
 
@@ -768,7 +796,11 @@ async def test_private_inference_responsive_under_public_load(make_config):
             async with s.get(h.priv_origin + "/v1/models", headers=AUTH) as resp:
                 assert resp.status == 200                  # private unaffected
                 data = await resp.json()
-            assert data["data"][0]["id"] == pid("alpha", "qwen4-iq3-s")
+            # Owner decision (21 December 2026): the catalog advertises the
+            # readable public ID by default; the opaque token stays the
+            # routing-key suffix (both resolve to the same route).
+            assert data["data"][0]["id"].endswith(pid("alpha", "qwen4-iq3-s")[2:])
+            assert data["data"][0]["id"].startswith("qwen4-iq3-s-alpha-")
     finally:
         await h.close()
 
@@ -1132,7 +1164,13 @@ async def test_remote_plain_http_credentials_are_accepted_end_to_end(make_config
     await registry.probe_all()
     metrics = MetricsCollector(cfg, registry, session)
     proxy = Proxy(cfg, registry, session)
-    listeners = build_listeners(cfg, registry, metrics, proxy, session)
+    # P1.7 follow-up: public monitoring enabled through the shared runtime
+    # state, so the anonymous monitoring probes below test the transport
+    # rule only (the toggle gate has its own suite).
+    runtime = RuntimeState()
+    runtime.allow_public_monitoring = True
+    listeners = build_listeners(cfg, registry, metrics, proxy, session,
+                                state=runtime)
     assert len(listeners) == 1
     app = listeners[0][0]
     runner, origin = await _start_lan_app(app, ip)

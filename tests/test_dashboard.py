@@ -22,12 +22,13 @@ import aiohttp
 import pytest
 
 from gateway.app import build_private_app, build_public_app
-from gateway.dashboard import DASHBOARD_HTML, PUBLIC_HTML
+from gateway.dashboard import DASHBOARD_HTML, DISABLED_HTML
 from gateway.ids import server_label, worker_revision
 from gateway.metrics import MetricsCollector
 from gateway.mock_server import MockModel, MockState
 from gateway.proxy import Proxy, new_session
 from gateway.registry import Registry
+from gateway.state import RuntimeState
 from tests.conftest import ID_SECRET, pid, start_app, start_mock
 
 AUTH = {"Authorization": "Bearer test-owner-key"}
@@ -93,14 +94,21 @@ async def stack(make_config, servers, **overrides):
     await registry.probe_all()
     metrics = MetricsCollector(cfg, registry, session)
     proxy = Proxy(cfg, registry, session)
-    private = build_private_app(cfg, registry, metrics, session, proxy)
-    public = build_public_app(cfg, registry, metrics, proxy)
+    # P1.7 follow-up: one gateway-wide runtime state shared by both
+    # listeners; public monitoring enabled so the anonymous surface is
+    # live (the disabled behaviour has its own tests).
+    runtime = RuntimeState()
+    runtime.allow_public_monitoring = True
+    private = build_private_app(cfg, registry, metrics, session, proxy,
+                                state=runtime)
+    public = build_public_app(cfg, registry, metrics, proxy, state=runtime)
     priv_runner, priv_origin = await start_app(private, handler_cancellation=True)
     pub_runner, pub_origin = await start_app(public, handler_cancellation=True)
     return dict(mock_runner=mock_runner, mock_origin=mock_origin, state=state,
                 cfg=cfg, session=session, registry=registry, metrics=metrics,
-                proxy=proxy, priv_runner=priv_runner, priv_origin=priv_origin,
-                pub_runner=pub_runner, pub_origin=pub_origin)
+                proxy=proxy, runtime=runtime, priv_runner=priv_runner,
+                priv_origin=priv_origin, pub_runner=pub_runner,
+                pub_origin=pub_origin)
 
 
 async def teardown(h):
@@ -156,15 +164,21 @@ async def test_public_overview_snapshot_carries_no_private_fields(make_config):
             async with s.get(h["pub_origin"] + "/public/overview") as resp:
                 text = await resp.text()
         data = json.loads(text)
-        # P0.6 opaque label and model id; the configured display name is
-        # published for presentation (owner directive, 19 December 2026);
-        # backend model ids, addresses, keys and versions never appear.
+        # P0.6 opaque label; the configured display name is published for
+        # presentation (owner directive, 19 December 2026); addresses, keys
+        # and versions never appear. P1.13 revision (21 December 2026): the
+        # native model name IS published for client display. Owner decision
+        # (21 December 2026): the readable public model ID
+        # ``{model}-{server}-{computed-id}`` is advertised by default — the
+        # opaque token stays the routing-key suffix.
         assert data["servers"][0]["server"] == server_label(ID_SECRET, "alpha")
         assert data["servers"][0]["name"] == "alpha"
         assert data["servers"][0]["health"]
-        assert data["servers"][0]["models"][0]["id"] == pid("alpha", "qwen4-iq3-s")
+        assert data["servers"][0]["models"][0]["id"].endswith(pid("alpha", "qwen4-iq3-s")[2:])
+        assert data["servers"][0]["models"][0]["id"].startswith("qwen4-iq3-s-alpha-")
+        assert data["servers"][0]["models"][0]["name"] == "qwen4-iq3-s (alpha)"
         for secret in ("test-owner-key", BACKEND_KEY, h["mock_origin"],
-                       ENGINE_VERSION, "qwen4-iq3-s"):
+                       ENGINE_VERSION):
             assert secret not in text
         assert "engine_version" not in data["servers"][0]
     finally:
@@ -172,11 +186,11 @@ async def test_public_overview_snapshot_carries_no_private_fields(make_config):
 
 
 def test_public_page_renders_server_names():
-    """Owner directive (19 December 2026): the public Fleet table shows the
-    configured server name in the Worker column, with the opaque public
-    label as a tooltip; the opaque label remains the fallback."""
-    assert "s.name ? esc(s.name) : esc(s.server)" in PUBLIC_HTML
-    assert "' title=\"' + esc(s.server) + '\"'" in PUBLIC_HTML
+    """Owner directive (19 December 2026): the public fleet shows the
+    configured server name; the opaque public label is the fallback when no
+    name is published. P1.7 follow-up: the public view IS the Monitor page,
+    so the fallback lives in the snapshot mapping."""
+    assert "s.name || s.server" in DASHBOARD_HTML
 
 
 # ---------------------------------------------------------------------------
@@ -273,13 +287,15 @@ def test_missing_and_stale_values_are_marked():
 def test_pages_reconnect_by_polling():
     """Failed polls are caught and retried by the next tick; a revoked
     session returns to the unlock page (P1.5 reconnect). M09: one shared
-    upstream sample per worker per second, so both pages poll at 1 s."""
+    upstream sample per worker per second, so both pages poll at 1 s.
+    P1.7 follow-up: one Monitor implementation — the public branch polls
+    the sanitized snapshot and never redirects."""
     assert "setInterval(tick, 1000)" in DASHBOARD_HTML
     assert ".catch(function () {" in DASHBOARD_HTML         # errors do not stop polling
     assert 'location.replace("/admin/unlock")' in DASHBOARD_HTML
-    assert "setInterval(tick, 1000)" in PUBLIC_HTML
-    assert "/public/overview" in PUBLIC_HTML
-    assert "reconnecting" in PUBLIC_HTML
+    assert "tickPublic" in DASHBOARD_HTML                   # public branch polls
+    assert "/public/overview" in DASHBOARD_HTML
+    assert "reconnecting" in DASHBOARD_HTML
 
 
 # ---------------------------------------------------------------------------
@@ -289,12 +305,16 @@ def test_pages_reconnect_by_polling():
 
 def test_page_title_slot_replaced_in_all_pages():
     """Each rendered page fills {{PAGE_TITLE}} in both the browser-tab
-    <title> and the visible <h1>; the default is 'Strata Gateway'."""
+    <title> and the visible <h1>; the default is 'Strata Gateway'.
+    P1.7 follow-up: the public view is the dashboard page in public mode,
+    and the disabled notice is its own page."""
     from gateway.app import (DEFAULT_PAGE_TITLE, _dashboard_html,
-                             _public_html, _unlock_html)
+                              _monitoring_disabled_html, _unlock_html)
     assert DEFAULT_PAGE_TITLE == "Strata Gateway"
     for html in (_dashboard_html(True), _dashboard_html(False),
-                 _public_html(True), _public_html(False), _unlock_html()):
+                 _dashboard_html(True, public_mode=True),
+                 _dashboard_html(False, public_mode=True),
+                 _monitoring_disabled_html(), _unlock_html()):
         assert "{{PAGE_TITLE}}" not in html          # slot fully replaced
         assert "<title>Strata Gateway" in html       # tab title carries it
         assert "<h1>Strata Gateway</h1>" in html     # header carries it
@@ -303,12 +323,12 @@ def test_page_title_slot_replaced_in_all_pages():
 def test_page_title_custom_and_escaped():
     """A configured title replaces the default in every page and is HTML-
     escaped so markup in the title cannot break out of the element."""
-    from gateway.app import _dashboard_html, _public_html, _unlock_html
+    from gateway.app import _dashboard_html, _unlock_html
     custom = "Dengero & <Lab>"
     dash = _dashboard_html(True, page_title=custom)
     assert "<title>Dengero &amp; &lt;Lab&gt;</title>" in dash
     assert "<h1>Dengero &amp; &lt;Lab&gt;</h1>" in dash
-    pub = _public_html(True, page_title=custom)
+    pub = _dashboard_html(True, page_title=custom, public_mode=True)
     assert ("<title>Dengero &amp; &lt;Lab&gt; "
             "&mdash; public monitoring</title>") in pub
     unlock = _unlock_html(page_title=custom)
@@ -323,11 +343,13 @@ def test_page_title_custom_and_escaped():
 @requires_node
 def test_dashboard_scripts_parse_with_node(tmp_path):
     """The exact JavaScript the browser receives must parse, in both listener
-    modes. HTTP 200 and HTML assertions alone missed the client failure."""
-    from gateway.app import _dashboard_html, _public_html
+    modes and both public-mode renderings. HTTP 200 and HTML assertions alone
+    missed the client failure."""
+    from gateway.app import _dashboard_html
     for single_port in (True, False):
         for name, html in (("dashboard", _dashboard_html(single_port)),
-                           ("public", _public_html(single_port))):
+                           ("dashboard-public",
+                            _dashboard_html(single_port, public_mode=True))):
             script_file = tmp_path / f"parse-{name}-{single_port}.js"
             script_file.write_text(_extract_script(html), encoding="utf-8")
             proc = subprocess.run([NODE, "--check", str(script_file)],
@@ -436,15 +458,24 @@ def test_dashboard_unauthorized_redirects_to_unlock(tmp_path):
 
 @requires_node
 def test_dashboard_public_page_renders_and_reconnects(tmp_path):
-    """Public monitoring keeps working: the sanitized snapshot renders, and a
-    failed poll shows 'reconnecting...' while polling continues (P1.16)."""
-    from gateway.app import _public_html
-    happy = _run_harness("public-happy", _extract_script(_public_html(True)), tmp_path)
+    """Public monitoring keeps working: the sanitized snapshot renders the
+    SAME Monitor components, the meta line carries the native uptime format,
+    and a failed poll shows 'reconnecting...' while polling continues
+    (P1.16 + P1.7 follow-up)."""
+    from gateway.app import _dashboard_html
+    happy = _run_harness("public-happy",
+                         _extract_script(_dashboard_html(True,
+                                                  public_mode=True)),
+                         tmp_path)
     assert "s_abcdefghijklmnop" in happy["servers"]
     assert "m_abcdefghijklmnop" in happy["servers"]
     assert happy["meta"].startswith("Uptime 120 s")
     assert happy["redirects"] == []                    # public page never redirects
-    fail = _run_harness("public-fail", _extract_script(_public_html(True)), tmp_path)
+    assert happy["console_errors"] == []
+    fail = _run_harness("public-fail",
+                        _extract_script(_dashboard_html(True,
+                                              public_mode=True)),
+                        tmp_path)
     assert fail["meta"] == "reconnecting..."
     assert fail["redirects"] == []
 
@@ -650,8 +681,10 @@ def test_dashboard_layout_is_bounded_and_fluid():
     instead of stretched portlets. The metric grid is auto-fit with a 280px
     mobile-safe floor (six columns at the bound); worker cards auto-fit with
     an independent maximum. No forced fixed column counts remain."""
-    from gateway.dashboard import DASHBOARD_HTML, PUBLIC_HTML
-    for html in (DASHBOARD_HTML, PUBLIC_HTML):
+    from gateway.dashboard import DASHBOARD_HTML
+    # P1.7 follow-up: the public view IS the dashboard page — one Monitor
+    # implementation, so the bounded fluid layout is asserted once.
+    for html in (DASHBOARD_HTML,):
         assert "max-width: min(100%, 1920px)" in html
         assert "margin: 0 auto" in html
         assert "clamp(12px, 2vw, 24px)" in html
@@ -1015,14 +1048,18 @@ def test_nav_state_corrupted_seed_discarded(tmp_path):
 
 @requires_node
 def test_public_page_has_no_navigation_state(tmp_path):
-    """The anonymous public page carries no navigation persistence: no
-    sessionStorage, no nav key — private dashboard state never leaks to
-    anonymous viewers."""
-    from gateway.app import _public_html
-    script = _extract_script(_public_html(True))
-    assert "sessionStorage" not in script
-    assert NAV_KEY not in script
-    assert "navSave" not in script and "resolveNavRestore" not in script
+    """The anonymous public view never persists navigation state (P1.7
+    follow-up): the unified Monitor page ships the nav machinery, but in
+    public mode nothing is written to sessionStorage — the owner's private
+    navigation state never leaks to anonymous viewers, and anonymous
+    browsing never overwrites it."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("public-happy",
+                       _extract_script(_dashboard_html(True,
+                                                       public_mode=True)),
+                       tmp_path)
+    assert out["nav"]["session_storage"] == {}      # nothing written
+    assert out["console_errors"] == []
 
 
 async def test_admin_servers_payload_carries_opaque_label(make_config):

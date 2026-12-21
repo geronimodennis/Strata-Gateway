@@ -665,7 +665,12 @@ async def run_models_list(session, target) -> tuple:
         d_data = (d.json or {}).get("data", [])
         g_data = (g.json or {}).get("data", [])
         d_entry = next((m for m in d_data if m.get("id") == target.backend_model), None)
-        g_entry = next((m for m in g_data if m.get("id") == target.public_id), None)
+        # Owner decision (21 December 2026): the catalog advertises the
+        # readable public ID by default; the opaque id stays a valid routing
+        # key, so both identifiers are accepted here.
+        g_entry = next((m for m in g_data
+                        if m.get("id") in (target.readable_id, target.public_id)),
+                       None)
         checks.append(Check("entry_found_both", d_entry is not None and g_entry is not None, ""))
         if d_entry and g_entry:
             std = {"id", "object", "created", "owned_by", "status"}
@@ -675,7 +680,8 @@ async def run_models_list(session, target) -> tuple:
                                 isinstance(g_entry.get("capabilities"), dict)
                                 and set(g_entry["capabilities"]) == {
                                     "input_modalities", "output_modalities", "vision",
-                                    "image_generation", "tool_calling", "reasoning"},
+                                    "image_generation", "tool_calling", "reasoning",
+                                    "reasoning_effort"},
                                 f"capabilities {g_entry.get('capabilities')}"))
             checks.append(Check("limits_match",
                                 d_entry.get("limit") == g_entry.get("limit"),
@@ -701,25 +707,32 @@ async def run_model_detail(session, target) -> tuple:
                     f"direct {d.status} vs gateway {g.status}, "
                     f"expected 200 on both sides")]
     if ok_status:
+        # Owner decision (21 December 2026): the catalog advertises the
+        # readable public ID; the opaque id stays valid — either is the
+        # translated identity.
         checks.append(Check("id_translated",
-                            (g.json or {}).get("id") == target.public_id, ""))
-        # P1.19: compare the shared standard fields COMPLETELY. Each side
-        # carries documented side-specific extensions — native publishes
-        # ``architecture`` (input/output modalities) and ``meta.llamaswap``;
-        # the gateway publishes ``capabilities`` (the verified superset:
-        # modalities + vision/image_generation/tool_calling/reasoning).
-        # Strip both extensions, validate every remaining key/type at every
-        # depth, then verify the gateway's capability modalities mirror the
-        # native's architecture (P1.17 contract: never inferred, worker's own
-        # report only).
-        d_std = {k: v for k, v in (d.json or {}).items()
-                 if k not in ("architecture", "id")}
+                            (g.json or {}).get("id")
+                            in (target.readable_id, target.public_id), ""))
+        # P1.13 revision: the gateway entry IS the native model object —
+        # sanitized server-side at discovery — carrying only the gateway-
+        # required overrides: ``id`` (the public ID — readable by default per
+        # the owner decision of 21 December 2026, opaque accepted), ``name``/
+        # ``display_name`` (the client display label), plus the ``capabilities``
+        # extension (P1.17). Native Strata is the source of truth: strip
+        # exactly those keys, then verify every remaining key, type AND value
+        # is identical at every depth, and that the gateway's capability
+        # modalities mirror the native's architecture (never inferred, the
+        # worker's own report only).
+        d_std = {k: v for k, v in (d.json or {}).items() if k != "id"}
         g_std = {k: v for k, v in (g.json or {}).items()
-                 if k not in ("capabilities", "id")}
-        if isinstance(d_std.get("meta"), dict):
-            d_std["meta"] = {k: v for k, v in d_std["meta"].items()
-                             if k != "llamaswap"}
+                 if k not in ("id", "name", "display_name", "capabilities")}
         checks.append(structure_check("schema_match", d_std, g_std))
+        diff = next((f"{k}: native {d_std.get(k)!r} vs gateway {g_std.get(k)!r}"
+                     for k in sorted(set(d_std) | set(g_std))
+                     if d_std.get(k) != g_std.get(k)), None)
+        checks.append(Check("native_metadata_identical", d_std == g_std,
+                            diff or "every native property, value and type "
+                            "is preserved"))
         d_arch = (d.json or {}).get("architecture") or {}
         g_caps = (g.json or {}).get("capabilities") or {}
         checks.append(Check("capability_modalities_match",
@@ -1189,6 +1202,11 @@ class Target:
     server: str
     backend_model: str
     public_id: str
+    #: Owner decision (21 December 2026): the readable public ID the catalog
+    #: advertises by default (``{model}-{server}-{computed-id}``). The opaque
+    #: ``public_id`` stays a valid routing key; catalog comparisons accept
+    #: either identifier.
+    readable_id: str
     direct: str                 # worker origin
     gateway: str                # gateway origin
     direct_headers: dict
@@ -1234,6 +1252,7 @@ async def amain(args) -> int:
                 continue
             targets.append(Target(
                 server=r.server, backend_model=r.model_id, public_id=r.public_id,
+                readable_id=r.readable_id or r.public_id,
                 direct=server.origin, gateway=gateway_origin,
                 direct_headers=({"Authorization": f"Bearer {server.api_key}"}
                                 if server.api_key else {}),
@@ -1252,7 +1271,8 @@ async def amain(args) -> int:
                 "config": args.config,
                 "gateway_origin": gateway_origin,
                 "targets": [{"server": t.server, "model": t.backend_model,
-                             "public_id": t.public_id} for t in targets],
+                             "public_id": t.public_id,
+                             "readable_id": t.readable_id} for t in targets],
                 "operations": [r.summary() for r in results],
             }
             all_checks = [c for r in results for c in r.checks]

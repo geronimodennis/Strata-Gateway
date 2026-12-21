@@ -8,10 +8,41 @@ Plan Phase 2 behaviour:
   limits; accept only valid model IDs; reject collisions defensively.
 - P1.17/P2.7: every route carries sanitized per-model capabilities — the
   worker's verified ``architecture`` modalities (vision, image generation)
-  from ``/v1/models``, plus explicit config declarations for tool calling and
-  reasoning (no HTTP signal exists). Unknown stays unknown; the catalog is
+  from ``/v1/models``, plus native ``/props`` evidence for tool calling and
+  reasoning (P2.7 follow-up, 21 December 2026): ``chat_template_caps``
+  ``supports_tool_calls`` proves tool-call rendering and
+  ``supports_preserve_reasoning`` proves reasoning-content handling, both
+  applied ONLY to the route whose model matches the worker's loaded
+  ``model_alias`` (model-matched native evidence — never from names or
+  context size). Explicit config declarations fill what native evidence
+  leaves unknown; native evidence takes precedence when present. The
+  model family's reasoning-effort vocabulary is derived from the worker's
+  own ``/props`` chat template definition (the levels its template accepts
+  — never a hardcoded per-model list) and the currently selected level
+  from the worker's shared settings; support stays true even when the
+  selected level is ``off``. Unknown stays unknown; the catalog is
   refreshed with every discovery cycle, so reloads, model switches and worker
-  restarts republish it automatically.
+  restarts republish it automatically (the snapshot IS the cache —
+  catalog reads never probe upstream).
+- P1.13 revision (21 December 2026): native Strata is the source of truth for
+  model metadata. Discovery stores each worker's OWN ``/v1/models`` entry on
+  the route — sanitized server-side (credentials, addresses, paths and other
+  infrastructure references replaced) — and the catalog publishes it with only
+  the gateway-required overrides: the stable opaque ``id`` and the client
+  display ``name`` (:func:`public_label`). The native model id stays server-
+  side on the route for upstream routing; a safe human-readable native id is
+  published in ``name`` before ``id`` is overridden.
+- Owner decision (21 December 2026): readable public model IDs
+  ``{model}-{server}-{computed-id}`` (gateway.ids.readable_model_id) are
+  computed once per publication (:meth:`Registry._merge`) from the sanitized
+  native model name and the approved server display name, followed by the
+  FULL secret-derived token (``m_`` prefix stripped). The readable ID is the
+  advertised catalog ``id``; the opaque ``m_`` token stays a valid routing
+  key and both resolve to the SAME published route (snapshot.readable). The
+  client display ``name`` (:func:`public_label`) appends the worker display
+  name — ``"model (worker)"`` — so every model-worker combination is
+  distinct. IDs are routing identifiers, never credentials; lookup is by the
+  FULL identifier only, never by parsing the readable parts.
 - Track ``starting``/``ready``/``busy``/``unloaded``/``unauthorized``/
   ``unreachable``/``incompatible`` per server. Failed routes stay visible with
   their last success time but are excluded from new traffic; a valid probe
@@ -27,6 +58,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -35,7 +67,7 @@ import aiohttp
 
 from .config import GatewayConfig, ServerConfig
 from .ids import (FALLBACK_SECRET, IdError, load_or_create_secret, public_id,
-                  server_label, worker_revision)
+                  readable_model_id, server_label, worker_revision)
 from .redact import (ErrorSanitizer, ServerDirectory, classify_infrastructure,
                      is_infrastructure_like_name, normalize_origin)
 
@@ -68,17 +100,66 @@ class Route:
     public_id: str
     server: str
     model_id: str
+    #: P1.13: the explicitly approved human-readable public label for this
+    #: route (``servers[].models[].display_name``), already resolved for
+    #: safety at publication — an infrastructure-bearing label never reaches
+    #: this field. ``None`` means no approved label exists and clients fall
+    #: back to :func:`public_label` (the native name, the safe native label
+    #: or the opaque ``public_id``). Never derived from the alias, the raw
+    #: backend id, a path or a network address (P0.6).
+    display_name: str | None = None
+    #: P1.13 revision: the worker's OWN ``/v1/models`` entry for this route —
+    #: the native Strata model object, sanitized server-side at discovery
+    #: (credentials, addresses, filesystem paths and other infrastructure
+    #: references replaced). Native Strata is the source of truth for model
+    #: metadata: the catalog publishes this object with only the gateway-
+    #: required overrides (the opaque ``id`` and the display ``name``).
+    #: ``None`` only for synthetic routes (stale alias identity) that are
+    #: never published as catalog entries.
+    native: dict | None = None
+    #: P1.13 revision: the safe human-readable label derived from the native
+    #: model id at discovery — the native ``id`` itself when it carries no
+    #: infrastructure (P0.6/P1.13), ``None`` when it does (an address-shaped
+    #: id never becomes a public label; the owner is warned server-side). The
+    #: raw id stays server-side on :attr:`model_id` for upstream routing.
+    native_label: str | None = None
     context: int | None = None
     output_limit: int | None = None
     published_at: float = 0.0
     #: P1.17/P2.7: sanitized per-model capabilities from the worker's own
-    #: ``/v1/models`` entry (verified) plus explicit config declarations
-    #: (P2.7). Keys: ``input_modalities``, ``output_modalities`` (lists or
-    #: None), ``vision``, ``image_generation`` (bool or None — verified),
-    #: ``tool_calling``, ``reasoning`` (bool or None — declared only; the
-    #: worker reports no HTTP signal for them). Unknown stays None; support
-    #: is never inferred from a model name or context size.
+    #: ``/v1/models`` entry (verified) plus native ``/props`` evidence and
+    #: explicit config declarations (P2.7). Keys: ``input_modalities``,
+    #: ``output_modalities`` (lists or None), ``vision``,
+    #: ``image_generation`` (bool or None — verified), ``tool_calling``,
+    #: ``reasoning`` (bool or None — native ``/props`` ``chat_template_caps``
+    #: when the worker reports them for THIS model; config declarations fill
+    #: what native evidence leaves unknown). Unknown stays None; support is
+    #: never inferred from a model name or context size.
     capabilities: dict = field(default_factory=dict)
+    #: P2.7 follow-up: the model family's reasoning-effort evidence from the
+    #: worker's own ``/props`` — ``{"supported": [levels] | None,
+    #: "selected": level | None}``. ``supported`` is the vocabulary the
+    #: worker's chat template itself accepts (derived from its template
+    #: definition, never a hardcoded per-model list); ``selected`` is the
+    #: worker's current shared-default level. Support stays true even when
+    #: the selected level is ``off``. ``None`` when the worker reports no
+    #: template evidence for this model (unknown stays unknown).
+    effort: dict | None = None
+    #: Owner decision (21 December 2026): the readable public model ID
+    #: ``{model}-{server}-{computed-id}`` — the sanitized native model name
+    #: and the approved server display name (both normalized, URL-safe)
+    #: followed by the FULL secret-derived token (the ``m_`` prefix
+    #: stripped). Computed once at publication (:meth:`Registry._merge`),
+    #: never per request; the opaque :attr:`public_id` stays the
+    #: backward-compatible routing key and both resolve through the
+    #: registry. ``None`` only for synthetic routes (never published).
+    readable_id: str | None = None
+    #: The approved server display name for this route's worker
+    #: (:meth:`Registry.safe_display_name`) — the same value the client
+    #: surfaces carry, resolved at publication. ``public_label`` appends it
+    #: in parentheses so every model-worker combination has a distinct
+    #: human-readable name. ``None`` only for synthetic routes.
+    server_display: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +192,12 @@ class RegistrySnapshot:
     published_at: float
     servers: tuple[ServerInfo, ...]
     routes: dict[str, Route]  # routable public IDs only
+    #: Owner decision (21 December 2026): the same routable routes keyed by
+    #: their readable IDs — the backward-compatible lookup table admission
+    #: and catalog detail resolve against. Lookup is by FULL identifier:
+    #: the readable model/server portions are never parsed or trusted on
+    #: their own.
+    readable: dict[str, Route] = field(default_factory=dict)
 
     def server(self, name: str) -> ServerInfo | None:
         for info in self.servers:
@@ -121,6 +208,57 @@ class RegistrySnapshot:
 
 class UnknownModel(KeyError):
     """No route with this public ID exists."""
+
+
+def public_label(route: Route) -> str:
+    """The client-facing human-readable label for a route (P1.13 revision).
+
+    Resolution priority — every step is already safety-resolved server-side,
+    so an infrastructure-bearing value never reaches a client:
+
+    1. the explicitly approved config label (``servers[].models[].
+       display_name``), when the owner set one;
+    2. the native model's own ``name`` — native Strata is the source of
+       truth for model metadata (sanitized at discovery);
+    3. the safe label derived from the worker's own native model id
+       (:attr:`Route.native_label`), published when the native reports no
+       ``name`` and its id carries no infrastructure;
+    4. the opaque public ID — the stable fallback (P0.6).
+
+    Owner decision (21 December 2026): the approved server display name
+    (:attr:`Route.server_display`, resolved at publication) is appended as
+    ``"label (worker)"`` so identical models served by multiple workers are
+    distinguishable; ``None`` (synthetic routes) leaves the bare label."""
+    if route.display_name:
+        label = route.display_name
+    else:
+        native = route.native or {}
+        name = native.get("name")
+        if isinstance(name, str) and name.strip():
+            label = name
+        else:
+            label = route.native_label or route.public_id
+    if route.server_display:
+        return f"{label} ({route.server_display})"
+    return label
+
+
+def _id_label(route: Route) -> str | None:
+    """The readable model component of a route's public ID (owner decision,
+    21 December 2026: "use the sanitized native model name").
+
+    Priority — the sanitized native ``name`` first, then the safe native id
+    (:attr:`Route.native_label`, already infrastructure-checked at
+    discovery), then the approved config label. ``None`` when no readable
+    component exists: the ID falls back to the bare computed token. The raw
+    backend id and the alias are never label sources (P0.6)."""
+    native = route.native or {}
+    name = native.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    if route.native_label:
+        return route.native_label
+    return route.display_name
 
 
 class ServerUnavailable(Exception):
@@ -157,8 +295,10 @@ def _capabilities_from_entry(entry: dict) -> dict:
 
     ``architecture`` carries the input/output modalities (the real workers
     report ``["text", "image"]`` inputs for vision models); vision and image
-    generation derive from them. Tool calling and reasoning have no HTTP
-    signal and stay None here — the config declaration fills them (P2.7).
+    generation derive from them. Tool calling and reasoning have no signal in
+    the ``/v1/models`` entry itself — the worker's ``/props`` evidence fills
+    them during discovery (``_native_caps_from_props`` below), and config
+    declarations fill what native evidence leaves unknown (P2.7).
     """
     architecture = entry.get("architecture")
     architecture = architecture if isinstance(architecture, dict) else {}
@@ -173,6 +313,84 @@ def _capabilities_from_entry(entry: dict) -> dict:
     return {"input_modalities": input_mods, "output_modalities": output_mods,
             "vision": vision, "image_generation": image_gen,
             "tool_calling": None, "reasoning": None}
+
+
+#: A chat template's own reasoning-effort membership check — the template
+#: source validates ``reasoning_effort`` against a literal tuple of the
+#: levels it accepts (Qwen4: ``reasoning_effort not in ('xhigh', 'high',
+#: 'low', 'off')``). Deriving the vocabulary from the template definition
+#: keeps it model-family-specific with no hardcoded model names and no
+#: template execution; anything else stays unknown (None).
+_EFFORT_MEMBERSHIP = re.compile(
+    r"reasoning_effort\s+(?:not\s+)?in\s*\(\s*"
+    r"((?:'[^']*'|\"[^\"]*\")(?:\s*,\s*(?:'[^']*'|\"[^\"]*\"))*)\s*\)")
+_EFFORT_WORD = re.compile(r"'([^']*)'|\"([^\"]*)\"")
+
+
+def _effort_levels_from_template(source: str) -> list[str] | None:
+    """The reasoning-effort levels the worker's chat template accepts.
+
+    P2.7 follow-up: parse the template's own membership check over
+    ``reasoning_effort`` — the vocabulary is the model family's, defined by
+    the template itself. Quoted words keep their order, duplicates collapse,
+    empty/unknown shapes yield None (never an empty list: unknown stays
+    unknown). The template is never executed and never published — only the
+    derived level words leave the gateway.
+    """
+    if not isinstance(source, str) or not source:
+        return None
+    match = _EFFORT_MEMBERSHIP.search(source)
+    if match is None:
+        return None
+    words: list[str] = []
+    for found in _EFFORT_WORD.finditer(match.group(1)):
+        word = (found.group(1) if found.group(1) is not None
+                else found.group(2) or "")
+        word = word.strip()
+        if word and word not in words:
+            words.append(word)
+    return words or None
+
+
+def _native_caps_from_props(props: dict) -> dict:
+    """P2.7: the tool/reasoning evidence from the worker's ``/props``.
+
+    ``chat_template_caps`` are the worker's own rendering probes:
+    ``supports_tool_calls`` proves the template renders a tool-call turn
+    (tool calling support), ``supports_preserve_reasoning`` proves the
+    template carries reasoning content (reasoning support). Only real
+    booleans count — a missing, non-boolean or malformed value stays None
+    (unknown), and the config declaration may fill it. Preservation alone
+    is the worker's own verified signal; support is never inferred from a
+    model name or an isolated template keyword.
+    """
+    caps = props.get("chat_template_caps")
+    caps = caps if isinstance(caps, dict) else {}
+
+    def flag(key: str):
+        value = caps.get(key)
+        return value if isinstance(value, bool) else None
+
+    return {"tool_calling": flag("supports_tool_calls"),
+            "reasoning": flag("supports_preserve_reasoning")}
+
+
+def _selected_effort(settings_payload) -> str | None:
+    """P2.7: the worker's currently selected reasoning-effort level.
+
+    The level comes from the worker's OWN shared client defaults (native
+    ``GET /settings`` → ``defaults.reasoning_effort``) — the value the worker
+    applies to requests that do not specify one. Only a non-empty string
+    counts; anything else stays None (unknown). The value is published
+    verbatim — never interpreted against the template vocabulary, and never
+    conflated with support: a model can support reasoning at level ``off``
+    while the selected level is ``off``."""
+    if not isinstance(settings_payload, dict):
+        return None
+    defaults = settings_payload.get("defaults")
+    defaults = defaults if isinstance(defaults, dict) else {}
+    value = defaults.get("reasoning_effort")
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 def _limits_from_model(entry: dict) -> tuple[int | None, int | None]:
@@ -245,6 +463,10 @@ class Registry:
         self._secret_values: tuple[str, ...] = ()
         #: Internal names already warned about locally (once per name).
         self._warned_names: set[str] = set()
+        #: Unsafe model labels already warned about locally (once per label,
+        #: P1.13): an infrastructure-bearing display_name falls back to the
+        #: opaque public ID and the owner is warned server-side only.
+        self._warned_labels: set[str] = set()
         self._rebuild_presentation(config)
 
     def generation(self) -> int:
@@ -297,6 +519,19 @@ class Registry:
         self._alias_generation = -1      # the alias index rebuilds on demand
         self._rebuild_presentation(config)
 
+    def _display_map(self, config: GatewayConfig) -> dict[str, str]:
+        """Safe client-facing display names for one config revision: an
+        approved logical label passes through; a name that carries
+        infrastructure itself falls back to the opaque worker label
+        (owner directive, 20 December 2026)."""
+        origin_hosts = frozenset(
+            (normalize_origin(s.origin) or ("", "", 0, ""))[1]
+            for s in config.servers)
+        return {s.name: (server_label(self._id_secret, s.name)
+                         if is_infrastructure_like_name(s.name, origin_hosts)
+                         else s.name)
+                for s in config.servers}
+
     def _rebuild_presentation(self, config: GatewayConfig) -> None:
         """Rebuild the client-facing presentation state from one config
         revision (owner directive, 20 December 2026).
@@ -313,17 +548,11 @@ class Registry:
         origin_hosts = frozenset(
             (normalize_origin(s.origin) or ("", "", 0, ""))[1]
             for s in config.servers)
-        display: dict[str, str] = {}
-        unsafe: list[str] = []
-        for server in config.servers:
-            if is_infrastructure_like_name(server.name, origin_hosts):
-                display[server.name] = server_label(self._id_secret, server.name)
-                unsafe.append(server.name)
-            else:
-                display[server.name] = server.name
-        self._display_names = display
+        unsafe = [s.name for s in config.servers
+                  if is_infrastructure_like_name(s.name, origin_hosts)]
+        self._display_names = self._display_map(config)
         self._redact_dir = ServerDirectory(
-            (server.name, server.origin, display[server.name])
+            (server.name, server.origin, self._display_names[server.name])
             for server in config.servers)
         secrets = {config.api_key} if config.api_key else set()
         secrets.update(server.api_key for server in config.servers
@@ -337,7 +566,7 @@ class Registry:
                 log.warning("server name %r carries an upstream address; "
                             "clients see the opaque label %s — rename it to a "
                             "logical label to show a readable name",
-                            name, display[name])
+                            name, self._display_names[name])
 
     def safe_display_name(self, name: str) -> str:
         """The client-facing display name for a configured worker.
@@ -442,7 +671,7 @@ class Registry:
                                         last_probe=time.monotonic()))
             else:
                 infos.append(result)
-        snapshot = self._merge(infos)
+        snapshot = self._merge(infos, config)
         async with self._lock:
             if generation != self._generation:
                 # A newer configuration replaced this one while probing; the
@@ -453,11 +682,19 @@ class Registry:
             self._publish(snapshot, config, generation)
         return snapshot
 
-    def _merge(self, probed: list[ServerInfo]) -> RegistrySnapshot:
+    def _merge(self, probed: list[ServerInfo],
+               config: GatewayConfig) -> RegistrySnapshot:
         """Combine probe results with previous knowledge.
 
         A server whose probe failed keeps its previous routes and last success
         time (visible, excluded from routing). A valid probe replaces routes.
+
+        Owner decision (21 December 2026): readable public model IDs are
+        computed HERE, once per publication — never per client request. The
+        computed suffix is the unchanged secret-derived token
+        (:func:`ids.readable_model_id`); the readable components come from
+        the route's own sanitized labels and the approved server display
+        names of ``config`` — the same revision the snapshot belongs to.
         """
         previous = {info.name: info for info in self._snapshot.servers}
         merged: list[ServerInfo] = []
@@ -488,7 +725,28 @@ class Registry:
                     # discovery-proven catalog.
                     info = ServerInfo(**{**info.__dict__, "consecutive_failures": 1})
             merged.append(info)
+        # Compute the readable IDs and resolved display names for every
+        # merged route before publication (owner decision, 21 December
+        # 2026). Deterministic: the same (server, model, labels, display
+        # names) always yield the same IDs, so routes retained after a failed
+        # probe are unchanged and a rename republishes cleanly.
+        display = self._display_map(config)
+        for i, info in enumerate(merged):
+            if not info.routes:
+                continue
+            updated: list[Route] = []
+            for route in info.routes:
+                shown = (display.get(route.server)
+                         or server_label(self._id_secret, route.server))
+                updated.append(replace(route,
+                                       readable_id=readable_model_id(
+                                           self._id_secret, route.server,
+                                           route.model_id, _id_label(route),
+                                           shown),
+                                       server_display=shown))
+            merged[i] = replace(info, routes=tuple(updated))
         routes: dict[str, Route] = {}
+        readable: dict[str, Route] = {}
         for info in merged:
             if info.state not in ROUTABLE_STATES:
                 continue
@@ -501,7 +759,32 @@ class Registry:
                               (existing.server, existing.model_id), (route.server, route.model_id))
                     continue
                 routes[route.public_id] = route
-        return RegistrySnapshot(published_at=time.time(), servers=tuple(merged), routes=routes)
+                readable[route.readable_id] = route
+        return RegistrySnapshot(published_at=time.time(), servers=tuple(merged),
+                                routes=routes, readable=readable)
+
+    async def _fetch_json(self, session: aiohttp.ClientSession, url: str,
+                          headers: dict, timeout) -> dict | None:
+        """Fetch one optional discovery endpoint: a JSON object or None.
+
+        P2.7: ``/props`` and ``/settings`` refine the catalog but never gate
+        it — discovery already proved reachability, authorization and the
+        model list via ``/v1/models``. Any non-200, non-JSON, non-object or
+        transport failure yields None, and the evidence stays unknown.
+        """
+        try:
+            async with session.get(url, headers=headers, timeout=timeout,
+                                   allow_redirects=False) as resp:
+                if resp.status != 200:
+                    return None
+                try:
+                    payload = await resp.json(content_type=None)
+                except ValueError:
+                    return None
+                return payload if isinstance(payload, dict) else None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            log.debug("optional probe %s failed: %r", url, exc)
+            return None
 
     async def _probe_server(self, server: ServerConfig) -> ServerInfo:
         session = await self._session_or_new()
@@ -540,8 +823,28 @@ class Registry:
                               state=ServerState.INCOMPATIBLE, last_probe=now,
                               last_error="response has no data list")
 
+        # P2.7 follow-up: optional per-worker evidence, fetched concurrently
+        # with the same credentials and deadline. /props carries the loaded
+        # model's own chat-template capability probes and template definition;
+        # /settings carries the worker's shared client defaults (the selected
+        # reasoning-effort level). Failures leave the evidence unknown — the
+        # discovery-proven catalog stands on its own.
+        props_payload, settings_payload = await asyncio.gather(
+            self._fetch_json(session, server.origin + "/props", headers, timeout),
+            self._fetch_json(session, server.origin + "/settings", headers, timeout),
+        )
+
         routes: list[Route] = []
         seen_ids: set[str] = set()
+        # P1.13 revision: native Strata is the source of truth for model
+        # metadata. Each entry is stored on its route as a sanitized copy —
+        # credentials, addresses, filesystem paths and other infrastructure
+        # references are replaced server-side — and the catalog publishes it
+        # with only the gateway-required overrides (the opaque id and the
+        # display name; see registry.public_label).
+        sanitizer = self.error_sanitizer()
+        origin = normalize_origin(server.origin)
+        origin_hosts = frozenset([origin[1]]) if origin else frozenset()
         for entry in data:
             if not isinstance(entry, dict):
                 continue
@@ -558,34 +861,119 @@ class Registry:
                 continue
             seen_ids.add(pid)
             context, output = _limits_from_model(entry)
+            native = sanitizer.obj(entry, server.name)
+            # A safe human-readable native id becomes the client display
+            # label (requirement: retain its safe value in ``name`` before
+            # ``id`` is overridden). An infrastructure-bearing id never
+            # becomes a public label — the opaque ID stands in and the owner
+            # is warned locally, once per id. The raw id stays server-side on
+            # the route for upstream routing.
+            native_label = (model_id
+                            if not is_infrastructure_like_name(model_id, origin_hosts)
+                            else None)
+            if native_label is None and model_id not in self._warned_labels:
+                self._warned_labels.add(model_id)
+                log.warning("model id %r on server %r carries an upstream "
+                            "address; clients see the opaque public ID as its "
+                            "name — the native id is not published as a label",
+                            model_id, server.name)
             routes.append(Route(public_id=pid, server=server.name, model_id=model_id,
                                 context=context, output_limit=output,
                                 published_at=time.time(),
-                                capabilities=_capabilities_from_entry(entry)))
+                                capabilities=_capabilities_from_entry(entry),
+                                native=native, native_label=native_label))
 
         # Config-level policy: an entry with enabled=false persists an exclusion
         # across rediscovery (the model stays off the published world until it
-        # is re-enabled). Entries with enabled=true carry alias/monitor policy;
-        # a declared model the backend does not serve simply has no route yet.
+        # is re-enabled). Entries with enabled=true carry alias/monitor policy
+        # and the P1.13 approved public label; a declared model the backend does
+        # not serve simply has no route yet.
         if server.models is not None:
             disabled = {m.id for m in server.models if not m.enabled}
             if disabled:
                 routes = [r for r in routes if r.model_id not in disabled]
 
-        # P2.7: apply the server's explicit capability declarations. These fill
-        # only what the worker does not report (tool calling, reasoning);
-        # verified fields are never overwritten. An absent declaration keeps
-        # them unknown — never guessed from names or context size.
+            # P1.13: attach the explicitly approved human-readable labels. A
+            # label that carries infrastructure itself never becomes a public
+            # label — it falls back to the opaque ID and the owner is warned
+            # locally, once per label (server-side only). Labels are display
+            # values, not routing keys: duplicates across servers are allowed,
+            # and the alias and the raw backend id are never label sources.
+            labels = {m.id: m.display_name for m in server.models
+                      if m.enabled and m.display_name}
+            if labels:
+                origin = normalize_origin(server.origin)
+                origin_hosts = frozenset([origin[1]]) if origin else frozenset()
+                labelled: list[Route] = []
+                for r in routes:
+                    label = labels.get(r.model_id)
+                    if label is not None:
+                        if is_infrastructure_like_name(label, origin_hosts):
+                            if label not in self._warned_labels:
+                                self._warned_labels.add(label)
+                                log.warning(
+                                    "display_name %r on server %r carries an "
+                                    "upstream address; clients see the opaque "
+                                    "public ID — choose a logical label to show "
+                                    "a readable name", label, server.name)
+                        else:
+                            r = replace(r, display_name=label)
+                    labelled.append(r)
+                routes = labelled
+
+        # P2.7 follow-up: native /props evidence, applied ONLY to the route
+        # whose model matches the worker's loaded ``model_alias`` — the worker
+        # reports on the model it actually loaded, never on the others. The
+        # chat-template capability probes prove tool-call rendering and
+        # reasoning-content handling; the template definition (parsed, never
+        # executed, never published) yields the model family's reasoning-effort
+        # vocabulary; the selected level comes from the worker's shared
+        # settings. Any missing, malformed or mismatched evidence stays
+        # unknown (None) — never guessed from names or context size, and the
+        # template source itself never leaves the gateway.
+        props = props_payload or {}
+        native_caps = _native_caps_from_props(props)
+        alias = props.get("model_alias")
+        alias = alias.strip() if isinstance(alias, str) and alias.strip() else None
+        levels = _effort_levels_from_template(props.get("chat_template"))
+        selected = _selected_effort(settings_payload)
+        if alias is not None or any(v is not None for v in native_caps.values()) \
+                or levels is not None or selected is not None:
+            evidenced: list[Route] = []
+            for r in routes:
+                if alias is None or r.model_id != alias:
+                    evidenced.append(r)
+                    continue
+                caps = dict(r.capabilities)
+                for key, value in native_caps.items():
+                    if value is not None:
+                        caps[key] = value
+                effort = ({"supported": levels, "selected": selected}
+                          if levels is not None or selected is not None else None)
+                evidenced.append(replace(r, capabilities=caps, effort=effort))
+            routes = evidenced
+
+        # P2.7: the server's explicit capability declarations fill ONLY what
+        # the worker's native evidence left unknown (None). Verified native
+        # evidence — including an explicit False from the worker's own probe —
+        # takes precedence and is never overwritten. An absent declaration
+        # keeps unknowns unknown — never guessed from names or context size.
         declared = server.capabilities or {}
         if declared:
-            routes = [
-                replace(r, capabilities={
-                    **r.capabilities,
-                    **({"tool_calling": declared["tools"]} if "tools" in declared else {}),
-                    **({"reasoning": declared["reasoning"]} if "reasoning" in declared else {}),
-                })
-                for r in routes
-            ]
+            fills = {}
+            if "tools" in declared:
+                fills["tool_calling"] = declared["tools"]
+            if "reasoning" in declared:
+                fills["reasoning"] = declared["reasoning"]
+            if fills:
+                routes = [
+                    replace(r, capabilities={
+                        **r.capabilities,
+                        **{k: v for k, v in fills.items()
+                           if r.capabilities.get(k) is None},
+                    })
+                    for r in routes
+                ]
 
         if not routes:
             return ServerInfo(name=server.name, origin=server.origin,
@@ -682,11 +1070,18 @@ class Registry:
         """
         async with self._lock:
             route = self._snapshot.routes.get(public)
+            if route is None:
+                # Owner decision (21 December 2026): the readable public ID
+                # ``{model}-{server}-{token}`` resolves identically to the
+                # opaque one — the SAME route object, one catalog entry.
+                route = self._snapshot.readable.get(public)
             info = None
             if route is None:
                 # Known but not routable (failed probe): still report 503, not 404.
                 for candidate in self._snapshot.servers:
-                    match = next((r for r in candidate.routes if r.public_id == public), None)
+                    match = next((r for r in candidate.routes
+                                  if r.public_id == public
+                                  or r.readable_id == public), None)
                     if match is not None:
                         route, info = match, candidate
                         break
@@ -770,7 +1165,8 @@ class Registry:
 
     def route_server(self, snapshot: RegistrySnapshot, public: str) -> str | None:
         for info in snapshot.servers:
-            if any(r.public_id == public for r in info.routes):
+            if any(r.public_id == public or r.readable_id == public
+                   for r in info.routes):
                 return info.name
         return None
 
@@ -795,7 +1191,8 @@ class Registry:
             if generation != self._generation:
                 return                      # replaced while refreshing
             snapshot = self._merge([info] + [i for i in self._snapshot.servers
-                                             if i.name != server_name])
+                                             if i.name != server_name],
+                                   self._config)
             self._snapshot = snapshot
 
     # -- helpers ----------------------------------------------------------
@@ -820,12 +1217,19 @@ class Registry:
         return self._by_name.get(name)
 
     def catalog_route(self, public_or_alias: str) -> Route | None:
-        """Resolve a public ID or a config alias to its published route
-        (P1.17 catalog lookups: GET /v1/models/{id}). The snapshot is
-        immutable, so no lock hold is needed; an alias resolves through the
-        same pinning admit() uses — a pinned model that is not currently
-        served has no route and stays absent."""
+        """Resolve a public ID (opaque or readable), or a config alias, to its
+        published route (P1.17 catalog lookups: GET /v1/models/{id}). The
+        snapshot is immutable, so no lock hold is needed; an alias resolves
+        through the same pinning admit() uses — a pinned model that is not
+        currently served has no route and stays absent.
+
+        Owner decision (21 December 2026): the readable public ID resolves to
+        the SAME published route as the opaque one — detail lookups are
+        identical whichever identifier the client presents."""
         route = self._snapshot.routes.get(public_or_alias)
+        if route is not None:
+            return route
+        route = self._snapshot.readable.get(public_or_alias)
         if route is not None:
             return route
         pinned = self._alias_targets().get(public_or_alias)

@@ -26,6 +26,7 @@ from gateway.proxy import Proxy, new_session
 from gateway.redact import mask_infrastructure, mask_infrastructure_obj
 from gateway.registry import Registry
 from gateway.reload import ConfigReloader
+from gateway.state import RuntimeState
 from tests.conftest import ID_SECRET, pid, start_app, start_mock
 
 AUTH = {"Authorization": "Bearer test-owner-key"}
@@ -59,8 +60,13 @@ async def stack(make_config, servers, **overrides):
     await registry.probe_all()
     metrics = MetricsCollector(cfg, registry, session)
     proxy = Proxy(cfg, registry, session)
-    private = build_private_app(cfg, registry, metrics, session, proxy)
-    public = build_public_app(cfg, registry, metrics, proxy)
+    # P1.7 follow-up: one gateway-wide runtime state shared by both
+    # listeners; public monitoring enabled so the anonymous surface is live.
+    runtime = RuntimeState()
+    runtime.allow_public_monitoring = True
+    private = build_private_app(cfg, registry, metrics, session, proxy,
+                                state=runtime)
+    public = build_public_app(cfg, registry, metrics, proxy, state=runtime)
     priv_runner, priv_origin = await start_app(private, handler_cancellation=True)
     pub_runner, pub_origin = await start_app(public, handler_cancellation=True)
     return dict(mock_runner=mock_runner, mock_origin=mock_origin, state=state,
@@ -249,7 +255,12 @@ async def test_single_port_surfaces_have_no_infrastructure(make_config):
     await registry.probe_all()
     metrics = MetricsCollector(cfg, registry, session)
     proxy = Proxy(cfg, registry, session)
-    app = build_single_port_app(cfg, registry, metrics, session, proxy)
+    # P1.7 follow-up: public monitoring enabled so the anonymous monitoring
+    # surface is live (the disabled behaviour has its own tests).
+    runtime = RuntimeState()
+    runtime.allow_public_monitoring = True
+    app = build_single_port_app(cfg, registry, metrics, session, proxy,
+                                state=runtime)
     runner, origin = await start_app(app, handler_cancellation=True)
     port = mock_origin.rsplit(":", 1)[-1]
     forbidden = (mock_origin, "127.0.0.1", f":{port}", BACKEND_KEY_VALUE)
@@ -350,9 +361,14 @@ async def test_unreachable_worker_last_error_is_masked(make_config, dead_origin)
                 status = await resp.json()
         row = body["servers"][0]
         assert row["last_error"]                     # the diagnostic survives
-        # Server-aware (owner directive): the reference names the configured
-        # worker, so the raw address is replaced with its logical name.
-        assert "alpha" in row["last_error"]
+        # Server-aware (owner directive): when the raw exception carries the
+        # address, the sanitized diagnostic names the configured worker
+        # instead. A machine whose IPv6 route blackholes instead of failing
+        # yields a bare ``TimeoutError()`` — no reference, nothing to
+        # replace — so the name substitution is asserted unless the
+        # diagnostic is that timeout form.
+        if row["last_error"] != "TimeoutError()":
+            assert "alpha" in row["last_error"]
         sweep(body, (dead_origin, "worker.internal", "fd00:5::2"))
         sweep(status, (dead_origin, "worker.internal", "fd00:5::2"))
         # The port never survives either — checked on the sanitized field
@@ -672,10 +688,10 @@ def test_dashboard_html_has_no_infrastructure():
     """The embedded dashboard/public/unlock pages never embed an address,
     port or credential; the nav persistence code keys on the opaque revision
     token only (P1.5) and never writes the raw origin."""
-    from gateway.app import _dashboard_html, _public_html, _unlock_html
+    from gateway.app import _dashboard_html, _unlock_html
 
     dash = _dashboard_html(True)
-    pub = _public_html(True)
+    pub = _dashboard_html(True, public_mode=True)
     unlock = _unlock_html()
 
     for html in (dash, pub, unlock):

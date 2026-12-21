@@ -233,6 +233,16 @@ def _alias_validator(text):
     return text
 
 
+def _display_name_validator(text):
+    """P1.13: an explicitly approved human-readable public label. Any
+    non-empty string is accepted (it is a display value, not a routing key);
+    the registry enforces infrastructure-safety at publication."""
+    text = text.strip()
+    if not text:
+        raise ValueError("display name must not be empty")
+    return text
+
+
 def _env_name_validator(text):
     if not _ENV_NAME.match(text):
         raise ValueError(f"not a valid variable name: {text!r}")
@@ -568,7 +578,9 @@ def _print_summary(console, document, generated_key=False) -> None:
                      f"  backend key: {key}")
         for model in server.get("models", []):
             alias = f"  alias {model['alias']}" if model.get("alias") else ""
-            console.note(f"    model {model.get('id')}{alias}"
+            display = (f"  display {model['display_name']}"
+                       if model.get("display_name") else "")
+            console.note(f"    model {model.get('id')}{alias}{display}"
                          f"  enabled={model.get('enabled', True)}"
                          f"  monitor={model.get('monitor', True)}")
 
@@ -728,6 +740,11 @@ def run_add_model(console: Console, path, data: dict, expected_raw) -> tuple:
                                 default=None, validate=_alias_validator)
         if alias:
             model["alias"] = alias
+        display_name = console.ask(f"Display name for {model_id} (optional)",
+                                   default=None,
+                                   validate=_display_name_validator)
+        if display_name:
+            model["display_name"] = display_name
         new_entries.append(model)
 
     if len(new_entries) == 1:
@@ -812,19 +829,27 @@ def run_edit_model(console: Console, path, data: dict, expected_raw) -> tuple:
         mid = console.ask("Model id to pin", required=True)
         alias = console.ask("Alias (optional)", default=None,
                             validate=_alias_validator)
+        display_name = console.ask("Display name (optional)", default=None,
+                                   validate=_display_name_validator)
         updates = {"id": mid,
                    "enabled": console.confirm("Enabled?", default=True),
                    "monitor": console.confirm("Monitor?", default=True)}
         if alias:
             updates["alias"] = alias
+        if display_name:
+            updates["display_name"] = display_name
         target_id = mid
         created = True
     else:
         console.note(f"Current: alias={model.get('alias') or '(none)'}  "
                      f"enabled={model.get('enabled', True)}  "
-                     f"monitor={model.get('monitor', True)}")
+                     f"monitor={model.get('monitor', True)}  "
+                     f"display={model.get('display_name') or '(none)'}")
         alias = console.ask("Alias (Enter keeps current)", default=None,
                             validate=_alias_validator)
+        display_name = console.ask(
+            "Display name (Enter keeps current, type - to clear)",
+            default=None)
         updates = {"enabled": console.confirm(
                        "Enabled? (Enter keeps current)",
                        default=bool(model.get("enabled", True))),
@@ -833,6 +858,14 @@ def run_edit_model(console: Console, path, data: dict, expected_raw) -> tuple:
                        default=bool(model.get("monitor", True)))}
         if alias:
             updates["alias"] = alias
+        if display_name is not None:
+            display_name = display_name.strip()
+            if display_name == "-":
+                updates["display_name"] = None      # explicit clear
+            elif display_name:
+                updates["display_name"] = display_name
+            else:
+                console.note("  empty display name keeps the current one")
         target_id = model["id"]
         created = False
 
@@ -978,6 +1011,11 @@ def _build_rows(data, servers_payload, metrics_payload, secret):
                 "enabled": bool(model.get("enabled", True)),
                 "monitor": bool(model.get("monitor", True)),
                 "public_id": public_id(secret, name, model.get("id", "")),
+                # Owner decision (21 December 2026): the readable public ID
+                # from live discovery metadata when the gateway is running;
+                # None offline (the readable components come from native
+                # metadata, which only a live worker reports).
+                "readable_id": None,
                 "state": "unknown",
                 "context": None,
                 "output_limit": None,
@@ -991,6 +1029,7 @@ def _build_rows(data, servers_payload, metrics_payload, secret):
                     if route.get("model_id") == row["model_id"]:
                         row["context"] = route.get("context")
                         row["output_limit"] = route.get("output_limit")
+                        row["readable_id"] = route.get("readable_id")
             row["telemetry"] = _telemetry_for(metrics_by_name, name)
             rows.append(row)
         if not entries:
@@ -1001,6 +1040,7 @@ def _build_rows(data, servers_payload, metrics_payload, secret):
                 "enabled": True,
                 "monitor": True,
                 "public_id": None,
+                "readable_id": None,
                 "state": "unknown",
                 "context": None,
                 "output_limit": None,
@@ -1020,6 +1060,7 @@ def _build_rows(data, servers_payload, metrics_payload, secret):
                     "enabled": True,
                     "monitor": True,
                     "public_id": public_id(secret, name, route.get("model_id", "")),
+                    "readable_id": route.get("readable_id"),
                     "state": (info or {}).get("state", "unknown"),
                     "context": route.get("context"),
                     "output_limit": route.get("output_limit"),
@@ -1088,8 +1129,18 @@ def run_list(console: Console, path, verbose=False, as_json=False) -> int:
             continue
         flags = ("enabled" if row["enabled"] else "excluded") + ", " + \
                 ("monitored" if row["monitor"] else "unmonitored")
+        # Owner decision (21 December 2026): the readable public ID is the
+        # advertised identifier; the opaque token stays the backward-
+        # compatible routing key and is shown alongside it. Offline rows
+        # carry only the opaque public ID (readable components come from
+        # live native metadata).
+        if row.get("readable_id"):
+            ident = (f"id: {row['readable_id']}  "
+                     f"(opaque: {row['public_id']})")
+        else:
+            ident = f"public id: {row['public_id']}"
         console.note(f"  {row['server']} / {row['model_id']}  [{flags}]  "
-                     f"public id: {row['public_id']}  state: {row['state']}")
+                     f"{ident}  state: {row['state']}")
         if verbose:
             console.note(f"    origin: {row['origin']}")
             if row["context"] is not None:
