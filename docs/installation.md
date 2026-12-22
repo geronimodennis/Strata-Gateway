@@ -24,7 +24,84 @@ no GPU stack, no model weights inside the gateway.
 
 ## 2. Install
 
-From a clone of this repository:
+Two supported methods. The published PyPI package
+([pypi.org/project/strata-gateway](https://pypi.org/project/strata-gateway/)) is the
+recommended method for regular users; the GitHub source is for developers, contributors and
+users testing unreleased changes.
+
+### 2.1 Install from PyPI (recommended)
+
+Requires Python 3.12 or newer — check with `python --version`. `pip` resolves the single
+runtime dependency (`aiohttp`) automatically; nothing else needs installing: no Git, no
+source checkout, no development dependencies, no LiteLLM, Redis or database.
+
+**Windows — PowerShell**
+
+```powershell
+mkdir Strata-Gateway
+cd Strata-Gateway
+
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+
+python -m pip install strata-gateway
+
+strata-gateway
+```
+
+**Windows — Command Prompt**
+
+```bat
+mkdir Strata-Gateway
+cd Strata-Gateway
+
+python -m venv .venv
+.venv\Scripts\activate.bat
+
+python -m pip install strata-gateway
+
+strata-gateway
+```
+
+**Linux and macOS**
+
+```bash
+mkdir -p ~/Strata-Gateway
+cd ~/Strata-Gateway
+
+python3 -m venv .venv
+source .venv/bin/activate
+
+python -m pip install strata-gateway
+
+strata-gateway
+```
+
+A dedicated working directory with its own virtual environment is recommended: it keeps
+the package, `gateway.json` and any `api_key_env` variables out of the system Python and
+out of other projects, and it gives the gateway a stable working directory (see the
+configuration lookup below). If PowerShell refuses to run the activation script under its
+execution policy, do not weaken a security setting — invoke the virtual environment's
+executables directly instead:
+
+```powershell
+.\.venv\Scripts\strata-gateway.exe
+.\.venv\Scripts\python.exe -m gateway
+```
+
+(Linux/macOS equivalents: `./.venv/bin/strata-gateway`, `./.venv/bin/python -m gateway`.)
+
+Verify the installation:
+
+```powershell
+python -m pip show strata-gateway
+strata-gateway --help
+python -m gateway --help
+```
+
+### 2.2 Install from GitHub (source)
+
+For developers, contributors and source modifications:
 
 ```powershell
 git clone https://github.com/geronimodennis/Strata-Gateway.git
@@ -45,13 +122,8 @@ pip install .
 ```
 
 `pip install .` installs the `strata-gateway` console script (equivalently:
-`uv venv --python 3.12 .venv; uv pip install .`). Verify:
-
-```powershell
-strata-gateway --help
-```
-
-Running from source without installing also works:
+`uv venv --python 3.12 .venv; uv pip install .`). Running from source without installing
+also works:
 
 ```powershell
 .venv\Scripts\python.exe -m gateway --help
@@ -93,6 +165,16 @@ never committed:
 Copy-Item gateway.json.example gateway.json
 notepad gateway.json
 ```
+
+**Where the configuration is looked up.** From a source checkout the default resolves
+against the repository root regardless of the working directory. An installed PyPI package
+has no project root, so the default is `gateway.json` in the **current working directory** —
+run the gateway from the directory that holds your configuration, or pass `--config` with a
+relative or absolute path. Keep configuration files in your own working directory; the
+installed package under `site-packages` is never written.
+
+The sample ships with the source checkout (`gateway.json.example`); PyPI users can copy it
+from the repository or let the first-run wizard create the configuration (section 4).
 
 Key fields:
 
@@ -160,12 +242,22 @@ IDs change); keep it beside the config to preserve them.
 ## 4. Run
 
 ```powershell
+strata-gateway                              # gateway.json in the working directory
 strata-gateway --config gateway.json
 # or
 python -m gateway --config gateway.json
+# absolute paths (including spaces) are honoured unchanged:
+strata-gateway --config "C:\Strata-Gateway\gateway.json"        # Windows
+strata-gateway --config "$HOME/Strata-Gateway/gateway.json"     # Linux / macOS
 # more logging while diagnosing:
 strata-gateway --config gateway.json --log-level DEBUG
 ```
+
+`python -m gateway` is the same program as the `strata-gateway` console script and works
+identically with the installed PyPI package. To start the gateway again after closing the
+terminal or restarting the computer, re-activate the existing virtual environment — no
+reinstall is needed — and run `strata-gateway` from the configuration directory (or pass
+`--config` with an absolute path).
 
 **First run.** With no `gateway.json`, an interactive run opens the setup wizard:
 listen address and ONE gateway port (defaults `127.0.0.1`, `8080` — single-port mode;
@@ -243,7 +335,36 @@ proxy); a direct client's self-asserted chain decides nothing. Private responses
 `Cache-Control: no-store`.
 
 OpenCode: point an `@ai-sdk/openai-compatible` provider at the gateway, e.g. base URL
-`http://127.0.0.1:8080/v1` with the owner key as the API key.
+`http://127.0.0.1:8080/v1` with the owner key as the API key. Use a model ID exactly as the
+gateway advertises it (readable IDs and opaque `m_` tokens both route); IDs are routing
+identifiers, never credentials.
+
+**Client examples** (no extra packages needed):
+
+```bash
+# model discovery
+curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer <owner-key>"
+
+# chat completion (streaming supported)
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer <owner-key>" -H "Content-Type: application/json" \
+  -d '{"model": "<model-id>", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+```python
+import json
+import urllib.request
+
+request = urllib.request.Request(
+    "http://127.0.0.1:8080/v1/chat/completions",
+    data=json.dumps({"model": "<model-id>",
+                     "messages": [{"role": "user", "content": "Hello"}]}).encode(),
+    headers={"Authorization": "Bearer <owner-key>",
+             "Content-Type": "application/json"},
+)
+answer = json.load(urllib.request.urlopen(request, timeout=120))
+print(answer["choices"][0]["message"]["content"])
+```
 
 For remote access, put the listener behind Tailscale Serve (keep it off Funnel); keep
 loopback as the default bind. (Phase 5 of the plan — mapping setup and host checks.)
@@ -280,7 +401,24 @@ and column — never on the public listener. The gateway never writes the config
 **Key rotation.** Edit `api_key` in `gateway.json`; it applies live. Stop/edit/restart remains
 the conservative procedure. Old keys and sessions fail immediately after the swap.
 
-**Updates.** `git pull`, then reinstall into the same virtualenv:
+**Updates (PyPI installation).** Upgrade into the same virtual environment:
+
+```powershell
+python -m pip install --upgrade strata-gateway
+python -m pip show strata-gateway
+python -m pip index versions strata-gateway     # available published versions
+python -m pip install strata-gateway==0.2.2     # any specific published version
+```
+
+Recommended procedure: (1) stop the running gateway; (2) activate the existing virtual
+environment; (3) back up `gateway.json`, `gateway.json.id-secret` and
+`gateway.state.json`; (4) upgrade the package; (5) verify the installed version;
+(6) restart the gateway with the existing configuration; (7) verify model discovery
+(`GET /v1/models`) and the dashboard. Upgrading the package never reinstalls or restarts the
+independently running Strata workers. Stopping the gateway can interrupt active proxied
+requests, so schedule upgrades accordingly.
+
+**Updates (source installation).** `git pull`, then reinstall into the same virtualenv:
 
 ```powershell
 .venv\Scripts\activate
@@ -289,7 +427,31 @@ pip install .
 
 Restart the gateway (Ctrl+C, then start again). Loaded Strata models are untouched.
 
+### Configuration and runtime files
+
+| File | Created by | Contents | Owner-managed? | Back up? | Public? |
+| --- | --- | --- | --- | --- | --- |
+| `gateway.json` (in the working directory for PyPI installs; repository root for source checkouts) | You (or the first-run wizard) | Listener, owner key, server list, per-model policy, `pageTitle` | Yes — the only write path is editing it (the gateway never writes it back) | Yes | Never share: holds the owner key and server origins |
+| `gateway.state.json` (beside the config) | The gateway | The gateway-wide **Allow public monitoring** preference; fails closed when missing/invalid | No — written only through the dashboard toggle (`POST /admin/state`) | Optional (a lost file disables public monitoring until re-enabled) | Not sensitive, but private |
+| `gateway.json.id-secret` (beside the config) | The gateway, on first use | Dedicated local secret behind every public model ID and `s_` label | No | Yes — deleting it regenerates it and public model IDs change | Never share |
+| `gateway.json.lock` (beside the config) | Management CLI writes | Transient write lock serializing config edits | No | No (transient) | No |
+| `%ProgramData%\Strata-Gateway\gateway.lock` (Windows) / `/tmp/strata-gateway.lock` (POSIX) | The running server instance | Machine-wide single-instance lock; released by the OS on crash or Ctrl+C | No | No (transient) | No |
+
+The installed package (`site-packages`) and user configuration are maintained separately:
+upgrading, uninstalling and reinstalling never touch the configuration, the identifier
+secret or the runtime state file.
+
 ## 7. Verify an installation
+
+Package-level verification (both installation methods):
+
+```powershell
+python -m pip show strata-gateway     # installed version + dependency list
+strata-gateway --help
+python -m gateway --help
+```
+
+Then the live checks (single-port mode):
 
 ```powershell
 # the single listener answers (single-port mode)
@@ -331,11 +493,33 @@ Full test suite (developers):
 | `401` despite a valid session cookie | An invalid explicit `Authorization` header is never downgraded — remove the header or correct the key. |
 | Models missing from `/v1/models` | Check `GET /admin/servers` for per-server state (`unreachable`, `unauthorized`, `incompatible`, `unloaded`) and `last_error`. Backends that ignore the requested model name are fine — the gateway resolves public IDs (readable IDs or opaque `m_` tokens) itself. |
 | Reload did not take effect | Check whether the changed fields are listener fields (Restart required) or whether the file was rejected (problems on the terminal and `GET /admin/config`; last known good stays active). |
+| `python -m pip install` reports the project requires Python >= 3.12 | An older interpreter is active. Check `python --version` (or `py -0p` on Windows) and install into a 3.12+ environment — ideally a fresh virtualenv. |
+| `python` or `pip` command not found | Use `python3`/`pip3` (Linux/macOS) or the `py` launcher (`py -3.12`) on Windows; or fix PATH. Always install with `python -m pip …` so the package lands in the interpreter you checked. |
+| `strata-gateway` not recognized after a successful install | The virtual environment is not activated, or its `Scripts`/`bin` directory is missing from PATH. Activate it, or invoke `.\.venv\Scripts\strata-gateway.exe` (Windows) / `./.venv/bin/strata-gateway` (POSIX) directly. |
+| PowerShell refuses `Activate.ps1` (execution policy) | Do not weaken a security setting: run `.\.venv\Scripts\strata-gateway.exe` (or the `python.exe -m gateway` form) directly, or scope an allow rule to the current user. |
+| `error: externally-managed-environment` (PEP 668, Linux/macOS) | The system Python is managed by the OS. Create and activate a virtualenv (`python3 -m venv .venv`) and install there; `--break-system-packages` is an escape hatch, not the standard method. |
+| Wrong Python environment / several installations | `python -m pip --version` shows which interpreter pip serves; `where python` / `which -a python3` lists candidates. Install with `python -m pip` into the intended one and confirm with `python -m pip show strata-gateway`. |
+| No `gateway.json` found | First run in an interactive terminal opens the setup wizard; an unattended run exits `2` naming it. Or point at an existing file with `--config`. |
+| Gateway ignores an existing `gateway.json` (PyPI install) | The default config is looked up in the **current working directory**. Run from the directory holding the config, or pass `--config` with an absolute path. |
+| Permission error writing the configuration | The management CLI replaces the file atomically; check ownership/ACLs on the working directory. The gateway itself never writes the config back. |
+| Upgrade left a broken CLI | Re-run `python -m pip install --upgrade strata-gateway` inside the same virtualenv (never a second environment), then verify with `python -m pip show strata-gateway`. |
 
 ## 9. Uninstall
 
 1. Stop the gateway (Ctrl+C, or terminate the process — the OS releases the lock).
-2. Optionally delete `%ProgramData%\Strata-Gateway\gateway.lock` (Windows) or
-   `/tmp/strata-gateway.lock` (POSIX); it is recreated on the next start.
-3. Delete the virtualenv and the repository directory.
+2. Remove the package from the virtual environment:
+
+```powershell
+python -m pip uninstall strata-gateway
+```
+
+`pip` removes the package and its `strata-gateway` console script from that environment
+only. Your user files remain untouched: `gateway.json`, `gateway.json.id-secret`,
+`gateway.state.json` and the transient lock files. Back up the configuration and the
+identifier secret before removing the working directory for good — deleting the secret
+regenerates it and every public model ID changes with it.
+3. Optionally delete the virtual environment itself (delete the `.venv` directory) if you
+   no longer need the environment; delete the lock file
+   (`%ProgramData%\Strata-Gateway\gateway.lock` or `/tmp/strata-gateway.lock`) only if you
+   will run a different gateway install later — it is recreated on the next start.
 4. Strata servers are unaffected throughout.
