@@ -33,13 +33,14 @@
 - Dependencies: stdlib + aiohttp 3.x only (no LiteLLM, no database, no psutil); dev: pytest +
   pytest-asyncio. Python 3.12+ in `.venv`.
 - Git: remote `origin` → `https://github.com/geronimodennis/Strata-Gateway.git` (public),
-  branch `main`. Last commit `85cc76e` — the 21–22 December batch: the public monitoring
-  toggle with `gateway.state.json` runtime preferences (P1.7 follow-up), native model names +
-  approved `display_name` labels (P1.13), verified tool/reasoning capabilities from native
-  `/props` evidence + `reasoning_effort` (P2.7), and readable public model IDs
-  `{model}-{server}-{computed-id}` with opaque `m_` IDs kept as valid routing keys (owner
-  decision, 21 December 2026 — supersedes P0.6's opaque-only advertisement). 447 tests green;
-  working tree clean. The active
+  branch `main`. Last commit `eed0358` — the 0.2.0 release batch: version 0.2.0 with the
+  unified endpoint description and Windows/Linux/macOS classifiers, README/docs/AGENTS
+  platform updates, CI test matrix (ubuntu/macos/windows) with `skip-existing` publish,
+  and the reload burst-test convergence fix; tag `v0.2.0` + GitHub release + PyPI trusted
+  publish follow. The prior batch `85cc76e` (21–22 December) carried the public monitoring
+  toggle, native model names, verified capabilities and readable public model IDs with
+  opaque `m_` IDs kept as valid routing keys (owner decision, 21 December 2026 —
+  supersedes P0.6's opaque-only advertisement). 447 tests green; working tree clean. The active
   working checklist is
   `docs/review/REVIEW-TRACKER.md` (baseline `390228c`, 17 December 2026) — keep it updated
   and treat it as the source of truth for review status.
