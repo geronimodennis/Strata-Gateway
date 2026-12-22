@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/geronimodennis/Strata-Gateway/main/assets/strata-gateway-logo.png" alt="Strata Gateway" width="96">
+<img src="https://raw.githubusercontent.com/geronimodennis/Strata-Gateway/main/assets/strata-gateway-logo.svg" alt="Strata Gateway" width="96">
 
 # Strata Gateway
 

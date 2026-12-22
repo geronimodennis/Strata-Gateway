@@ -6,7 +6,6 @@
       <stop offset="1" stop-color="#22d3ee"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="112" fill="#0b1220"/>
   <!-- Strata layers: staggered extents, all reaching the gateway -->
   <g fill="url(#strataFlow)">
     <rect x="88" y="194" width="192" height="28" rx="14"/>
