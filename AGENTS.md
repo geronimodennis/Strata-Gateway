@@ -58,6 +58,36 @@
   open work: Phase 1 remainders, Phase 4 paired live comparison, Phase 5 Tailscale setup,
   Phase 6 soak measurements and the final acceptance report against the two real instances.
 
+## GitHub and PyPI release procedure
+
+When the owner authorizes a GitHub release, include PyPI publication and
+verification in the same task. A published GitHub Release triggers
+`.github/workflows/pypi.yml` automatically, including prereleases. Pushing a
+tag alone does not publish. Manual workflow runs test and build only.
+
+1. Review the diff, release blockers and current GitHub/PyPI versions. Choose
+   an unused version, update `pyproject.toml`, retain `readme = "README.md"`
+   and verify README installation commands, badges, logo and absolute links.
+   Preserve unrelated work. Never reuse a published version or move a release tag.
+2. Run the full suite with `-W error::DeprecationWarning`. Build in a fresh
+   directory with `python -m build --outdir <dir>`, run
+   `python -m twine check --strict <dir>/*` and
+   `python tools/check_release.py --dist <dir>`. Review both distributions.
+3. Push the approved commit and matching `vX.Y.Z` tag, then publish the
+   GitHub Release with release notes using `gh release create vX.Y.Z
+   --verify-tag --title "Strata Gateway vX.Y.Z" --notes-file <notes>`.
+   Use the owner's authenticated GitHub CLI. Events created by a workflow's
+   default `GITHUB_TOKEN` generally do not trigger another workflow.
+4. Find the `release` event for that tag with `gh run list --workflow pypi.yml
+   --event release --branch vX.Y.Z` and follow `gh run watch <id> --exit-status`.
+   Confirm all three OS tests, strict package checks, trusted publishing and
+   post-publish verification. Inspect the rendered PyPI description and links.
+5. Record the commit, tag, Actions and package URLs, exact checks and outcomes
+   in `docs/review/REVIEW-TRACKER.md` and `docs/phase7-release.md`. Report any
+   unverified checks. If verification alone fails, retry only that job after
+   diagnosing it. Check PyPI before retrying a failed upload; never bypass
+   Trusted Publishing or issue a replacement release without authorization.
+
 ## Features added on owner direction (beyond the original plan text)
 
 - **Config hot reload** (`gateway/reload.py`): native `ReadDirectoryChangesW` watcher on
