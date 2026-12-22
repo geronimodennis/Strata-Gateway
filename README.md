@@ -1,4 +1,4 @@
-<img src="assets/strata-gateway-logo.svg" alt="Strata Gateway" width="96">
+<img src="https://raw.githubusercontent.com/geronimodennis/Strata-Gateway/main/assets/strata-gateway-logo.png" alt="Strata Gateway" width="96">
 
 # Strata Gateway
 
@@ -47,7 +47,7 @@ python -m gateway --remove-model           # exclude a model (persisted)
 
 Full instructions — configuration fields, secrets, single-instance behaviour and exit
 codes, access model, hot reload, key rotation, verification and troubleshooting — are in
-[`docs/installation.md`](docs/installation.md) (verified on Windows 11, Python 3.12; the
+[`docs/installation.md`](https://github.com/geronimodennis/Strata-Gateway/blob/main/docs/installation.md) (verified on Windows 11, Python 3.12; the
 test suite runs on Windows, Linux and macOS in CI).
 
 ## How to run
@@ -136,11 +136,11 @@ Tests run against in-process mock Strata servers that mirror the captured contra
 
 | Document | Contents |
 | --- | --- |
-| [`Strata-Gateway-Plan.md`](Strata-Gateway-Plan.md) | Implementation and release plan; checkboxes and gate evidence recorded inline. |
-| [`docs/installation.md`](docs/installation.md) | Verified install/configure/run/operate/troubleshoot guide. |
-| [`docs/phase1-backend-contract.md`](docs/phase1-backend-contract.md) | Verified Strata backend contract, timing sources, live fleet findings. |
-| [`docs/phase1-environment.md`](docs/phase1-environment.md) | Target-machine records (hardware, revisions, tailnet nodes). |
-| [`AGENTS.md`](AGENTS.md) | Repo state, conventions and hard constraints for automated work. |
+| [`Strata-Gateway-Plan.md`](https://github.com/geronimodennis/Strata-Gateway/blob/main/Strata-Gateway-Plan.md) | Implementation and release plan; checkboxes and gate evidence recorded inline. |
+| [`docs/installation.md`](https://github.com/geronimodennis/Strata-Gateway/blob/main/docs/installation.md) | Verified install/configure/run/operate/troubleshoot guide. |
+| [`docs/phase1-backend-contract.md`](https://github.com/geronimodennis/Strata-Gateway/blob/main/docs/phase1-backend-contract.md) | Verified Strata backend contract, timing sources, live fleet findings. |
+| [`docs/phase1-environment.md`](https://github.com/geronimodennis/Strata-Gateway/blob/main/docs/phase1-environment.md) | Target-machine records (hardware, revisions, tailnet nodes). |
+| [`AGENTS.md`](https://github.com/geronimodennis/Strata-Gateway/blob/main/AGENTS.md) | Repo state, conventions and hard constraints for automated work. |
 
 ## Status
 
