@@ -1,3 +1,5 @@
+<img src="assets/strata-gateway-logo.svg" alt="Strata Gateway" width="96">
+
 # Strata Gateway
 
 Strata Gateway unifies any number of independently running Strata servers into a single
