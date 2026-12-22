@@ -3,9 +3,11 @@
 One OpenAI-compatible endpoint for OpenCode and one dashboard for independently running
 Strata servers on Windows, locally or across Tailscale. A single asynchronous Python process
 sits in front of any number of Strata servers: it discovers their models, exposes stable
-opaque public IDs (secret-derived tokens; internal names and paths never surface), proxies
+public IDs (readable by default — `model-server-token`; the opaque secret-derived `m_`
+tokens remain valid routing keys), proxies
 chat completions with streaming and tool calls, and serves a single authenticated listener
-by default — anonymous public monitoring, the admin dashboard and the model API on one port,
+by default — anonymous public monitoring (owner-toggled), the admin dashboard and the model
+API on one port,
 with authorization decided server-side (legacy dual-listener mode remains an explicit
 `public_read_only_port` opt-in). It runs independently of
 inference — restarting or upgrading the gateway never touches loaded models.
@@ -45,12 +47,55 @@ Full instructions — configuration fields, secrets, single-instance behaviour a
 codes, access model, hot reload, key rotation, verification and troubleshooting — are in
 [`docs/installation.md`](docs/installation.md) (verified on Windows 11, Python 3.12).
 
+## How to run
+
+The gateway is one foreground process. `strata-gateway` (the console script created by
+`pip install .`) and `python -m gateway` are the same program:
+
+```powershell
+# run with the project's gateway.json (the default location)
+strata-gateway
+strata-gateway --config C:\path\to\gateway.json
+
+# noisier logging while diagnosing
+strata-gateway --config gateway.json --log-level DEBUG
+
+# check config + running-instance status without starting anything
+strata-gateway --status
+```
+
+- **Configuration.** `gateway.json` holds the listener, the owner key and the server list
+  (see `gateway.json.example`; every field is documented in the installation guide).
+  Without it, the first run opens an interactive setup; the gateway never writes the
+  config back itself. Defaults bind loopback `127.0.0.1:8080`.
+- **One instance per machine.** A second start exits `3` naming the live instance. Exit
+  codes: `0` normal, `2` config error, `3` already running, `4` lock unusable.
+- **Stop and restart.** Ctrl+C stops cleanly and the OS releases the lock; Strata servers
+  keep their loaded models, so restarting the gateway never touches inference.
+- **Hot reload.** Edit `gateway.json` and save: the owner key, server set, per-model
+  policy and `pageTitle` apply live; invalid edits keep the last known good config;
+  listener fields are flagged *Restart required*.
+- **Public monitoring** is OFF by default — enable it with the owner-only **Allow public
+  monitoring** switch in the dashboard (gateway-wide, persisted in `gateway.state.json`
+  beside the config; the owner's `gateway.json` is never written).
+- **Client access.** Point OpenCode at an `openai-compatible` provider with base URL
+  `http://127.0.0.1:8080/v1` and the owner key as the API key. The catalog advertises
+  readable model IDs; both ID forms (readable and opaque `m_` token) route to the same
+  model. Model IDs are routing identifiers, never credentials — inference always needs
+  the owner key.
+
 ## What it does
 
 - **Discovery and health** — polls every server's `GET /v1/models` concurrently, tracks
   starting/ready/busy/unloaded/unauthorized/unreachable/incompatible states, never triggers
   generation to probe, and guards against mid-flight model swaps (`expected_model`).
-- **Routing** — resolves public IDs and forwards only the model identity field; supports
+- **Readable catalog** — advertises human-readable model IDs `{model}-{server}-{token}`
+  by default (the opaque `m_` tokens remain valid keys resolving to the same route), with
+  native model names labelled `"model (worker)"` and verified capabilities — modalities,
+  vision, tool/reasoning support and reasoning-effort levels from each worker's OWN
+  report; unknown stays unknown, never inferred.
+- **Routing** — resolves readable and opaque public IDs (and pinned aliases) to the same
+  route and forwards only the model identity field; supports
   JSON and incremental SSE (keep-alives, tool-call fragments, single `[DONE]`), with
   structured errors (400/401/404/409/429/502/503/504), bounded pools/bodies/streams and
   separate connect/first-token/idle timeouts. Client disconnects cancel backend work.
@@ -62,7 +107,8 @@ codes, access model, hot reload, key rotation, verification and troubleshooting 
   releases it on crash. Exit codes: `0` normal, `2` config error, `3` already running,
   `4` lock unusable.
 - **One listener by default** — the same port serves anonymous public monitoring
-  (health, models, overview and the read-only page at `/dashboard`) and, with server-side
+  (health, models, overview and the read-only page at `/dashboard`) gated by the owner's
+  **Allow public monitoring** toggle (default OFF), and, with server-side
   authentication, the owner surface (generation, admin dashboard at `/admin` with
   per-server drill-down); public payloads carry no keys, addresses, raw errors, prompts or
   versions. The legacy dual-listener shape (private `:8080` + public read-only `:8085`)
@@ -76,7 +122,7 @@ codes, access model, hot reload, key rotation, verification and troubleshooting 
 ## Development
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q                    # 269 tests, ~67 s
+.venv\Scripts\python.exe -m pytest -q                    # 447 tests, ~80 s
 .venv\Scripts\python.exe tools\bench_reload.py           # reload stress/resource benchmark
 ```
 
@@ -95,8 +141,10 @@ Tests run against in-process mock Strata servers that mirror the captured contra
 
 ## Status
 
-All review findings (P0.1–P0.4, P1.1–P1.6, P2.1–P2.5) and the management CLI are
-implemented and verified — 227 automated tests pass, including with deprecation
-warnings treated as errors; see `docs/review/REVIEW-TRACKER.md` for per-item evidence.
-Tailscale access control, the paired live comparison against the two real Strata
-instances, long-running soak measurements and the final acceptance report remain open.
+The review items and the owner-directed features (readable public IDs, public monitoring
+toggle, native model names, verified capabilities) are implemented and verified — **447
+automated tests pass**, including with deprecation warnings treated as errors; see
+`docs/review/REVIEW-TRACKER.md` for per-item evidence. Remaining open work: the OpenCode
+picker round trip (P1.15), the WebUI Models tab (P1.14), receiving-worker trace proof under
+the new IDs (P1.13), Tailscale access control, the paired live comparison against the real
+Strata instances, long-running soak measurements and the final acceptance report.
