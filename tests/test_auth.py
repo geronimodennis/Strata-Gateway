@@ -362,10 +362,18 @@ def test_key_never_in_browser_storage():
     # P1.5: per-tab navigation state persists in sessionStorage (opaque
     # server label, opaque worker revision token, active tab, disclosure
     # booleans — never the raw origin). The invariant is unchanged: no key,
-    # credential or session cookie is ever written to browser storage, and
-    # localStorage stays unused.
+    # credential or session cookie is ever written to browser storage.
+    # P1.5 layout (22 December 2026): localStorage is now used for exactly
+    # one browser-local preference — the theme choice ("strata-gateway.theme",
+    # system/light/dark). It is never a credential, a telemetry value or a
+    # navigation-state store.
     assert "sessionStorage" in DASHBOARD_HTML          # navigation state only
-    assert "localStorage" not in DASHBOARD_HTML
+    assert 'localStorage.setItem("strata-gateway.theme", pref)' in DASHBOARD_HTML
+    assert "localStorage" in DASHBOARD_HTML            # theme preference only
+    theme_write = DASHBOARD_HTML[DASHBOARD_HTML.index("function wireTheme"):]
+    theme_write = theme_write[:theme_write.index("wireEvents();")]
+    assert "api_key" not in theme_write
+    assert "test-owner-key" not in theme_write
     # The persistence path writes only navigation fields — never the owner
     # key, a backend credential or a raw worker origin.
     nav_write = DASHBOARD_HTML[DASHBOARD_HTML.index("function navSave"):]
@@ -418,8 +426,10 @@ async def test_single_port_anonymous_gets_public_only(make_config):
             async with s.get(h.priv_origin + "/dashboard") as resp:
                 assert resp.status == 200
                 text = await resp.text()
-            assert "Public monitoring" in text          # public page + unlock link
-            assert "Unlock admin access" in text
+            assert "Public monitoring" in text          # public page bubble
+            # P1.5 layout: the far-right action group carries a button-styled
+            # Sign in control (single-port mode offers unlock).
+            assert '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>' in text
             assert "test-owner-key" not in text         # no secrets
             assert h.mock_origin not in text            # no addresses
             assert "alpha" not in text                  # P0.6: no internal names
@@ -529,12 +539,18 @@ async def test_single_port_bearer_gets_full_surface(make_config):
         async with aiohttp.ClientSession() as s:
             async with s.get(h.priv_origin + "/admin", headers=AUTH) as resp:
                 assert resp.status == 200
-                assert "Gateway dashboard" in await resp.text()
+                # P1.5 layout: the header title is the configured pageTitle
+                # (default "Strata Gateway"), rendered as the page heading.
+                assert "<h1>Strata Gateway</h1>" in await resp.text()
             # adaptive endpoint: authenticated clients get the admin dashboard
             async with s.get(h.priv_origin + "/dashboard", headers=AUTH) as resp:
-                assert "Gateway dashboard" in await resp.text()
+                # P1.5 layout: the header title is the configured pageTitle
+                # (default "Strata Gateway"), rendered as the page heading.
+                assert "<h1>Strata Gateway</h1>" in await resp.text()
             async with s.get(h.priv_origin + "/", headers=AUTH) as resp:
-                assert "Gateway dashboard" in await resp.text()
+                # P1.5 layout: the header title is the configured pageTitle
+                # (default "Strata Gateway"), rendered as the page heading.
+                assert "<h1>Strata Gateway</h1>" in await resp.text()
             for path in ("/admin/servers", "/admin/metrics", "/admin/config",
                          "/gateway/status"):
                 async with s.get(h.priv_origin + path, headers=AUTH) as resp:
@@ -572,7 +588,9 @@ async def test_single_port_unlock_session_logout_and_public_return(make_config):
             async with s.get(h.priv_origin + "/admin/servers") as resp:
                 assert resp.status == 200
             async with s.get(h.priv_origin + "/dashboard") as resp:
-                assert "Gateway dashboard" in await resp.text()
+                # P1.5 layout: the header title is the configured pageTitle
+                # (default "Strata Gateway"), rendered as the page heading.
+                assert "<h1>Strata Gateway</h1>" in await resp.text()
             # ... but generation requires the bearer credential (route matrix)
             async with s.post(h.priv_origin + "/v1/chat/completions", json={
                 "model": pid("alpha", "qwen4-iq3-s"),

@@ -66,17 +66,25 @@ it onto the admin payload shapes the renderer already consumes; fields the
 snapshot omits render their missing-state markers. No keys, addresses,
 versions, prompts or credentials ever appear, and the public page never
 redirects: a 401 means monitoring is disabled, the displayed information
-clears on the next tick and the banner says so. When disabled, anonymous
-visitors get the static ``DISABLED_HTML`` notice (gateway.app) instead.
+clears on the next tick, the monitoring status containers and controls are
+removed (including the fleet rates modal) and the bubble says so. When
+disabled, anonymous visitors get the static ``DISABLED_HTML`` notice
+(gateway.app) instead.
 
 Single-port mode (P1.7): with ``public_read_only_port`` omitted there is one
 listener. ``GET /dashboard`` (and ``/``) is the same endpoint for everyone —
 anonymous clients get the public monitoring branch above (with an unlock
 link, and only while the owner allows it), and authenticated clients
 (bearer or a valid session) get the full admin dashboard. The choice is
-made server-side per request; the pages carry ``{{SESSION}}`` /
-``{{TITLE_SUFFIX}}`` / ``{{PUBLIC_MODE}}`` / ``{{PAGE_TITLE}}`` slots filled
-by gateway.app (the page title comes from the ``pageTitle`` config field).
+made server-side per request; the pages carry ``{{STATUS_BUBBLE}}`` /
+``{{SESSION}}`` / ``{{TITLE_SUFFIX}}`` / ``{{PUBLIC_MODE}}`` / ``{{PAGE_TITLE}}``
+slots filled by gateway.app (the page title comes from the ``pageTitle``
+config field). P1.5 layout (22 December 2026): the header carries the page
+title, the status bubble (configuration for owners, public monitoring for
+anonymous visitors), a light/dark/system theme control and the docked
+action group (Fleet rates + Sign out / Sign in); the status row below the
+divider holds the timestamp bubble and the active-gateway-streams bubble,
+and the fleet rates table opens in a native modal dialog.
 The authenticated dashboard additionally carries the gateway-level
 "Allow public monitoring" toggle card (owner-only; the state is read from
 the polled fleet payload, never from browser storage).
@@ -85,8 +93,9 @@ Authentication (P0.3): the private page itself carries no credentials. A
 browser that reaches the private listener without a session is shown the
 unlock page (``/admin/unlock``); submitting the owner key starts a
 server-side session behind an HttpOnly cookie — the key never reaches browser
-storage. Sessions expire (12 h), can be signed out via the "Sign out" link,
-and are bound to the key they were created with. API clients keep using the
+storage. Sessions expire (12 h), can be signed out via the "Sign out"
+button, and are bound to the key they were created with. API clients keep
+using the
 bearer header. Public listeners never expose an unlock or admin route, and
 the pages never show API keys or the raw configuration.
 """
@@ -97,22 +106,44 @@ UNLOCK_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{PAGE_TITLE}} &mdash; unlock</title>
+<script>
+  (function () {
+    // P1.5 theme: apply the saved preference before the first paint so this
+    // page never flashes; the default follows the OS ("system").
+    var theme = "dark";
+    try {
+      var saved = window.localStorage.getItem("strata-gateway.theme");
+      if (saved === "light" || saved === "dark") { theme = saved; }
+      else if (window.matchMedia
+               && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        theme = "light";
+      }
+    } catch (err) { }
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
 <style>
-  body { font-family: Consolas, Cascadia Mono, monospace; background: #14161a;
-         color: #d7dae0; margin: 4rem auto; max-width: 26rem; padding: 0 1rem; }
+  :root { --bg: #14161a; --surface: #1d2026; --line: #2a2e36;
+          --ink: #d7dae0; --muted: #8a919e; --blue: #8ab4f8; }
+  [data-theme="light"] { --bg: #eef0f4; --surface: #ffffff; --line: #c3c9d4;
+          --ink: #171a20; --muted: #4c5566; --blue: #155fc0; }
+  body { font-family: Consolas, Cascadia Mono, monospace; background: var(--bg);
+         color: var(--ink); margin: 4rem auto; max-width: 26rem; padding: 0 1rem; }
   h1 { font-size: 1.15rem; margin-bottom: 0.2rem; }
-  .muted { color: #8a919e; font-size: 0.85rem; }
+  .muted { color: var(--muted); font-size: 0.85rem; }
   .error { background: #2d1517; border: 1px solid #c62828; border-radius: 4px;
            padding: 0.5rem 0.8rem; margin: 1rem 0; font-size: 0.85rem;
            color: #ef9a9a; }
-  input { width: 100%; padding: 0.55rem; margin: 1rem 0; background: #1d2026;
-          color: #d7dae0; border: 1px solid #2a2e36; border-radius: 4px;
+  [data-theme="light"] .error { background: #fbeaec; border-color: #c62828;
+           color: #a01e30; }
+  input { width: 100%; padding: 0.55rem; margin: 1rem 0; background: var(--surface);
+          color: var(--ink); border: 1px solid var(--line); border-radius: 4px;
           font-family: inherit; box-sizing: border-box; }
-  input:focus { outline: 1px solid #8ab4f8; }
-  button { padding: 0.5rem 1.4rem; background: #1d2026; color: #d7dae0;
-           border: 1px solid #2a2e36; border-radius: 4px; cursor: pointer;
+  input:focus { outline: 1px solid var(--blue); }
+  button { padding: 0.5rem 1.4rem; background: var(--surface); color: var(--ink);
+           border: 1px solid var(--line); border-radius: 4px; cursor: pointer;
            font-family: inherit; }
-  button:hover { border-color: #8a919e; }
+  button:hover { border-color: var(--muted); }
   footer { margin-top: 1.4rem; }
 </style>
 </head>
@@ -137,6 +168,24 @@ DASHBOARD_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{PAGE_TITLE}}{{TITLE_SUFFIX}}</title>
+<script>
+  (function () {
+    // P1.5 theme (light/dark/system, 22 December 2026): apply the saved
+    // preference before the first paint so the page never flashes. The
+    // default follows the OS ("system"); unavailable storage or matchMedia
+    // falls back to dark — the existing theme. Browser-local only.
+    var theme = "dark";
+    try {
+      var saved = window.localStorage.getItem("strata-gateway.theme");
+      if (saved === "light" || saved === "dark") { theme = saved; }
+      else if (window.matchMedia
+               && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        theme = "light";
+      }
+    } catch (err) { }
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
 <style>
   :root {
     --bg: #14161a; --surface: #1a1e24; --surface-2: #22262d; --line: #2a2e36;
@@ -149,6 +198,17 @@ DASHBOARD_HTML = """<!doctype html>
             Arial, sans-serif;
     --font-mono: ui-monospace, "Cascadia Code", Consolas, "Courier New",
                  monospace;
+  }
+  /* P1.5 theme (light/dark/system, 22 December 2026): dark tokens above are
+     the default and fallback; the saved preference (or the OS via the head
+     script) selects the theme. The light palette keeps WCAG AA contrast for
+     every text pairing (muted text, mint, blue, amber, red on light
+     surfaces). */
+  [data-theme="light"] {
+    --bg: #eef0f4; --surface: #ffffff; --surface-2: #e4e7ee; --line: #c3c9d4;
+    --line-soft: #d6dae2; --ink: #171a20; --muted: #4c5566;
+    --mint: #0c7a55; --mint-dark: #0c7a55; --blue: #155fc0; --amber: #8a5d00;
+    --red: #c2263a; --charcoal: #5c6470;
   }
   * { box-sizing: border-box; }
   html, body { max-width: 100%; overflow-x: hidden; }
@@ -164,18 +224,66 @@ DASHBOARD_HTML = """<!doctype html>
   .muted { color: var(--muted); font-size: 0.85rem; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
 
-  /* L01 header + banner */
-  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center;
-            overflow-wrap: anywhere;
+  /* L01 header (P1.5 layout, 22 December 2026): page title left, the
+     configuration or public-monitoring bubble beside it, the theme control
+     and the docked action group (Fleet rates + Sign in/out) at the far
+     right. Vertically centred, wraps cleanly on narrow screens, never a
+     horizontal page scroll. The verbose session descriptions are gone. */
+  .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 0.8rem;
+            align-items: center; overflow-wrap: anywhere;
             border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
   .topbar h1 { font-size: 1.2rem; margin: 0; }
-  .session { color: var(--muted); font-size: 0.85rem; }
-  .banner { padding: 0.25rem 0.65rem; border-radius: 6px; min-width: 0;
-            white-space: pre-wrap; font-size: 0.85rem; border: 1px solid transparent; }
-  .valid { background: #12291a; border-color: #2e7d32; }
-  .invalid { background: #2d1517; border-color: #c62828; }
-  .reloading { background: #2d2a12; border-color: #f9a825; }
-  .metabar { margin: 0.2rem 0 1rem; }
+  .topbar-actions { display: flex; align-items: center; gap: 0.4rem;
+                    margin-left: auto; }
+
+  /* Compact rounded status bubbles: a colored dot plus readable text,
+     content-sized, thin border, subtle tint. The dot never carries meaning
+     alone — every state also has text (accessibility). */
+  .bubble { display: inline-flex; align-items: center; gap: 0.45rem;
+            padding: 0.25rem 0.65rem; border-radius: 6px; min-width: 0;
+            max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+            border: 1px solid transparent; font-size: 0.85rem;
+            font-variant-numeric: tabular-nums; }
+  .bubble-config.valid::before, .bubble-config.reloading::before,
+  .bubble-config.invalid::before, .bubble-config.restart::before,
+  .bubble-public::before, .bubble-streams.active::before,
+  .bubble-alert::before { content: ""; flex: none; width: 8px; height: 8px;
+                          border-radius: 50%; }
+  .bubble-config.valid { background: #12291a; border-color: #2e7d32; }
+  .bubble-config.valid::before { background: var(--mint); }
+  .bubble-config.invalid { background: #2d1517; border-color: #c62828; }
+  .bubble-config.invalid::before { background: var(--red); }
+  .bubble-config.reloading, .bubble-config.restart { background: #2d2a12;
+                                                    border-color: #f9a825; }
+  .bubble-config.reloading::before, .bubble-config.restart::before {
+    background: var(--amber); }
+  .bubble-public { background: #10231d; border-color: var(--mint-dark);
+                   color: var(--mint); }
+  .bubble-public::before { background: var(--mint); }
+  .bubble-alert { background: #2d1517; border-color: #c62828; }
+  .bubble-alert::before { background: var(--red); }
+
+  /* Status row below the header divider: two content-sized bubbles —
+     the timestamp/uptime bubble and the active-gateway-streams bubble.
+     Neutral until streams are active, then the configuration-valid colour
+     scheme with a green indicator. Tabular numbers keep updates still. */
+  .statusrow { display: flex; flex-wrap: wrap; gap: 0.5rem;
+               align-items: center; margin: 0.5rem 0 0.9rem; }
+  .bubble-meta { background: var(--surface); border-color: var(--line);
+                 color: var(--muted); }
+  .bubble-streams { background: var(--surface); border-color: var(--line);
+                    color: var(--muted); }
+  .bubble-streams.active { background: #12291a; border-color: #2e7d32;
+                          color: var(--mint); }
+  .bubble-streams.active::before { background: var(--mint); }
+
+  /* Configuration diagnostics expand below the header (never truncate the
+     bubble; long messages wrap safely). */
+  .cfg-details { margin: 0.5rem 0 0; padding: 0.5rem 0.8rem;
+                 border: 1px solid var(--line); border-radius: 6px;
+                 background: var(--surface); color: var(--muted);
+                 font-size: 0.85rem; white-space: pre-wrap;
+                 overflow-wrap: anywhere; }
 
   /* P1.7 follow-up: the gateway-level runtime-preference card (private
      dashboard only — the owner toggles public monitoring here). */
@@ -210,8 +318,51 @@ DASHBOARD_HTML = """<!doctype html>
   .wc-rate { font-size: 1.35rem; font-weight: 700; color: var(--ink); }
   .wc-rate.none { color: var(--muted); font-size: 1rem; }
   .wc-meta { color: var(--muted); font-size: 0.8rem; }
-  .fleet-line { margin: 0.8rem 0 0.3rem; color: var(--muted); font-size: 0.85rem; }
-  details.fleet-rates { margin-top: 0.4rem; }
+  /* Header action controls (P1.5 layout): the Fleet rates button matches
+     the Monitor/About/Settings/Overview tab styling; Sign out and Sign in
+     are button-styled anchors with subtle red / blue outlines and hover
+     tints — never bright or destructive-looking. Same height as .tab. */
+  a.btn { display: inline-flex; align-items: center; height: 1.9rem;
+          padding: 0 0.9rem; border-radius: 6px; border: 1px solid var(--line);
+          background: var(--surface-2); color: var(--ink); font-size: 0.85rem;
+          font-family: inherit; text-decoration: none; cursor: pointer; }
+  a.btn:hover { border-color: var(--muted); }
+  .btn-signout { border-color: #8a3b45; color: #ff9aa6; }
+  .btn-signout:hover { background: #2d1517; border-color: var(--red); }
+  .btn-signin { border-color: #2b5c8f; color: #9cd0ff; }
+  .btn-signin:hover { background: #12233a; border-color: var(--blue); }
+  .theme-select { height: 1.9rem; padding: 0 0.4rem; background: var(--surface-2);
+                  color: var(--ink); border: 1px solid var(--line);
+                  border-radius: 6px; font-family: inherit; font-size: 0.85rem;
+                  cursor: pointer; }
+
+  /* Fleet rates modal (P1.5 layout): a native dialog centred over a dimmed
+     backdrop; the card is the only clickable surface, so a click outside it
+     (the backdrop) closes the dialog. Internal scrolling, responsive width,
+     bounded height; the page behind does not scroll while it is open. */
+  dialog.rates-modal { padding: 0; border: none; background: transparent;
+                       color: var(--ink); }
+  dialog.rates-modal:not([open]) { display: none; }
+  dialog.rates-modal[open] { position: fixed; inset: 0; margin: auto;
+                             height: fit-content; width: fit-content;
+                             max-width: min(92vw, 760px); max-height: 85vh; }
+  dialog.rates-modal::backdrop { background: rgba(8, 10, 14, 0.66); }
+  .modal-card { display: flex; flex-direction: column; min-width: 0;
+                background: var(--surface); border: 1px solid var(--line);
+                border-radius: 10px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+                max-height: 85vh; }
+  .modal-head { display: flex; align-items: center; justify-content: space-between;
+                gap: 0.6rem; padding: 0.7rem 1rem;
+                border-bottom: 1px solid var(--line); }
+  .modal-title { font-weight: 700; font-size: 0.95rem; }
+  .modal-close { width: 1.8rem; height: 1.8rem; display: inline-flex;
+                 align-items: center; justify-content: center; padding: 0;
+                 background: var(--surface-2); border: 1px solid var(--line);
+                 border-radius: 6px; color: var(--muted); cursor: pointer;
+                 font-size: 1.05rem; line-height: 1; }
+  .modal-close:hover { border-color: var(--muted); color: var(--ink); }
+  .modal-scroll { overflow: auto; }
+  body.modal-open { overflow: hidden; }
   details summary { cursor: pointer; color: var(--blue); font-size: 0.85rem;
                     padding: 0.3rem 0; }
 
@@ -235,6 +386,7 @@ DASHBOARD_HTML = """<!doctype html>
   .tab:hover { border-color: var(--muted); }
   .tab.active { border-color: var(--mint); color: var(--mint); }
   .tab:focus-visible, button:focus-visible, input:focus-visible,
+  select:focus-visible, a.btn:focus-visible,
   summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
   .retain-line { display: flex; align-items: center; gap: 0.4rem; margin: 0.3rem 0 0.8rem;
                  color: var(--muted); font-size: 0.85rem; }
@@ -415,6 +567,35 @@ DASHBOARD_HTML = """<!doctype html>
   .msg.ok { color: var(--mint); }
   .msg.err { color: var(--red); }
 
+  /* Light-theme overrides for the fixed dark tints (bubbles, sign-in/out,
+     request-status tints, modal backdrop and shadow). The dark values above
+     stay verbatim as the default theme. */
+  [data-theme="light"] .bubble-config.valid { background: #e3f4e9;
+                                             border-color: #2e7d32; }
+  [data-theme="light"] .bubble-config.invalid { background: #fbeaec;
+                                               border-color: #c62828; }
+  [data-theme="light"] .bubble-config.reloading,
+  [data-theme="light"] .bubble-config.restart { background: #fdf3dd;
+                                               border-color: #b97e00; }
+  [data-theme="light"] .bubble-public { background: #e0f2ec;
+                                       border-color: #0c7a55; }
+  [data-theme="light"] .bubble-alert { background: #fbeaec;
+                                      border-color: #c62828; }
+  [data-theme="light"] .bubble-streams.active { background: #e3f4e9;
+                                               border-color: #2e7d32; }
+  [data-theme="light"] .btn-signout { border-color: #c98a92; color: #a33240; }
+  [data-theme="light"] .btn-signout:hover { background: #fbeaec;
+                                           border-color: #c2263a; }
+  [data-theme="light"] .btn-signin { border-color: #8fb3dd; color: #155fc0; }
+  [data-theme="light"] .btn-signin:hover { background: #e3eefb;
+                                          border-color: #155fc0; }
+  [data-theme="light"] .req-status--warn { background: rgba(138, 93, 0, 0.12);
+                                          color: #7a5200; }
+  [data-theme="light"] .req-status--danger { background: rgba(194, 38, 58, 0.10);
+                                            color: #a01e30; }
+  [data-theme="light"] dialog.rates-modal::backdrop { background: rgba(40, 44, 52, 0.45); }
+  [data-theme="light"] .modal-card { box-shadow: 0 12px 40px rgba(30, 34, 42, 0.25); }
+
   /* L08 responsive reflow (reading order preserved by DOM order). The metric
      and worker grids are auto-fit (owner directive): the column count follows
      the width, so 50% browser zoom or a 390px phone reflows without forcing
@@ -435,13 +616,25 @@ DASHBOARD_HTML = """<!doctype html>
 <main>
   <header class="topbar">
     <h1>{{PAGE_TITLE}}</h1>
-    <div class="session">{{SESSION}}</div>
-    <div id="banner" class="banner reloading">Loading&hellip;</div>
+    {{STATUS_BUBBLE}}
+    <select id="theme-select" class="theme-select" aria-label="Color theme"
+            title="Color theme">
+      <option value="system">System</option>
+      <option value="light">Light</option>
+      <option value="dark">Dark</option>
+    </select>
+    <span class="topbar-actions">
+      <button type="button" id="fleet-rates-btn" class="tab">Fleet rates</button>
+      {{SESSION}}
+    </span>
   </header>
-  <div class="metabar"><span id="meta" class="muted"></span></div>
+  <div id="cfg-details" class="cfg-details" hidden></div>
+  <div class="statusrow" id="statusrow">
+    <span id="meta" class="bubble bubble-meta"></span>
+    <span id="streams" class="bubble bubble-streams"></span>
+  </div>
   <section id="fleet" aria-label="Fleet overview">
     <div id="servers"></div>
-    <div id="metrics"></div>
   </section>
   <section id="gateway-settings" aria-label="Gateway settings" hidden>
     <div class="card gateway-card">
@@ -460,6 +653,22 @@ DASHBOARD_HTML = """<!doctype html>
   <section id="detail-section" aria-label="Selected worker">
     <div id="detail"></div>
   </section>
+  <dialog id="rates-modal" class="rates-modal" aria-labelledby="rates-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title" id="rates-modal-title">Fleet rates</span>
+        <button type="button" id="rates-close" class="modal-close"
+                aria-label="Close fleet rates">&#215;</button>
+      </div>
+      <div class="modal-scroll table-wrap">
+        <table>
+          <thead><tr><th>Worker</th><th>Phase</th><th>Decode</th>
+            <th>Prefill</th><th>Sample</th></tr></thead>
+          <tbody id="rates-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
 </main>
 <script>
 (function () {
@@ -702,17 +911,29 @@ DASHBOARD_HTML = """<!doctype html>
     });
   }
 
-  // L01: the configuration banner. It reports configuration validity and the
-  // last reload only — dashboard refresh and worker sample time live on the
-  // meta line, so a valid configuration never implies fresh telemetry.
+  // L01: the configuration status bubble (P1.5 layout, 22 December 2026).
+  // The bubble stays compact and content-sized beside the page title: a
+  // coloured dot plus readable status text — no "[CONFIG]" prefix, and the
+  // dot never carries meaning alone. Diagnostic information is never
+  // truncated: reload problems, the retained-configuration note and the
+  // restart-required fields expand into the diagnostics panel below the
+  // header. Dashboard refresh and worker sample time live on the meta
+  // bubble, so a valid configuration never implies fresh telemetry.
   function renderConfig(cfg) {
-    var banner = document.getElementById("banner");
+    var bubble = $("banner");
+    var details = $("cfg-details");
     var lines = [];
+    var state, text;
     if (cfg.status === "invalid") {
-      banner.className = "banner invalid";
-      lines.push("[CONFIG] Reload failed \u2014 invalid configuration.");
+      state = "invalid";
+      text = "Configuration invalid · Last valid configuration retained";
+      lines.push("[ERROR] Reload failed — invalid configuration.");
       (cfg.problems || []).forEach(function (p) {
-        var where = p.path ? p.path + ": " : "";
+        // The backend's message already carries the property path for
+        // validation errors; prefix it only when it does not (parse errors
+        // carry no path, only line/column).
+        var where = p.path && p.message.indexOf(p.path) !== 0
+          ? p.path + ": " : "";
         var pos = p.line ? " (line " + p.line + ", column " + p.column + ")" : "";
         lines.push("[ERROR] " + where + p.message + pos);
       });
@@ -720,8 +941,9 @@ DASHBOARD_HTML = """<!doctype html>
         lines.push("[INFO] Previous configuration remains active.");
       }
     } else if (cfg.status === "apply_failed") {
-      banner.className = "banner invalid";
-      lines.push("[CONFIG] Reload failed \u2014 configuration valid but apply failed.");
+      state = "invalid";
+      text = "Configuration invalid · Last valid configuration retained";
+      lines.push("[ERROR] Reload failed — configuration valid but apply failed.");
       (cfg.problems || []).forEach(function (p) {
         lines.push("[ERROR] " + p.message);
       });
@@ -729,18 +951,34 @@ DASHBOARD_HTML = """<!doctype html>
         lines.push("[INFO] Previous configuration remains active.");
       }
     } else if (cfg.status === "reloading") {
-      banner.className = "banner reloading";
-      lines.push("[CONFIG] Reloading configuration\u2026");
+      state = "reloading";
+      text = "Reloading configuration…";
     } else {
-      banner.className = "banner valid";
-      lines.push("[CONFIG] Configuration valid. Last reload: " + stamp(cfg.last_success) + ".");
+      state = "valid";
+      text = "Configuration valid · Last reload: " + stamp(cfg.last_success);
     }
     if ((cfg.restart_required || []).length) {
-      lines.push("[INFO] Restart required for: " + cfg.restart_required.join(", ") + ".");
+      lines.push("[INFO] Restart required for: "
+                 + cfg.restart_required.join(", ") + ".");
+      if (state !== "invalid") {
+        // Restart-required takes the bubble (amber); the base status line
+        // is preserved verbatim in the diagnostics below the header.
+        lines.unshift(text);
+        state = "restart";
+        text = "Restart required";
+      }
     }
-    // The JavaScript string literal must contain a backslash-n: the Python
-    // string doubles the escape so the emitted script parses (P1.16).
-    banner.textContent = lines.join("\\n");
+    bubble.className = "bubble bubble-config " + state;
+    setText(bubble, text);
+    if (lines.length) {
+      details.hidden = false;
+      // The JavaScript string literal must contain a backslash-n: the Python
+      // string doubles the escape so the emitted script parses (P1.16).
+      setText(details, lines.join("\\n"));
+    } else {
+      details.hidden = true;
+      setText(details, "");
+    }
   }
 
   // L01: dashboard refresh time and, separately, the newest worker sample
@@ -757,7 +995,7 @@ DASHBOARD_HTML = """<!doctype html>
         + ") - retrying...";
       return;
     }
-    var text = "updated " + (lastTelemetryAt
+    var text = "Updated " + (lastTelemetryAt
       ? new Date(lastTelemetryAt).toLocaleTimeString() : "never");
     var newest = 0;
     if (lastMetrics) {
@@ -765,7 +1003,7 @@ DASHBOARD_HTML = """<!doctype html>
         if (m.last_updated && m.last_updated > newest) { newest = m.last_updated; }
       });
     }
-    if (newest) { text += " | worker samples " + clock(newest); }
+    if (newest) { text += " | Worker samples " + clock(newest); }
     var failed = failedComponents();
     if (failed.length) {
       text += " | " + failed.length
@@ -883,6 +1121,9 @@ DASHBOARD_HTML = """<!doctype html>
   // Resolve the persisted selection on the first successful /admin/servers
   // payload, BEFORE the first render, so the page never flashes Overview.
   var pendingRestore = !!navState.server;
+  // P1.5 nav persistence: the fleet rates modal's open state restores on the
+  // first successful tick (one-shot), exactly like the saved disclosures.
+  var pendingRatesRestore = !!navState.rates;
 
   // Map the persisted opaque label back to the current fleet entry. A failed
   // first poll keeps pendingRestore (transient API failures never clear the
@@ -947,7 +1188,8 @@ DASHBOARD_HTML = """<!doctype html>
   // One equal-width card per worker: name + phase on top, model below,
   // prominent current tok/s next to Details, then health and model count.
   // The chosen card is marked Selected; an idle worker shows no current
-  // generation rate. A compact fleet-rates overview sits beneath the cards.
+  // generation rate. Fleet rates open from the header button in a modal
+  // dialog; the active-stream count lives in the status-row bubble.
   function phaseOf(srv, met) {
     if (met && met.live && met.live.phase) { return met.live.phase; }
     if (met && met.state) { return met.state; }
@@ -968,26 +1210,16 @@ DASHBOARD_HTML = """<!doctype html>
       + "<table hidden><tbody><tr><td>No workers registered."
       + " Add one with the management CLI or gateway.json.</td></tr>"
       + "</tbody></table>";
-    var rates = $("metrics");
-    rates.innerHTML = '<div class="fleet-line"></div>'
-      + '<details class="fleet-rates"><summary>Fleet rates</summary>'
-      + "<table><thead><tr><th>Worker</th><th>Phase</th><th>Decode</th>"
-      + "<th>Prefill</th><th>Sample</th></tr></thead><tbody></tbody>"
-      + "</table></details>";
+    // P1.5 layout (22 December 2026): the fleet-rates table moved from the
+    // expandable section beneath the cards into the header button's modal
+    // dialog, and the active-stream count moved into the status-row bubble.
+    // Both targets are static DOM — patched in place, never rebuilt.
     fleetRefs = {
       cards: $("fleet-cards"),
       empty: box.querySelector("table"),
-      streams: rates.querySelector(".fleet-line"),
-      rows: rates.querySelector(".fleet-rates tbody"),
+      streams: $("streams"),
+      rows: $("rates-body"),
     };
-    // P1.5 nav persistence: restore the saved Fleet-rates disclosure state
-    // and persist every toggle. Built once, so the listener registers once.
-    var ratesEl = rates.querySelector("details.fleet-rates");
-    ratesEl.open = !!navState.rates;
-    ratesEl.addEventListener("toggle", function () {
-      navState.rates = !!ratesEl.open;
-      navSave(navState);
-    });
   }
 
   function buildWorkerCard(name) {
@@ -1065,7 +1297,14 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   function updateFleetRates(servers, metricsList, streams) {
-    setText(fleetRefs.streams, "Active gateway streams: " + streams);
+    // P1.5 layout: the active-stream count lives in the status-row bubble —
+    // neutral when zero, the configuration-valid colour scheme with a green
+    // indicator when active. Patched in place: tabular numbers keep updates
+    // flicker-free and shift-free.
+    var n = streams || 0;
+    setText(fleetRefs.streams, "Active gateway streams: " + n);
+    setCls(fleetRefs.streams,
+           "bubble bubble-streams" + (n > 0 ? " active" : ""));
     var seen = Object.create(null);
     for (var i = 0; i < servers.length; i++) {
       var srv = servers[i];
@@ -3031,11 +3270,11 @@ DASHBOARD_HTML = """<!doctype html>
           navSave(navState);
         }
       }
-      // First-load failure banner: before the first fully successful tick a
-      // failed poll says so on the banner (old behaviour, kept).
+      // First-load failure bubble: before the first fully successful tick a
+      // failed poll says so on the bubble (old behaviour, kept).
       if (pollError && !loadedOnce) {
         var banner = document.getElementById("banner");
-        banner.className = "banner invalid";
+        banner.className = "bubble bubble-alert";
         banner.textContent = "Cannot load dashboard data - retrying...";
       } else if (!pollError) {
         loadedOnce = true;
@@ -3053,6 +3292,13 @@ DASHBOARD_HTML = """<!doctype html>
       guard("gateway-toggle", document.querySelector(".gateway-card"),
         function () { renderGatewayToggle(); });
       indicator();
+      // P1.5 nav persistence: restore the saved fleet-rates modal state on
+      // the first fully successful tick (one-shot); a failed first poll keeps
+      // the saved state, exactly like the selection restore above.
+      if (pendingRatesRestore && !pollError) {
+        pendingRatesRestore = false;
+        if (navState.rates) { openRatesModal($("fleet-rates-btn")); }
+      }
     }).catch(function (err) {
       if (seq !== tickSeq) { return; }
       // Retrieval succeeded; something unexpected broke the render pass.
@@ -3136,8 +3382,9 @@ DASHBOARD_HTML = """<!doctype html>
   function publicDisabled() {
     // The owner disabled public monitoring (or this gateway serves none):
     // stop the feed, clear every displayed public monitoring value and the
-    // tab's navigation state, and say so on the banner. Idempotent — if
-    // the owner enables it again, the next tick re-renders.
+    // tab's navigation state, remove the monitoring status containers and
+    // controls, close the fleet rates modal and say so on the bubble.
+    // Idempotent — if the owner enables it again, the next tick re-renders.
     publicDown = true;
     lastServers = null;
     lastMetrics = null;
@@ -3145,15 +3392,28 @@ DASHBOARD_HTML = """<!doctype html>
     activeTab = "monitor";
     requestsAll = false;
     navClear();
-    var banner = $("banner");
-    banner.className = "banner invalid";
-    banner.textContent = "Public monitoring is disabled.";
+    // P1.5 layout: close the modal (its close handler releases the focus
+    // and the background-scroll lock) and clear its rows so no stale
+    // monitoring data remains visible.
+    var modal = $("rates-modal");
+    if (modal && modal.open) { modal.close(); }
+    var ratesBody = $("rates-body");
+    if (ratesBody) { ratesBody.innerHTML = ""; }
+    var bubble = $("banner");
+    bubble.className = "bubble bubble-alert";
+    bubble.textContent = "Public monitoring is disabled.";
+    setAttr(bubble, "title", null);
     var meta = $("meta");
     if (meta) { meta.textContent = ""; }
+    var streamsEl = $("streams");
+    if (streamsEl) {
+      streamsEl.textContent = "";
+      setCls(streamsEl, "bubble bubble-streams");
+    }
+    setHidden($("statusrow"), true);        // status containers removed
+    setHidden($("fleet-rates-btn"), true);  // monitoring control removed
     var serversBox = $("servers");
     if (serversBox) { serversBox.innerHTML = ""; }
-    var metricsBox = $("metrics");
-    if (metricsBox) { metricsBox.innerHTML = ""; }
     var detailBox = $("detail");
     if (detailBox) { detailBox.innerHTML = ""; }
     for (var key in detailCache) {
@@ -3191,25 +3451,25 @@ DASHBOARD_HTML = """<!doctype html>
           mapPublicSnapshot(data);
           publicDown = false;
           loadedOnce = true;
-          var banner = $("banner");
-          banner.hidden = true;          // no config banner in public mode
-          // The public meta line keeps the native public-page format:
-          // gateway uptime and the active stream count — no owner-side
-          // telemetry clock. P1.5 nav restore is deliberately NOT applied:
-          // public mode never reads or writes the tab's navigation state,
-          // so the owner's private selection never leaks into the anonymous
-          // view (and vice versa).
+          // P1.5 layout: the public-monitoring bubble stays mounted beside
+          // the title (and a recovery after a disabled state restores it).
+          var bubble = $("banner");
+          setCls(bubble, "bubble bubble-public");
+          setText(bubble, "Public monitoring");
+          setAttr(bubble, "title", "Read-only monitoring");
+          // The meta bubble keeps the native public-page format: gateway
+          // uptime only — the active stream count lives in its own bubble
+          // (renderFleet -> updateFleetRates). P1.5 nav restore is
+          // deliberately NOT applied: public mode never reads or writes the
+          // tab's navigation state, so the owner's private selection never
+          // leaks into the anonymous view (and vice versa).
           var up = (data && data.uptime_s !== null
                     && data.uptime_s !== undefined)
             ? fnum(data.uptime_s, 0) + " s" : DASH;
-          var streams = (data && data.active_streams !== null
-                         && data.active_streams !== undefined)
-            ? data.active_streams : DASH;
           var metaEl = $("meta");
-          if (metaEl) {
-            metaEl.textContent = "Uptime " + up
-              + " | active streams: " + streams;
-          }
+          if (metaEl) { metaEl.textContent = "Uptime " + up; }
+          setHidden($("statusrow"), false);
+          setHidden($("fleet-rates-btn"), false);
           guard("fleet", $("servers"), function () { renderFleet(); });
           guard("detail", $("detail"), function () { renderDetail(); });
         });
@@ -3220,10 +3480,9 @@ DASHBOARD_HTML = """<!doctype html>
         var meta = $("meta");
         if (meta && !publicDown) { meta.textContent = "reconnecting..."; }
         if (!loadedOnce) {
-          var banner = $("banner");
-          banner.hidden = false;
-          banner.className = "banner invalid";
-          banner.textContent = "Cannot load dashboard data - retrying...";
+          var bubble = $("banner");
+          bubble.className = "bubble bubble-alert";
+          bubble.textContent = "Cannot load dashboard data - retrying...";
         }
       });
   }
@@ -3336,14 +3595,96 @@ DASHBOARD_HTML = """<!doctype html>
       draftFor(selected, scope)[key] = t.value;
     });
     // P1.5 nav persistence: signing out forgets this tab's navigation state.
-    var signOut = document.querySelector('.session a[href="/admin/logout"]');
+    var signOut = document.querySelector('a[href="/admin/logout"]');
     if (signOut) {
       signOut.addEventListener("click", function () { navClear(); });
     }
   }
 
+  // ---- fleet rates modal (P1.5 layout, 22 December 2026) -----------------
+  // The header button opens the native dialog; the close button, the Escape
+  // key and a backdrop click all close it — the close event releases the
+  // background-scroll lock and restores focus to the button. Telemetry
+  // updates patch the rows in place: the modal is never rebuilt, never
+  // closed by a poll, and its scroll position survives updates.
+  var ratesLastFocus = null;
+
+  function openRatesModal(trigger) {
+    var modal = $("rates-modal");
+    ratesLastFocus = trigger || null;
+    modal.showModal();
+    document.body.classList.add("modal-open");
+    // P1.5 nav persistence: the modal's open state persists across refreshes
+    // like every other disclosure (public mode: navSave is gated, so the
+    // anonymous view never writes it).
+    navState.rates = true;
+    navSave(navState);
+  }
+
+  function wireRatesModal() {
+    var modal = $("rates-modal");
+    var button = $("fleet-rates-btn");
+    var close = $("rates-close");
+    button.addEventListener("click", function () { openRatesModal(button); });
+    close.addEventListener("click", function () { modal.close(); });
+    // A click whose target is the dialog element itself is the backdrop —
+    // the card fills the dialog box, so clicks inside it never match.
+    modal.addEventListener("click", function (ev) {
+      if (ev.target === modal) { modal.close(); }
+    });
+    modal.addEventListener("close", function () {
+      document.body.classList.remove("modal-open");
+      if (ratesLastFocus) { ratesLastFocus.focus(); ratesLastFocus = null; }
+      navState.rates = false;
+      navSave(navState);
+    });
+  }
+
+  // ---- theme (light/dark/system, P1.5, 22 December 2026) -----------------
+  // The saved preference drives the data-theme attribute; "system" (the
+  // default) follows the OS and stays live. Browser-local storage only —
+  // never a credential or telemetry value. The head script already applied
+  // the preference before first paint; this reconciles the control.
+  function wireTheme() {
+    var select = $("theme-select");
+    var query = window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    function saved() {
+      try {
+        var t = window.localStorage.getItem("strata-gateway.theme");
+        return (t === "light" || t === "dark") ? t : "system";
+      } catch (err) { return "system"; }
+    }
+    function apply(pref) {
+      var dark = pref === "dark"
+        || (pref === "system" && query && query.matches);
+      document.documentElement.setAttribute("data-theme",
+                                            dark ? "dark" : "light");
+    }
+    if (select) {
+      select.value = saved();
+      select.addEventListener("change", function () {
+        var pref = (select.value === "light" || select.value === "dark")
+          ? select.value : "system";
+        try { window.localStorage.setItem("strata-gateway.theme", pref); }
+        catch (err) { }
+        apply(pref);
+      });
+    }
+    apply(saved());
+    if (query) {
+      var onSystem = function () {
+        if (saved() === "system") { apply("system"); }
+      };
+      if (query.addEventListener) { query.addEventListener("change", onSystem); }
+      else if (query.addListener) { query.addListener(onSystem); }
+    }
+  }
+
   wireEvents();
   wireGatewayToggle();
+  wireRatesModal();
+  wireTheme();
   tick();
   setInterval(tick, 1000);
 })();
@@ -3363,11 +3704,29 @@ DISABLED_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{PAGE_TITLE}}</title>
+<script>
+  (function () {
+    // P1.5 theme: apply the saved preference before the first paint so this
+    // page never flashes; the default follows the OS ("system").
+    var theme = "dark";
+    try {
+      var saved = window.localStorage.getItem("strata-gateway.theme");
+      if (saved === "light" || saved === "dark") { theme = saved; }
+      else if (window.matchMedia
+               && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        theme = "light";
+      }
+    } catch (err) { }
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
 <style>
-  :root { --bg: #14161a; --surface: #1a1e24; --line: #2a2e36;
-          --ink: #e8eaee; --muted: #8a919e; --blue: #3aa9ff;
+  :root { --bg: #14161a; --surface: #1a1e24; --surface-2: #22262d;
+          --line: #2a2e36; --ink: #e8eaee; --muted: #8a919e; --blue: #3aa9ff;
           --font: system-ui, -apple-system, "Segoe UI", Roboto,
                   "Helvetica Neue", Arial, sans-serif; }
+  [data-theme="light"] { --bg: #eef0f4; --surface: #ffffff; --surface-2: #e4e7ee;
+          --line: #c3c9d4; --ink: #171a20; --muted: #4c5566; --blue: #155fc0; }
   * { box-sizing: border-box; }
   body { font-family: var(--font); background: var(--bg); color: var(--ink);
          margin: 0; padding: 1rem clamp(12px, 2vw, 24px); font-size: 14px; }
@@ -3378,7 +3737,17 @@ DISABLED_HTML = """<!doctype html>
   .topbar h1 { font-size: 1.2rem; margin: 0; }
   .notice { background: #2d2a12; border: 1px solid #f9a825; border-radius: 6px;
             padding: 0.8rem 1rem; }
+  [data-theme="light"] .notice { background: #fdf3dd; border-color: #b97e00; }
   .signin { margin-top: 1rem; }
+  /* The sign-in option matches the dashboard header's Sign in button. */
+  .signin a { display: inline-flex; align-items: center; height: 1.9rem;
+              padding: 0 0.9rem; border-radius: 6px; border: 1px solid #2b5c8f;
+              background: var(--surface-2); color: #9cd0ff; font-size: 0.85rem;
+              text-decoration: none; }
+  .signin a:hover { background: #12233a; border-color: var(--blue); }
+  .signin a:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  [data-theme="light"] .signin a { border-color: #8fb3dd; color: #155fc0; }
+  [data-theme="light"] .signin a:hover { background: #e3eefb; }
 </style>
 </head>
 <body>

@@ -318,46 +318,56 @@ def _unlock_html(error: str = "", page_title: str = DEFAULT_PAGE_TITLE) -> str:
             .replace("{{PAGE_TITLE}}", _html_escape(page_title)))
 
 
-# P1.7: page notes per mode. The dual (legacy) texts reproduce the previous
-# output byte-for-byte; single-port texts describe the shared endpoint.
-_DASHBOARD_NOTE_DUAL = "Private admin listener"
-_DASHBOARD_NOTE_SINGLE = "Gateway dashboard"
-_PUBLIC_HEADER_DUAL = "Public read-only listener &mdash; no credentials required."
-_PUBLIC_HEADER_SINGLE = ("Public monitoring &mdash; no credentials required."
-                         ' <a href="/admin/unlock">Unlock admin access</a>')
-
-
+# P1.5 layout (22 December 2026): the header carries no verbose session
+# descriptions. The status bubble conveys the viewer's mode; the far-right
+# action group holds only the authentication control (the Fleet rates
+# button and the theme control are static template parts). Sign out keeps
+# the GET /admin/logout route; Sign in keeps /admin/unlock and appears only
+# where sign-in is supported — single-port mode; the legacy public-only
+# listener intentionally has no authentication.
 def _session_html(single_port: bool, public_mode: bool) -> str:
-    """The header session slot (P1.7 follow-up, 21 December 2026).
+    """The header's far-right authentication control, button-styled."""
+    if public_mode:
+        if not single_port:
+            return ""            # legacy public listener: no unlock offered
+        return '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>'
+    return '<a href="/admin/logout" class="btn btn-signout">Sign out</a>'
 
-    Signed-in owners keep the previous note and the sign-out control
-    byte-for-byte; anonymous visitors get the public note, with the unlock
-    link only where sign-in is supported (single-port mode — the legacy
-    public listener never offers unlock).
+
+def _status_bubble_html(public_mode: bool) -> str:
+    """The header status bubble, inline with the page title.
+
+    Authenticated: the configuration bubble starts in its reloading state —
+    the live script takes over (valid / reloading / invalid / restart).
+    Public: "Public monitoring" in the same rounded bubble language with a
+    green tint and a read-only tooltip; no private configuration
+    information is emitted for anonymous visitors.
     """
     if public_mode:
-        return _PUBLIC_HEADER_SINGLE if single_port else _PUBLIC_HEADER_DUAL
-    note = _DASHBOARD_NOTE_SINGLE if single_port else _DASHBOARD_NOTE_DUAL
-    return (note + " &mdash; signed in via session cookie."
-            ' <a href="/admin/logout">Sign out</a>')
+        return ('<span id="banner" class="bubble bubble-public" role="status"'
+                ' title="Read-only monitoring">Public monitoring</span>')
+    return ('<span id="banner" class="bubble bubble-config reloading"'
+            ' role="status">Loading&hellip;</span>')
 
 
 def _dashboard_html(single_port: bool,
                     page_title: str = DEFAULT_PAGE_TITLE,
                     public_mode: bool = False) -> str:
     """The dashboard page (P1.7 single-port + the P1.7 follow-up unified
-    public monitoring).
+    public monitoring; P1.5 layout, 22 December 2026).
 
     ``public_mode`` renders the SAME Monitor components for anonymous
-    visitors — no second implementation: the session slot carries the
-    public note instead of the sign-out control, the title gains the
-    public suffix, and the emitted script switches to the public polling
-    branch (``PUBLIC_MODE``). The title is substituted last so a
-    configured title containing another placeholder is never rescanned.
+    visitors — no second implementation: the status bubble carries the
+    public-monitoring indicator instead of the configuration bubble, the
+    action group carries Sign in instead of Sign out, and the emitted
+    script switches to the public polling branch (``PUBLIC_MODE``). The
+    title is substituted last so a configured title containing another
+    placeholder is never rescanned.
     """
     return (DASHBOARD_HTML
             .replace("{{TITLE_SUFFIX}}",
                      " &mdash; public monitoring" if public_mode else "")
+            .replace("{{STATUS_BUBBLE}}", _status_bubble_html(public_mode))
             .replace("{{SESSION}}", _session_html(single_port, public_mode))
             .replace("{{PUBLIC_MODE}}", "true" if public_mode else "false")
             .replace("{{PAGE_TITLE}}", _html_escape(page_title)))

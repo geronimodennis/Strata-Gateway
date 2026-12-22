@@ -281,9 +281,10 @@ async def test_owner_toggle_gates_monitoring_and_persists(make_config,
                 text = await resp.text()
             assert "var PUBLIC_MODE = true;" in text
             assert "Public monitoring" in text
-            assert "Unlock admin access" in text
-            # Anonymous: no sign-out control in the session slot.
-            assert '<a href="/admin/logout">Sign out</a>' not in text
+            # P1.5 layout: the far-right action group carries the Sign in
+            # control (single-port mode) and no sign-out control.
+            assert '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>' in text
+            assert '<a href="/admin/logout" class="btn btn-signout">Sign out</a>' not in text
             # The owner's own dashboard still renders (admin mode).
             async with s.get(h["priv_origin"] + "/admin",
                              headers=AUTH) as resp:
@@ -394,7 +395,12 @@ async def test_dual_mode_shared_state_gates_public_listener(make_config,
                              headers=HTML) as resp:
                 text = await resp.text()
             assert "var PUBLIC_MODE = true;" in text
-            assert "Public read-only listener" in text
+            # P1.5 layout: the status bubble carries the public-monitoring
+            # indicator; the legacy public listener offers no unlock, so the
+            # action group renders no authentication control at all.
+            assert "Public monitoring" in text
+            assert '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>' not in text
+            assert '<a href="/admin/logout" class="btn btn-signout">Sign out</a>' not in text
             async with s.get(h["pub_origin"] + "/public/overview") as resp:
                 assert resp.status == 200
             # And the private listener keeps reporting the shared value.

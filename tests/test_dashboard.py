@@ -45,10 +45,23 @@ HARNESS = Path(__file__).with_name("dashboard_harness.js")
 requires_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 
 
+def _extract_scripts(html: str) -> list[str]:
+    """All script blocks in page order. P1.5 layout (22 December 2026): the
+    head block is the theme pre-paint snippet; the last block is the
+    dashboard script the harness exercises."""
+    return re.findall(r"<script>(.*?)</script>", html, re.S)
+
+
 def _extract_script(html: str) -> str:
-    match = re.search(r"<script>(.*)</script>", html, re.S)
-    assert match is not None, "no <script> block found"
-    return match.group(1)
+    blocks = _extract_scripts(html)
+    assert blocks, "no <script> block found"
+    return blocks[-1]
+
+
+def _extract_head_script(html: str) -> str:
+    blocks = _extract_scripts(html)
+    assert blocks, "no <script> block found"
+    return blocks[0]
 
 
 def _run_harness(scenario: str, script: str, tmp_path,
@@ -67,13 +80,20 @@ def _run_harness(scenario: str, script: str, tmp_path,
 def _harness_env(**nav) -> dict:
     """Subprocess environment for the nav-persistence scenarios. ``seed`` is
     the raw sessionStorage value for the nav key (simulates a refresh whose
-    state carried over); ``no_storage`` removes sessionStorage entirely."""
+    state carried over); ``no_storage`` removes sessionStorage entirely.
+    P1.5 theme scenarios: ``theme`` pre-populates the saved
+    strata-gateway.theme preference; ``system_dark`` makes matchMedia report
+    a dark OS colour scheme (what the "system" theme follows)."""
     import os
     env = dict(os.environ)
     if "seed" in nav:
         env["SG_NAV_SEED"] = nav["seed"]
     if nav.get("no_storage"):
         env["SG_NAV_NO_STORAGE"] = "1"
+    if "theme" in nav:
+        env["SG_THEME_SEED"] = nav["theme"]
+    if nav.get("system_dark"):
+        env["SG_SYSTEM_DARK"] = "1"
     return env
 
 
@@ -350,11 +370,17 @@ def test_dashboard_scripts_parse_with_node(tmp_path):
         for name, html in (("dashboard", _dashboard_html(single_port)),
                            ("dashboard-public",
                             _dashboard_html(single_port, public_mode=True))):
-            script_file = tmp_path / f"parse-{name}-{single_port}.js"
-            script_file.write_text(_extract_script(html), encoding="utf-8")
-            proc = subprocess.run([NODE, "--check", str(script_file)],
-                                  capture_output=True, text=True, timeout=30)
-            assert proc.returncode == 0, f"{name} (single_port={single_port}): {proc.stderr}"
+            blocks = _extract_scripts(html)
+            assert len(blocks) == 2          # theme pre-paint + dashboard
+            for i, block in enumerate(blocks):
+                script_file = tmp_path / f"parse-{name}-{single_port}-{i}.js"
+                script_file.write_text(block, encoding="utf-8")
+                proc = subprocess.run([NODE, "--check", str(script_file)],
+                                      capture_output=True, text=True,
+                                      timeout=30)
+                assert proc.returncode == 0, (
+                    f"{name} block {i} (single_port={single_port}): "
+                    f"{proc.stderr}")
     # The newline escape must survive rendering as a JavaScript literal:
     # Python consumed it once (the original defect) and the join broke.
     assert 'lines.join("\\n")' in _dashboard_html(True)
@@ -366,12 +392,12 @@ def test_dashboard_admin_renders_on_first_tick(tmp_path):
     retry, the banner leaves 'Loading...' and no redirect happens."""
     from gateway.app import _dashboard_html
     out = _run_harness("admin-happy", _extract_script(_dashboard_html(True)), tmp_path)
-    assert out["banner"]["class"] == "banner valid"
-    assert "[CONFIG] Configuration valid." in out["banner"]["text"]
+    assert out["banner"]["class"] == "bubble bubble-config valid"
+    assert "Configuration valid" in out["banner"]["text"]
     assert "alpha" in out["servers"]
     assert 'data-action="details" data-server="alpha"' in out["servers"]
     assert "10.5" in out["metrics"]                    # live decode rate shown
-    assert out["meta"].startswith("updated")
+    assert out["meta"].startswith("Updated")
     assert out["redirects"] == []
     assert out["fetch_calls"] == ["/admin/config", "/admin/servers", "/admin/metrics"]
 
@@ -394,10 +420,10 @@ def test_dashboard_empty_state_renders(tmp_path):
     leaving 'Loading...' behind."""
     from gateway.app import _dashboard_html
     out = _run_harness("admin-empty", _extract_script(_dashboard_html(True)), tmp_path)
-    assert out["banner"]["class"] == "banner valid"
+    assert out["banner"]["class"] == "bubble bubble-config valid"
     assert "data-action=" not in out["servers"]        # no rows, no crash
     assert "<table>" in out["servers"]
-    assert out["meta"].startswith("updated")
+    assert out["meta"].startswith("Updated")
 
 
 @requires_node
@@ -434,15 +460,15 @@ def test_dashboard_initial_failure_shows_error_then_recovers(tmp_path):
     from gateway.app import _dashboard_html
     out = _run_harness("admin-flaky", _extract_script(_dashboard_html(True)), tmp_path)
     pre = out["pre"]
-    assert pre["banner"]["class"] == "banner invalid"
+    assert pre["banner"]["class"] == "bubble bubble-alert"
     assert pre["banner"]["text"] == "Cannot load dashboard data - retrying..."
     # P1.5 review: the failed poll names its category — all three endpoints
     # failed at the network layer, so the shared category is stated once.
     assert pre["meta"] == "poll failed (network) - retrying..."
     final = out
-    assert final["banner"]["class"] == "banner valid"
+    assert final["banner"]["class"] == "bubble bubble-config valid"
     assert 'data-action="details" data-server="alpha"' in final["servers"]
-    assert final["meta"].startswith("updated")
+    assert final["meta"].startswith("Updated")
 
 
 @requires_node
@@ -541,7 +567,7 @@ def test_dashboard_failed_poll_keeps_interaction_state(tmp_path):
     pre = out["pre"]
     # P1.5 review: the failed poll names its category (all network here).
     assert pre["meta"] == "poll failed (network) - retrying..."
-    assert pre["banner"]["class"] == "banner valid"   # not a first-load failure
+    assert pre["banner"]["class"] == "bubble bubble-config valid"   # not a first-load failure
     s = out["silent"]
     assert s["input_identity"] and s["input_value"] == "0.9"
     assert s["focus_preserved"]
@@ -730,12 +756,12 @@ def test_dashboard_poll_failures_are_classified(tmp_path):
     k = out["kinds"]
     assert k["meta"] == ("poll failed (config HTTP 503, servers invalid JSON, "
                          "metrics network) - retrying...")
-    assert k["banner"]["class"] == "banner invalid"
+    assert k["banner"]["class"] == "bubble bubble-alert"
     assert k["banner"]["text"] == "Cannot load dashboard data - retrying..."
     assert len(k["console_errors"]) == 1
     assert "dashboard poll failed" in k["console_errors"][0]
-    assert k["recovered_meta"].startswith("updated")
-    assert k["recovered_banner_class"] == "banner valid"
+    assert k["recovered_meta"].startswith("Updated")
+    assert k["recovered_banner_class"] == "bubble bubble-config valid"
 
 
 # ---------------------------------------------------------------------------
@@ -1026,7 +1052,7 @@ def test_nav_state_unavailable_storage_degrades_gracefully(tmp_path):
     from gateway.app import _dashboard_html
     out = _run_harness("admin-happy", _extract_script(_dashboard_html(True)),
                        tmp_path, env=_harness_env(no_storage=True))
-    assert out["banner"]["class"] == "banner valid"
+    assert out["banner"]["class"] == "bubble bubble-config valid"
     assert "alpha" in out["servers"]
     assert out.get("nav") is None                    # no nav activity recorded
     assert out["console_errors"] == []
@@ -1104,3 +1130,154 @@ async def test_admin_servers_payload_carries_opaque_label(make_config):
                 == by_name["beta"]["models"][0]["model_id"])
     finally:
         await teardown(h)
+
+
+# ---------------------------------------------------------------------------
+# P1.5 layout (22 December 2026): header status bubbles, the fleet rates
+# modal and the light/dark/system theme control. The harness scenarios below
+# exercise the emitted JavaScript against the new markup.
+# ---------------------------------------------------------------------------
+
+@requires_node
+def test_fleet_rates_modal_opens_closes_and_keeps_polling_single(tmp_path):
+    """The header button opens the native dialog; telemetry patches the rows
+    in place while it stays open (one normal poll per tick, no extra
+    monitoring requests); the backdrop and the X close it and focus returns
+    to the button; the open state persists like every other disclosure
+    (P1.5 layout)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-modal", _extract_script(_dashboard_html(True)),
+                       tmp_path)
+    m = out["modal"]
+    assert m["open_initial"] is False
+    assert m["open_after_click"] is True
+    assert m["body_locked"] is True               # background scroll locked
+    assert "10.5" in m["rows_after_poll"]         # live rate row present
+    assert m["streams_after_poll"] == "Active gateway streams: 2"
+    assert m["streams_class_after_poll"] == "bubble bubble-streams active"
+    assert m["open_after_poll"] is True           # stays open across polls
+    assert m["extra_requests"] == 3               # one normal tick, nothing extra
+    assert m["open_after_backdrop"] is False      # backdrop click closes
+    assert m["body_unlocked"] is True
+    assert m["open_after_close"] is False         # X closes
+    assert m["focus_restored"] is True            # focus returns to the button
+    assert m["console_errors"] == []
+    # The open state persisted while open and was cleared on close.
+    assert json.loads(m["nav_after_open"][NAV_KEY])["rates"] is True
+    assert json.loads(m["nav_after_close"][NAV_KEY])["rates"] is False
+
+
+@requires_node
+def test_public_monitoring_disabled_with_modal_open_clears_says_so(tmp_path):
+    """The owner disables monitoring while the public visitor has the fleet
+    rates modal open: the 401 tick closes the modal, clears every displayed
+    value, removes the status containers and the monitoring control,
+    releases the scroll lock, restores focus and says so on the bubble
+    (P1.5 layout)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("public-disabled-modal",
+                       _extract_script(_dashboard_html(True, public_mode=True)),
+                       tmp_path)
+    pre = out["pre"]
+    assert pre["banner"]["text"] == "Public monitoring"   # live before 401
+    assert pre["statusrow_hidden"] is False
+    m = out["modal"]
+    assert m["open_before"] is True
+    assert m["body_locked"] is True
+    assert m["open_after"] is False               # modal closed by the 401
+    assert m["body_unlocked"] is True
+    assert m["focus_restored"] is True
+    assert m["console_errors"] == []
+    # After the disabled state: the bubble says so, the containers and the
+    # monitoring control are removed and every displayed value is cleared.
+    assert out["banner"]["class"] == "bubble bubble-alert"
+    assert out["banner"]["text"] == "Public monitoring is disabled."
+    assert out["statusrow_hidden"] is True
+    assert out["rates_btn_hidden"] is True
+    assert out["metrics"] == ""                   # rate rows cleared
+    assert out["streams"]["text"] == ""
+    assert out["meta"] == ""
+
+
+@requires_node
+def test_theme_preference_applies_and_follows_system(tmp_path):
+    """The saved browser-local preference drives data-theme; "system" (the
+    default) follows the OS colour scheme live. No preference is ever
+    written until the owner changes the control (P1.5 theme)."""
+    from gateway.app import _dashboard_html
+    html = _dashboard_html(True)
+    # Default: nothing saved -> system follows the OS (light here).
+    out = _run_harness("admin-happy", _extract_script(html), tmp_path)
+    assert out["theme"] == "light"
+    assert out["theme_storage"] == {}
+    # A saved light preference wins over a dark OS.
+    out = _run_harness("admin-happy", _extract_script(html), tmp_path,
+                       env=_harness_env(theme="light", system_dark=True))
+    assert out["theme"] == "light"
+    # A saved dark preference applies even on a light OS.
+    out = _run_harness("admin-happy", _extract_script(html), tmp_path,
+                       env=_harness_env(theme="dark"))
+    assert out["theme"] == "dark"
+    # System preference follows a dark OS.
+    out = _run_harness("admin-happy", _extract_script(html), tmp_path,
+                       env=_harness_env(theme="system", system_dark=True))
+    assert out["theme"] == "dark"
+    assert out["console_errors"] == []
+
+
+@requires_node
+def test_theme_control_change_persists_preference(tmp_path):
+    """Changing the theme control persists the choice under
+    strata-gateway.theme and applies it live (P1.5 theme)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-theme-change",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    t = out["theme_out"]
+    assert t["initial_theme"] == "light"          # system default, light OS
+    assert t["control_value"] == "system"         # control mirrors the saved value
+    assert t["storage"] == {}                     # nothing written until changed
+    assert t["theme_after_change"] == "light"
+    assert t["storage_after_change"] == {"strata-gateway.theme": "light"}
+    assert out["console_errors"] == []
+
+
+@requires_node
+def test_config_bubble_invalid_state_and_diagnostics(tmp_path):
+    """P1.5 layout: an invalid reload marks the bubble (invalid state), keeps
+    the last valid configuration retained and expands the diagnostics below
+    the header — the backend's path-qualified message is never doubled
+    (the message already carries the path; the prefix is for parse errors
+    that carry none)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-cfg-invalid",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    assert out["banner"]["class"] == "bubble bubble-config invalid"
+    assert out["banner"]["text"] == (
+        "Configuration invalid · Last valid configuration retained")
+    assert out["cfg_details"]["hidden"] is False
+    text = out["cfg_details"]["text"]
+    assert "[ERROR] Reload failed — invalid configuration." in text
+    assert "servers[0]: unknown keys bogus_key" in text
+    assert "servers[0]: servers[0]:" not in text      # path not doubled
+    assert "[INFO] Previous configuration remains active." in text
+    # the fleet stays live on the last known good configuration
+    assert "alpha" in out["servers"]
+    assert out["console_errors"] == []
+
+
+@requires_node
+def test_config_bubble_restart_required_state(tmp_path):
+    """P1.5 layout: restart-required fields take the bubble (restart state)
+    and say so; the base status line is preserved verbatim in the
+    diagnostics below the header."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-cfg-restart",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    assert out["banner"]["class"] == "bubble bubble-config restart"
+    assert out["banner"]["text"] == "Restart required"
+    assert out["cfg_details"]["hidden"] is False
+    text = out["cfg_details"]["text"]
+    assert "Configuration valid · Last reload:" in text   # base line kept
+    assert "[INFO] Restart required for: listen, port." in text
+    assert "alpha" in out["servers"]
+    assert out["console_errors"] == []

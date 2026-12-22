@@ -40,9 +40,18 @@
 //   admin-nav-expired  confirmed session expiry clears the saved state
 //   public-happy       public page renders the sanitized snapshot
 //   public-fail        public page shows "reconnecting..." and keeps polling
+//   admin-modal        fleet rates modal: open, live update while open,
+//                      backdrop/X close, focus restoration, scroll lock
+//   admin-theme-change theme control: saved preference mirrored, change
+//                      persists under strata-gateway.theme and applies live
+//   public-disabled-modal owner disables monitoring while the public modal
+//                      is open: close, clear, remove controls, say so
 //
 // P1.5 nav scenarios read SG_NAV_SEED (the raw sessionStorage value for the
 // nav key — seed a refresh) and SG_NAV_NO_STORAGE=1 (unavailable storage).
+// P1.5 theme scenarios read SG_THEME_SEED (the saved strata-gateway.theme
+// value) and SG_SYSTEM_DARK=1 (a dark OS colour scheme the "system" theme
+// follows).
 
 const fs = require("fs");
 const vm = require("vm");
@@ -216,6 +225,17 @@ class Element {
       contains(name) {
         return (" " + el.className + " ").indexOf(" " + name + " ") >= 0;
       },
+      // P1.5 layout: the fleet rates modal locks background scrolling via
+      // body.classList.add/remove("modal-open").
+      add(name) {
+        if (!this.contains(name)) {
+          el.className = el.className ? el.className + " " + name : name;
+        }
+      },
+      remove(name) {
+        el.className = (" " + el.className + " ")
+          .split(" " + name + " ").join(" ").trim();
+      },
     };
   }
   get hidden() { return this.hasAttribute("hidden"); }
@@ -280,6 +300,13 @@ class Element {
   focus() { documentStub.activeElement = this; }
   blur() {
     if (documentStub.activeElement === this) { documentStub.activeElement = null; }
+  }
+  // Native <dialog> subset (P1.5 fleet rates modal): showModal/close and the
+  // close event. `open` is a plain property, mirroring how the harness
+  // already tracks <details> disclosure state.
+  showModal() { this.open = true; }
+  close() {
+    if (this.open) { this.open = false; this.dispatch("close", {}); }
   }
   addEventListener(type, fn) {
     (this._listeners[type] = this._listeners[type] || []).push(fn);
@@ -370,16 +397,26 @@ function el(id) {
   return elements[id];
 }
 
-// Mirror the rendered markup: the banner starts on "Loading...".
+// Mirror the rendered markup (P1.5 layout, 22 December 2026): the
+// configuration bubble starts on "Loading..." in the reloading state (the
+// bubble replaces the old banner), the status-row bubbles start empty and
+// the diagnostics panel starts hidden. Every other static id (statusrow,
+// theme-select, fleet-rates-btn, rates-modal, rates-close, rates-body) is
+// created on demand by getElementById exactly as before.
 el("banner").textContent = "Loading\u2026";
-el("banner").className = "banner reloading";
-// P1.5 nav persistence: mirror the static topbar (the real page renders
-// ".session" with the Sign out link in ADMIN_HTML) so the harness can click
-// it and prove logout clears the persisted navigation state.
-const sessionBar = new Element("div");
-sessionBar.setAttribute("class", "session");
+el("banner").className = "bubble bubble-config reloading";
+el("cfg-details").hidden = true;
+el("meta").className = "bubble bubble-meta";
+el("streams").className = "bubble bubble-streams";
+// P1.5 nav persistence: mirror the docked action group with the Sign out
+// control so the harness can click it and prove logout clears the persisted
+// navigation state (P1.5 layout: the anchor is button-styled and carries no
+// verbose session description).
+const sessionBar = new Element("span");
+sessionBar.setAttribute("class", "topbar-actions");
 const signOutLink = new Element("a");
 signOutLink.setAttribute("href", "/admin/logout");
+signOutLink.setAttribute("class", "btn btn-signout");
 signOutLink.appendChild(new TextNode("Sign out"));
 sessionBar.appendChild(signOutLink);
 elements["session"] = sessionBar;
@@ -408,8 +445,31 @@ const sessionStorageStub =
     : process.env.SG_NAV_SEED);
 const storageAvailable = !process.env.SG_NAV_NO_STORAGE;
 
+// P1.5 theme: the browser-local theme preference ("strata-gateway.theme",
+// values system/light/dark). SG_THEME_SEED pre-populates it (simulates a
+// saved choice); SG_SYSTEM_DARK=1 makes matchMedia report a dark OS, which
+// the "system" theme follows. The same storage-availability switch applies.
+function makeKvStorage(entries) {
+  const map = Object.create(null);
+  for (const k in (entries || {})) { map[k] = String(entries[k]); }
+  return {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null),
+    setItem: (k, v) => { map[k] = String(v); },
+    removeItem: (k) => { delete map[k]; },
+    dump: () => Object.assign(Object.create(null), map),
+  };
+}
+const localStorageStub = makeKvStorage(
+  process.env.SG_THEME_SEED
+    ? { "strata-gateway.theme": process.env.SG_THEME_SEED } : null);
+const SYSTEM_DARK = process.env.SG_SYSTEM_DARK === "1";
+
 const documentStub = {
   activeElement: null,
+  // P1.5 layout/theme: the modal locks background scrolling on body and
+  // the theme scripts set data-theme on the document element.
+  body: new Element("body"),
+  documentElement: new Element("html"),
   createElement(tag) { return new Element(tag); },
   getElementById(id) {
     for (const key in elements) {
@@ -836,13 +896,30 @@ function typeInDetail(input, value) {
 function snapshot() {
   const banner = elements["banner"];
   const servers = elements["servers"];
-  const metrics = elements["metrics"];
+  const ratesBody = elements["rates-body"];
   const detail = elements["detail"];
   const meta = elements["meta"];
+  const streams = elements["streams"];
+  const modal = elements["rates-modal"];
+  const cfgDetails = elements["cfg-details"];
+  const actions = elements["session"];
   return {
     banner: banner ? { class: banner.className, text: banner.textContent } : null,
     servers: servers ? servers.innerHTML : "",
-    metrics: metrics ? metrics.innerHTML : "",
+    // P1.5 layout: the fleet rates table moved into the modal dialog; the
+    // snapshot keeps the historical "metrics" key pointing at its rows so
+    // existing rate assertions stay meaningful.
+    metrics: ratesBody ? ratesBody.innerHTML : "",
+    rates_open: modal ? !!modal.open : null,
+    streams: streams
+      ? { class: streams.className, text: streams.textContent } : null,
+    statusrow_hidden: !!el("statusrow").hidden,
+    rates_btn_hidden: !!el("fleet-rates-btn").hidden,
+    cfg_details: cfgDetails
+      ? { hidden: !!cfgDetails.hidden, text: cfgDetails.textContent } : null,
+    theme: documentStub.documentElement.getAttribute("data-theme"),
+    theme_storage: storageAvailable ? localStorageStub.dump() : null,
+    actions: actions ? actions.innerHTML : "",
     detail: detail ? detail.innerHTML : "",
     meta: meta ? meta.textContent : "",
     redirects: redirects.slice(),
@@ -867,14 +944,14 @@ function navRestoreSnapshot() {
     panes[paneEls[i].getAttribute("data-pane")] = paneEls[i].hidden;
   }
   const diags = detail.querySelectorAll("details.diag");
-  const rates = elements["metrics"].querySelector("details.fleet-rates");
+  const modal = elements["rates-modal"];
   return {
     restored: !!worker,
     who: worker ? worker.querySelector(".detail-who").textContent : null,
     panes_hidden: panes,
     diag_open: diags.length > 0 ? !!diags[0].open : null,
     hist_open: diags.length > 1 ? !!diags[1].open : null,
-    rates_open: rates ? !!rates.open : null,
+    rates_open: modal ? !!modal.open : null,
     session_storage: sessionStorageStub.dump(),
     console_errors: consoleErrors.slice(),
   };
@@ -967,7 +1044,8 @@ async function runSilentScenario() {
       && !!monitorPane && monitorPane.hidden,
     selection_preserved:
       elements["detail"].textContent.indexOf("Server: alpha") >= 0,
-    values_updated: elements["metrics"].innerHTML.indexOf("25.5") >= 0,
+    values_updated: elements["rates-body"]
+      && elements["rates-body"].innerHTML.indexOf("25.5") >= 0,
     experts_row: expertsRow,
     ram_row: ramRow,
   };
@@ -1004,13 +1082,15 @@ let readOut = null;
 let parityOut = null;
 let reqOut = null;
 let navOut = null;
+let modalOut = null;
+let themeOut = null;
 
 (async function main() {
   let quotedName = null;
 
   if (scenario === "admin-happy" || scenario === "admin-quoted"
       || scenario === "admin-empty" || scenario === "admin-drilldown"
-      || scenario === "admin-removal") {
+      || scenario === "admin-removal" || scenario === "admin-theme-change") {
     if (scenario === "admin-quoted") {
       quotedName = 'bob\'s "lab" <x>&y';
       plan = adminPlan(CFG_OK,
@@ -1022,6 +1102,17 @@ let navOut = null;
       plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
         metricsWith("alpha"));
     }
+  } else if (scenario === "admin-cfg-invalid" || scenario === "admin-cfg-restart") {
+    // P1.5 layout: the configuration bubble's invalid and restart-required
+    // states. The fleet stays live (last known good / unchanged listener).
+    const cfg = Object.assign({}, CFG_OK,
+      scenario === "admin-cfg-invalid"
+        ? { status: "invalid", last_failure: 1734500001, failures: 1,
+            previous_active: true,
+            problems: [{ message: "servers[0]: unknown keys bogus_key",
+                         path: "servers[0]", line: null, column: null }] }
+        : { restart_required: ["listen", "port"] });
+    plan = adminPlan(cfg, serversWith("alpha", MODELS), metricsWith("alpha"));
   } else if (scenario === "admin-flaky") {
     plan = {
       "/admin/config": [fail()],
@@ -1108,9 +1199,16 @@ let navOut = null;
       plan = adminPlan(CFG_OK, { servers: both, active_streams: 0 },
         { servers: bothMetrics });
     }
-  } else if (scenario === "public-happy" || scenario === "public-fail") {
+  } else if (scenario === "admin-modal") {
+    plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+      metricsWith("alpha"));
+  } else if (scenario === "public-happy" || scenario === "public-fail"
+      || scenario === "public-disabled-modal") {
     plan = { "/public/overview": scenario === "public-happy"
-      ? [ok(PUB_OVERVIEW)] : [fail()] };
+      ? [ok(PUB_OVERVIEW)]
+      : scenario === "public-fail"
+        ? [fail()]
+        : [ok(PUB_OVERVIEW), httpFail(401)] };
   } else {
     throw new Error("unknown scenario: " + scenario);
   }
@@ -1128,6 +1226,14 @@ let navOut = null;
       // P1.5 nav persistence: per-tab sessionStorage, unless the scenario
       // simulates an unavailable store.
       ...(storageAvailable ? { sessionStorage: sessionStorageStub } : {}),
+      // P1.5 theme: the browser-local preference store and the OS colour
+      // scheme the "system" theme follows.
+      ...(storageAvailable ? { localStorage: localStorageStub } : {}),
+      matchMedia: (q) => ({
+        matches: SYSTEM_DARK && /dark/.test(String(q)),
+        addEventListener: function () {},
+        addListener: function () {},
+      }),
     },
     navigator: { clipboard: { writeText: (t) => {
       clipboardWrites.push(t);
@@ -1157,6 +1263,79 @@ let navOut = null;
     // the tab's sessionStorage must stay untouched by the public render.
     navOut = { session_storage: sessionStorageStub.dump(),
                console_errors: consoleErrors.slice() };
+  } else if (scenario === "admin-theme-change") {
+    // P1.5 theme: the reconciled control mirrors the saved preference; a
+    // change persists it under strata-gateway.theme and applies it live.
+    const select = elements["theme-select"];
+    themeOut = {
+      initial_theme: documentStub.documentElement.getAttribute("data-theme"),
+      control_value: select.value,
+      storage: storageAvailable ? localStorageStub.dump() : null,
+    };
+    select.value = "light";
+    select.dispatch("change", { target: select });
+    themeOut.theme_after_change =
+      documentStub.documentElement.getAttribute("data-theme");
+    themeOut.storage_after_change =
+      storageAvailable ? localStorageStub.dump() : null;
+  } else if (scenario === "admin-modal") {
+    // P1.5 layout: the header button opens the native dialog; telemetry
+    // updates patch the rows in place while it stays open; the backdrop and
+    // the X button close it and focus returns to the button.
+    const modal = elements["rates-modal"];
+    const btn = elements["fleet-rates-btn"];
+    const closeBtn = elements["rates-close"];
+    modalOut = { open_initial: !!modal.open };
+    btn.dispatch("click", { target: btn });
+    modalOut.open_after_click = !!modal.open;
+    modalOut.body_locked = documentStub.body.classList.contains("modal-open");
+    modalOut.nav_after_open = sessionStorageStub.dump();
+    // A poll with a changed stream count while open: rows patch, the modal
+    // stays open, and no extra monitoring request is introduced.
+    const callsBefore = fetchCalls.length;
+    plan = adminPlan(CFG_OK,
+      { servers: serversWith("alpha", MODELS).servers, active_streams: 2 },
+      metricsWith("alpha"));
+    fireTick();
+    await drain();
+    modalOut.rows_after_poll = elements["rates-body"].innerHTML;
+    modalOut.streams_after_poll = elements["streams"].textContent;
+    modalOut.streams_class_after_poll = elements["streams"].className;
+    modalOut.open_after_poll = !!modal.open;
+    modalOut.extra_requests = fetchCalls.length - callsBefore;
+    // Backdrop click (target === dialog element) closes it.
+    modal.dispatch("click", { target: modal });
+    modalOut.open_after_backdrop = !!modal.open;
+    modalOut.body_unlocked =
+      !documentStub.body.classList.contains("modal-open");
+    // Reopen; the X button closes it and restores focus.
+    btn.dispatch("click", { target: btn });
+    closeBtn.dispatch("click", { target: closeBtn });
+    modalOut.open_after_close = !!modal.open;
+    modalOut.focus_restored = documentStub.activeElement === btn;
+    modalOut.nav_after_close = sessionStorageStub.dump();
+    modalOut.console_errors = consoleErrors.slice();
+  } else if (scenario === "public-disabled-modal") {
+    // P1.5 layout: the owner disables monitoring while the public visitor
+    // has the modal open — the 401 tick closes the modal, clears the data,
+    // removes the monitoring status containers and controls, releases the
+    // scroll lock and says so on the bubble.
+    const btn = elements["fleet-rates-btn"];
+    const modal = elements["rates-modal"];
+    btn.dispatch("click", { target: btn });
+    await drain();
+    pre = snapshot();                       // public page with the modal open
+    modalOut = {
+      open_before: !!modal.open,
+      body_locked: documentStub.body.classList.contains("modal-open"),
+    };
+    fireTick();                             // 401 -> publicDisabled
+    await drain();
+    modalOut.open_after = !!modal.open;
+    modalOut.body_unlocked =
+      !documentStub.body.classList.contains("modal-open");
+    modalOut.focus_restored = documentStub.activeElement === btn;
+    modalOut.console_errors = consoleErrors.slice();
   } else if (scenario === "admin-drilldown") {
     clickDetails();
     await drain();
@@ -1395,14 +1574,17 @@ let navOut = null;
       diags[i].open = true;
       diags[i].dispatch("toggle", {});
     }
-    const rates = elements["metrics"].querySelector("details.fleet-rates");
-    if (rates) { rates.open = true; rates.dispatch("toggle", {}); }
+    // P1.5 layout: fleet rates is a modal dialog — clicking the header
+    // button opens it and persists the open state like any disclosure.
+    const ratesBtn = elements["fleet-rates-btn"];
+    ratesBtn.dispatch("click", { target: ratesBtn });
     steps.after_disclosures = sessionStorageStub.dump();
     clickOverview();
     await drain();
     steps.after_overview = sessionStorageStub.dump();
-    // Sign out clears the tab's navigation state.
-    const signOut = documentStub.querySelector('.session a[href="/admin/logout"]');
+    // Sign out clears the tab's navigation state (P1.5 layout: the Sign out
+    // control is a button-styled anchor in the docked action group).
+    const signOut = documentStub.querySelector('a[href="/admin/logout"]');
     if (signOut) { signOut.dispatch("click", { target: signOut }); }
     steps.after_signout = sessionStorageStub.dump();
     navOut = { steps: steps, console_errors: consoleErrors.slice() };
@@ -1418,6 +1600,8 @@ let navOut = null;
   if (parityOut !== null) { out.parity = parityOut; }
   if (reqOut !== null) { out.req = reqOut; }
   if (navOut !== null) { out.nav = navOut; }
+  if (modalOut !== null) { out.modal = modalOut; }
+  if (themeOut !== null) { out.theme_out = themeOut; }
   process.stdout.write(JSON.stringify(out));
 })().catch((err) => {
   console.error(String(err && err.stack || err));
