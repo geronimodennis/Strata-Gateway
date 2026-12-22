@@ -1,15 +1,15 @@
 # Strata Gateway
 
-One OpenAI-compatible endpoint for OpenCode and one dashboard for independently running
-Strata servers on Windows, locally or across Tailscale. A single asynchronous Python process
-sits in front of any number of Strata servers: it discovers their models, exposes stable
-public IDs (readable by default — `model-server-token`; the opaque secret-derived `m_`
-tokens remain valid routing keys), proxies
-chat completions with streaming and tool calls, and serves a single authenticated listener
-by default — anonymous public monitoring (owner-toggled), the admin dashboard and the model
-API on one port,
-with authorization decided server-side (legacy dual-listener mode remains an explicit
-`public_read_only_port` opt-in). It runs independently of
+Strata Gateway unifies any number of independently running Strata servers into a single
+OpenAI-compatible endpoint — one URL for OpenCode and every other client, one dashboard for
+the whole fleet. A single asynchronous Python process sits in front of your servers on
+Windows, Linux and macOS, locally or across Tailscale: it discovers their models and
+publishes them through one stable catalog — readable public IDs by default
+(`model-server-token`; the opaque secret-derived `m_` tokens remain valid routing keys) —
+proxies chat completions with streaming and tool calls to whichever server serves the model,
+and serves the admin dashboard, monitoring and the model API on one authenticated listener
+by default (legacy dual-listener mode remains an explicit `public_read_only_port` opt-in).
+It runs independently of
 inference — restarting or upgrading the gateway never touches loaded models.
 
 Dependencies: Python 3.12+ standard library and `aiohttp` only. No LiteLLM, no database,
@@ -45,7 +45,8 @@ python -m gateway --remove-model           # exclude a model (persisted)
 
 Full instructions — configuration fields, secrets, single-instance behaviour and exit
 codes, access model, hot reload, key rotation, verification and troubleshooting — are in
-[`docs/installation.md`](docs/installation.md) (verified on Windows 11, Python 3.12).
+[`docs/installation.md`](docs/installation.md) (verified on Windows 11, Python 3.12; the
+test suite runs on Windows, Linux and macOS in CI).
 
 ## How to run
 

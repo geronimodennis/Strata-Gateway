@@ -2,7 +2,9 @@
 
 For per-worker charts, native engine details and changing worker defaults, see [Monitor, About and Settings](implementation/STRATA-MONITOR-API.md). Sign in and select **Details** on a worker. Restarting the gateway clears temporary undo history.
 
-Verified on Windows 11 (build 26200) with Python 3.12, 2026-12-17. The gateway is a single
+Verified on Windows 11 (build 26200) with Python 3.12, 2026-12-17; the gateway runs on
+Windows, Linux and macOS (owner expansion, 22 December 2026) and the test suite runs on all
+three in CI. The gateway is a single
 asynchronous Python process in front of one or more Strata servers: one OpenAI-compatible
 endpoint and admin dashboard on a single listener by default (single-port mode), with
 server-side authorization deciding who sees what. It runs independently of inference —
@@ -15,7 +17,7 @@ no GPU stack, no model weights inside the gateway.
 
 | Item | Requirement |
 | --- | --- |
-| OS | Windows 10/11 (target platform). Linux/macOS also work; the single-instance lock path differs (`/tmp/strata-gateway.lock`). |
+| OS | Windows 10/11, Linux, macOS. The single-instance lock path is platform-specific: `%ProgramData%\Strata-Gateway\gateway.lock` (Windows), `/tmp/strata-gateway.lock` (Linux/macOS). Config watching is event-driven on Windows (`ReadDirectoryChangesW`) and uses an `os.stat` polling fallback on Linux/macOS. |
 | Python | 3.12 or newer |
 | Network | One free TCP port (default `8080`) in single-port mode. Legacy dual-listener deployments additionally need the explicit `public_read_only_port` (e.g. `8085`). Loopback bind by default; use Tailscale Serve for remote access. |
 | Strata servers | At least one reachable Strata server (`http(s)://host:port`). Optional: Tailscale for tailnet servers. |
@@ -29,6 +31,16 @@ git clone https://github.com/geronimodennis/Strata-Gateway.git
 cd Strata-Gateway
 python -m venv .venv
 .venv\Scripts\activate
+pip install .
+```
+
+On Linux/macOS the same steps with a POSIX shell:
+
+```bash
+git clone https://github.com/geronimodennis/Strata-Gateway.git
+cd Strata-Gateway
+python3 -m venv .venv
+source .venv/bin/activate
 pip install .
 ```
 
@@ -252,8 +264,10 @@ explicitly to `gateway.json` to preserve the legacy shape. Listener fields
 
 ## 6. Operate
 
-**Config hot reload.** Edit `gateway.json` and save: the gateway watches the file natively,
+**Config hot reload.** Edit `gateway.json` and save: the gateway watches the file,
 debounces bursts by 500 ms, validates the whole file, and swaps the live config atomically.
+On Windows the watch is event-driven (`ReadDirectoryChangesW`); on Linux/macOS an `os.stat`
+polling fallback (1 s interval) watches the file, so a change applies within roughly 1.5 s.
 The owner key, server set (including per-model alias and `display_name` changes), `pageTitle`,
 monitoring interval and probe timeout apply live;
 the old owner key is invalidated immediately. Listener fields (`listen`, `port`,

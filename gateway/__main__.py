@@ -56,7 +56,7 @@ def default_config_path(package_file=None) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="strata-gateway",
-        description="OpenAI-compatible gateway in front of Strata servers",
+        description="Unify multiple Strata servers into one OpenAI-compatible endpoint",
     )
     parser.add_argument("--config", default=None, metavar="PATH",
                         help="path to gateway.json (default: the project "

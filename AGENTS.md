@@ -22,7 +22,8 @@
     metrics, parity-tool, public-monitoring, proxy, redaction, registry, reload,
     worker-settings); run with
     `.venv\Scripts\python.exe -m pytest -q`
-    (asyncio_mode=auto, ~80 s). The suite is also green with `-W error::DeprecationWarning`.
+    (asyncio_mode=auto, ~80 s). The suite is also green with `-W error::DeprecationWarning`
+    and runs on Windows, Linux and macOS in CI.
   - `tools/` — `capture.py` (fixture capture), `bench_reload.py` (reload stress/resource
     benchmark; `--cycles N --verbose`), `parity.py` (P1.19 direct-versus-gateway live
     acceptance harness; `--server NAME`, `--skip`, `--op-timeout`, `--out`).
@@ -60,7 +61,8 @@
 
 - **Config hot reload** (`gateway/reload.py`): native `ReadDirectoryChangesW` watcher on
   Windows (correct `FILE_NOTIFY_INFORMATION` parsing — filename at offset 12, Action DWORD at
-  offset 4; `FILE_SHARE_ALL = 0x7`), `os.stat` polling fallback, 500 ms debounce, whole-config
+  offset 4; `FILE_SHARE_ALL = 0x7`); the `os.stat` polling fallback (1 s interval) is the
+  supported watcher on Linux/macOS. 500 ms debounce, whole-config
   validation before an atomic swap (`os.replace`), last known good retained on any failure,
   problems surfaced privately (terminal + `GET /admin/config` dashboard banner) with path/line/
   column and never on the public listener. Owner-key rotation applies live (per-request
@@ -229,5 +231,10 @@
   owner's gateway-wide toggle, persisted in `gateway.state.json` and failing closed.
 - Reuse Strata's HTTP/auth/dashboard components where practical; the gateway runs independently
   of inference so restarts leave loaded models intact.
-- Target platform is Windows (incl. a custom Radeon 780M HIP build); access control spans
-  Tailscale Serve/Funnel with loopback as the default bind.
+- Target platforms are **Windows, Linux and macOS** (owner expansion, 22 December 2026 — not
+  Windows-only). Windows remains the primary fleet target (incl. a custom Radeon 780M HIP
+  build); access control spans Tailscale Serve/Funnel with loopback as the default bind.
+  Platform-specific behaviour: the single-instance lock is `%ProgramData%\Strata-Gateway\
+  gateway.lock` on Windows and `/tmp/strata-gateway.lock` on POSIX (fcntl.flock); config
+  watching is event-driven (`ReadDirectoryChangesW`) on Windows and an `os.stat` polling
+  fallback (1 s) on Linux/macOS. CI runs the full suite on ubuntu, macOS and Windows.

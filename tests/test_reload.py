@@ -249,7 +249,16 @@ async def test_watcher_detects_change_and_debounces_burst(tmp_path):
         for key in ("a", "b", "c"):
             write_json(path, base_config(api_key=f"owner-key-{key}"))
             await asyncio.sleep(0.03)
-        await asyncio.sleep(0.6)                       # debounce + reload time
+        # The native watcher fires immediately; the polling fallback (used on
+        # Linux/macOS, where ReadDirectoryChangesW is unavailable) detects
+        # within its 1 s interval — so wait for convergence instead of a fixed
+        # window, then let any further debounce cycle settle before asserting.
+        deadline = time.monotonic() + 5.0
+        while (time.monotonic() < deadline
+               and not (applied and reloader.current().api_key
+                        in ("owner-key-a", "owner-key-b", "owner-key-c"))):
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)                       # settle extra reloads
         assert len(applied) <= 2                       # collapsed, not 3
         assert reloader.status().reloads == len(applied)
         assert reloader.current().api_key in ("owner-key-a", "owner-key-b",
