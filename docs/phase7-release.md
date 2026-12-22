@@ -1,5 +1,17 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.3 — 22 December 2026
+
+Published [v0.2.3](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.3)
+at `dd981ce` to [PyPI](https://pypi.org/project/strata-gateway/0.2.3/).
+[Actions run 51052913483](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51052913483)
+passed the Windows, macOS and Ubuntu suites, build, Trusted Publishing and
+post-publish checks. `python -m twine check --strict dist/*` and
+`python tools/check_release.py --published` verified metadata, README, both
+distribution hashes, clean installation, `pip check` and both CLI help commands.
+The published README, SVG and three badges rendered in Chromium. Remaining
+Phase 7 acceptance items below retain their individual status.
+
 **Independent review, 19 December 2026 — acceptance pending. Release-blocker pass, 20 December 2026:** P0.5 is **BLOCKED** (atomic worker admission binding identity to generation needs the native Strata engine — no native change authorized; the two-layer mitigation is unchanged and verified). P1.19's harness is **strengthened** (expected success statuses, complete nested validation via `full_tree()`, strict/replay modes, negative-scenario checks); the first live re-run exposed four harness defects (stream id-check TypeError, divergence-direction swap, model-detail extension comparison, cross-run tool-id equality) — all fixed with regressions; the **final live re-run on strata-ally passed 110 checks: 0 failed, 8 recorded, 102 passed — all 16 operations PASS**. P1.18 remains open (immutable artifact content + worker-revision binding). P1.5 navigation persistence is implemented and browser-verified (12-item acceptance); P1.5 stays VERIFY for Dennis's final acceptance and the remaining live paired comparisons. Full suite **342 passed, 0 failed, 0 skipped** (`-W error::DeprecationWarning`). The Ally report contains 82 passing checks and four observations. Its image test confirms disabled behavior. The retained reports/parity-2026-12-18.json contains 28 operations and 90 checks (70 passed, 14 failed, six recorded). The historical 158-check success below is unverified against the retained file. A model name shared across workers cannot establish routing. See P0.5, P1.18 and P1.19 in the [review tracker](review/REVIEW-TRACKER.md). Earlier results below are historical claims.
 
 

@@ -587,6 +587,14 @@ Worker reorder and duplicate model names are covered structurally: navigation ke
 
 ## Release verification
 
+**22 December 2026 — PyPI automation DONE.** [v0.2.3](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.3)
+at `dd981ce`: Windows `python -m pytest -q -W error::DeprecationWarning -p no:cacheprovider --basetemp=<fresh-dir>`
+passed 453 tests. [Run 51052913483](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51052913483)
+passed all three OS jobs, build, publish and verify. `python tools/check_release.py --published`
+confirmed the [PyPI release](https://pypi.org/project/strata-gateway/0.2.3/),
+both file hashes, Markdown description and clean CLI install. Confirmed the
+rendered description, logo and badges in Chromium. See the [release report](../phase7-release.md).
+
 **22 December 2026 — PyPI automation (VERIFY).** On Windows, base `3b88c51`
 plus `.github/workflows/pypi.yml`, `AGENTS.md` and `tools/check_release.py`:
 `actionlint .github/workflows/pypi.yml` passed (1.7.12). `python tools/check_release.py
