@@ -1,5 +1,33 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.5 — 23 December 2026
+
+Published [GitHub release v0.2.5](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.5)
+at `4ffaa57b6d0bb0e4f0289cd9ca6895b641c1d072`. This release carries the
+R1–R8 dashboard and security fixes from 0.2.4 plus the R7/R8 follow-ups and
+Fleet rates dialog width fix. The configured `pageTitle` is visible beside the
+SVG logo (sized to the heading's cap height), the unlock page uses a house icon
+for Home, and CI logs now report skip reasons. Native P0.5 atomic admission
+remains outstanding.
+
+Local strict pytest: 497 passed. `python -m build`,
+`python -m twine check --strict` on both files and
+`python tools/check_release.py --dist <fresh-dir>` passed. [Manual
+validation](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51261070515)
+passed Ubuntu, macOS and Windows (496 passed, one skip each) and built both
+distributions. The skip is
+`test_tailnet_peer_plain_http_is_admitted_like_any_peer` because hosted
+runners have no Tailscale interface.
+
+The [release workflow](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51277542018)
+passed all three OS test jobs (496 passed, one Tailscale skip each), tag/version
+consistency, strict build checks, Trusted Publishing and
+`tools/check_release.py --published` (README, both SHA-256 hashes, clean PyPI
+install, `pip check`, CLI and module help). The [PyPI release](https://pypi.org/project/strata-gateway/0.2.5/)
+serves both the wheel and sdist; the API confirms the description includes the
+logo, badges, installation command and guide link. PyPI served a Client
+Challenge in Chrome, so visual rendering remains unverified.
+
 ## 0.2.4 — 23 December 2026
 
 See [R1–R8](review/REVIEW-TRACKER.md#independent-code-review--22-december-2026)

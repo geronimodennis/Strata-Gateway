@@ -46,7 +46,8 @@ SVG house; the dashboards retain the Strata logo.
 title after the SVG. The dashboards now group both together and size the logo
 artwork to the capital letters. Chrome measured 41 × 15.4 px of artwork and
 a 9.9 px gap before “Dengero Lab” on both pages at 1300 and 375 px, without
-horizontal page overflow. All 66 dashboard tests passed. This follows v0.2.4.
+horizontal page overflow. All 66 dashboard tests passed. This was released
+in v0.2.5.
 
 The Strata-ally session stopped when the model became unavailable. The local
 review resumed from 472 passing tests. It uncovered a remaining alias takeover
@@ -96,6 +97,20 @@ build, Trusted Publishing and `tools/check_release.py --published` including
 README, distribution hashes and clean CLI install. Both files are live on
 [PyPI 0.2.4](https://pypi.org/project/strata-gateway/0.2.4/). Metadata links
 confirmed via API; visual inspection blocked by PyPI's Client Challenge.
+
+**Release verification v0.2.5 — published.** [v0.2.5](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.5)
+at `4ffaa57` includes the R7 visible-title and R8 Home-correction follow-ups
+and the Fleet rates dialog width fix. Local strict pytest passed 497; build,
+strict Twine and `tools/check_release.py` passed. [Manual validation](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51261070515)
+passed Ubuntu, macOS and Windows (496 passed, one skip each: the Tailscale
+peer test is skipped because hosted runners have no Tailscale interface) and
+built both distributions. The [release workflow](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51277542018)
+passed all three OS jobs, tag/version verification, strict build checks,
+Trusted Publishing and `tools/check_release.py --published` (README, both
+SHA-256 hashes, clean install and both CLI entry points). Both files are live
+on [PyPI 0.2.5](https://pypi.org/project/strata-gateway/0.2.5/). Metadata
+links confirmed via API; visual inspection remains blocked by PyPI's Client
+Challenge. P0.5 remains blocked.
 
 ## Independent review of unresolved items - 20 December 2026
 
