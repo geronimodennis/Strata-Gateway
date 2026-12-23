@@ -43,7 +43,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --group dev .
       - name: Run the suite
-        run: python -m pytest -q -W error::DeprecationWarning
+        run: python -m pytest -q -rs -W error::DeprecationWarning
 
   build:
     needs: test
