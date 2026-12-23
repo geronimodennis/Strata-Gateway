@@ -12,7 +12,7 @@ import pytest
 
 from gateway.mock_server import MockModel, MockState
 from gateway.registry import (Registry, ServerInfo, ServerState, ServerUnavailable,
-                              StaleIdentity, UnknownModel, Route,
+                              StaleIdentity, UnknownModel, Route, AmbiguousIdError,
                               WORKER_IDENTITY_OK, WORKER_IDENTITY_STALE,
                               WORKER_IDENTITY_UNKNOWN,
                               _effort_levels_from_template, _native_caps_from_props,
@@ -435,6 +435,7 @@ def test_merge_collision_defense(make_config):
     snap = reg._merge(infos, cfg)
     assert list(snap.routes) == [pid("x", "y")]
     assert snap.routes[pid("x", "y")].server == "a"
+    assert snap.server("b").routes == ()
 
 
 async def test_empty_server_list_keeps_snapshot_serving(make_config):
@@ -694,6 +695,160 @@ async def test_alias_resolves_to_pinned_server_and_model(two_servers, make_confi
 
 
 # ---------------------------------------------------------------------------
+# R1 (P0): the computed ID namespace is reserved — aliases never shadow a
+# computed ID of a different (server, model), in either direction
+# ---------------------------------------------------------------------------
+
+def _readable(server: str, model: str) -> str:
+    """The readable public ID a (server, model) route publishes under
+    ID_SECRET: the mock reports no native ``name``, so the readable model
+    component is the safe native id and the server component the logical
+    display name (exactly what :meth:`Registry._merge` computes)."""
+    from gateway.ids import readable_model_id
+    return readable_model_id(ID_SECRET, server, model, model, server)
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+async def test_alias_shadowing_reserved_id(two_servers, make_config, opaque):
+    from gateway.config import ConfigError
+    (a, _), (b, _) = two_servers
+    key = (pid if opaque else _readable)("alpha", "qwen4-iq3-s")
+    alpha = {"name": "alpha", "origin": a}
+    beta = {"name": "beta", "origin": b, "models": [
+        {"id": "qwen4-iq3-s", "alias": key}]}
+    reg = Registry(make_config([alpha]), id_secret=ID_SECRET)
+    try:
+        await reg.probe_all()
+        for servers in ([alpha, beta], [beta], [beta, alpha]):
+            with pytest.raises(ConfigError, match="reserved computed"):
+                make_config(servers)
+        assert reg.catalog_route(key).server == "alpha"
+        assert (await reg.admit(key))[0].server == "alpha"
+        await reg.apply_config(make_config([{"name": "beta", "origin": b}]))
+        assert reg.catalog_route(key) is None
+        await reg.apply_config(make_config([alpha]))
+        assert reg.catalog_route(key).server == "alpha"
+    finally:
+        await reg.stop()
+
+
+async def test_valid_alias_resolves_identically_for_detail_and_inference(
+        two_servers, make_config):
+    """R1 consistency: a valid (non-colliding) alias resolves to the SAME
+    route for catalog detail and inference admission, and the legacy opaque
+    ID keeps resolving unchanged."""
+    (origin_a, _st_a), (_origin_b, _st_b) = two_servers
+    cfg = make_config([{"name": "alpha", "origin": origin_a, "models": [
+        {"id": "qwen4-iq3-s", "alias": "fast"}]}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        await reg.probe_all()
+        detail = reg.catalog_route("fast")
+        route, server = await reg.admit("fast")
+        assert detail is route                      # one route object
+        assert route.server == "alpha"
+        legacy = reg.catalog_route(pid("alpha", "qwen4-iq3-s"))
+        assert legacy is route                      # legacy key unchanged
+        assert reg.catalog_route(_readable("alpha", "qwen4-iq3-s")) is route
+    finally:
+        await reg.stop()
+
+
+async def test_discovery_loop_survives_ambiguous_config(two_servers, make_config):
+    """R1 dynamic rediscovery: an ambiguous config must not kill the
+    discovery task — the previous world stays published (empty at startup),
+    the rejection is logged once, and a valid config recovers routing."""
+    (origin_a, _st_a), (origin_b, _st_b) = two_servers
+    alpha_rid = _readable("alpha", "qwen4-iq3-s")
+    # Exercise publication independently of the file validator.
+    cfg = make_config([{"name": "alpha", "origin": origin_a},
+                       {"name": "beta", "origin": origin_b, "models": [
+                           {"id": "qwen4-iq3-s", "alias": "fast"}]}])
+    object.__setattr__(cfg.servers[1].models[0], "alias", alpha_rid)
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        await reg.start()
+        async with asyncio.timeout(5):
+            while reg._last_probe_error is None:
+                await asyncio.sleep(0.01)
+        assert reg._task is not None and not reg._task.done()   # the loop survives
+        assert reg.snapshot().routes == {}
+        assert reg._last_probe_error is not None               # logged once
+        # A valid config recovers the world immediately.
+        cfg2 = make_config([{"name": "alpha", "origin": origin_a},
+                            {"name": "beta", "origin": origin_b}])
+        await reg.apply_config(cfg2)
+        assert pid("alpha", "qwen4-iq3-s") in reg.snapshot().routes
+    finally:
+        await reg.stop()
+
+
+async def test_ambiguous_hot_reload_keeps_previous_snapshot(two_servers,
+                                                             tmp_path):
+    """R1 hot reload: an ambiguous config rejects the whole update — the
+    reloader records the apply failure, the previous valid configuration
+    stays active and the published world is untouched; the next valid edit
+    recovers."""
+    from gateway.config import load_config
+    from gateway.reload import ConfigReloader
+
+    (origin_a, _st_a), (origin_b, _st_b) = two_servers
+    alpha_rid = _readable("alpha", "qwen4-iq3-s")
+    path = tmp_path / "gateway.json"
+
+    base = {"api_key": "owner-key",
+            "servers": [{"name": "alpha", "origin": origin_a},
+                        {"name": "beta", "origin": origin_b}]}
+    import json
+    path.write_text(json.dumps(base), encoding="utf-8")
+    cfg0 = load_config(str(path))
+    reg = Registry(cfg0, id_secret=ID_SECRET)
+    await reg.probe_all()
+
+    # Transactional apply like app.start_hot_reload: the previous config is
+    # restored when a component rejects the new one.
+    async def on_apply(new_config):
+        try:
+            await reg.apply_config(new_config)
+        except Exception:
+            await reg.apply_config(cfg0)
+            raise
+
+    reloader = ConfigReloader(cfg0, str(path), on_apply=on_apply)
+    try:
+        # Reserved even before the first worker probe.
+        ambiguous = {"api_key": "owner-key",
+                     "servers": [{"name": "alpha", "origin": origin_a},
+                                 {"name": "beta", "origin": origin_b, "models": [
+                                     {"id": "qwen4-iq3-s", "alias": alpha_rid}]}]}
+        path.write_text(json.dumps(ambiguous), encoding="utf-8")
+        assert await reloader.reload_once() is False
+        status = reloader.status()
+        assert status.status == "invalid"
+        assert status.previous_active is True
+        assert "reserved computed" in status.problems[0].message
+        # The published world is the previous one, intact.
+        snap = reg.snapshot()
+        assert {i.name for i in snap.servers} == {"alpha", "beta"}
+        route, server = await reg.admit(alpha_rid)
+        assert route.server == "alpha"
+
+        # The next valid edit recovers: the alias removed.
+        fixed = {"api_key": "owner-key",
+                 "servers": [{"name": "alpha", "origin": origin_a},
+                             {"name": "beta", "origin": origin_b, "models": [
+                                 {"id": "qwen4-iq3-s", "alias": "fast"}]}]}
+        path.write_text(json.dumps(fixed), encoding="utf-8")
+        assert await reloader.reload_once() is True
+        status = reloader.status()
+        assert status.status == "valid" and status.reloads == 1
+        route, server = await reg.admit("fast")
+        assert route.server == "beta" and server.origin == origin_b
+    finally:
+        await reg.stop()
+
+
+# ---------------------------------------------------------------------------
 # P1.6 empty registry during slow probes
 # ---------------------------------------------------------------------------
 
@@ -851,7 +1006,8 @@ async def test_public_server_revision_opaque_stable_and_replacement_bound(
 QWEN4_TEMPLATE = ("{%- if reasoning_effort is not none and reasoning_effort "
                   "not in ('xhigh', 'high', 'low', 'off') -%}\n"
                   "{{- raise_exception('Unexpected reasoning effort.') -}}\n"
-                  "{%- endif -%}\n")
+                  "{%- endif -%}\n"
+                  "{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}")
 
 
 def test_effort_levels_from_template_parsing():
@@ -872,6 +1028,18 @@ def test_effort_levels_from_template_parsing():
     assert _effort_levels_from_template("set reasoning_effort to high") is None
 
 
+@pytest.mark.parametrize("preserve", [True, False, None])
+@pytest.mark.parametrize("generate", [True, False, None])
+def test_generation_independent_of_history(preserve, generate):
+    props = {"chat_template_caps": {"supports_preserve_reasoning": preserve,
+                                    "supports_reasoning": generate}}
+    for source in (None, "enable_thinking <think>", "{#" + QWEN4_TEMPLATE + "#}"):
+        props["chat_template"] = source
+        assert _native_caps_from_props(props)["reasoning"] is generate
+    props["chat_template"] = QWEN4_TEMPLATE
+    assert _native_caps_from_props(props)["reasoning"] is (generate is not False)
+
+
 def test_native_caps_and_selected_effort_parsing():
     """Only real booleans count as capability evidence; only a non-empty
     string counts as the selected level — everything else stays unknown."""
@@ -885,7 +1053,7 @@ def test_native_caps_and_selected_effort_parsing():
         "supports_tool_calls": True}}) == {"tool_calling": True, "reasoning": None}
     assert _native_caps_from_props({"chat_template_caps": {
         "supports_tool_calls": False, "supports_preserve_reasoning": False}}) == \
-        {"tool_calling": False, "reasoning": False}
+        {"tool_calling": False, "reasoning": None}
     assert _selected_effort(None) is None
     assert _selected_effort({}) is None
     assert _selected_effort({"defaults": {}}) is None
@@ -931,7 +1099,7 @@ async def test_replacement_publishes_fresh_capabilities(make_config):
         assert pid("alpha", "qwen4-iq3-s") not in snap.routes
         route = snap.routes[pid("alpha", "other-model")]
         assert route.capabilities["tool_calling"] is False    # fresh: explicit false
-        assert route.capabilities["reasoning"] is False
+        assert route.capabilities["reasoning"] is None
         assert route.effort is None                           # no stale vocabulary
         # Routing and metadata survive the replacement unchanged.
         assert route.model_id == "other-model"

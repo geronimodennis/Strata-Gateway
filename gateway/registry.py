@@ -11,7 +11,7 @@ Plan Phase 2 behaviour:
   from ``/v1/models``, plus native ``/props`` evidence for tool calling and
   reasoning (P2.7 follow-up, 21 December 2026): ``chat_template_caps``
   ``supports_tool_calls`` proves tool-call rendering and
-  ``supports_preserve_reasoning`` proves reasoning-content handling, both
+  reasoning requires a generation flag or a verified generation branch, both
   applied ONLY to the route whose model matches the worker's loaded
   ``model_alias`` (model-matched native evidence — never from names or
   context size). Explicit config declarations fill what native evidence
@@ -47,6 +47,9 @@ Plan Phase 2 behaviour:
   ``unreachable``/``incompatible`` per server. Failed routes stay visible with
   their last success time but are excluded from new traffic; a valid probe
   recovers them.
+- Config validation reserves generated ID formats even while a worker is
+  offline. Publication also checks actual IDs against aliases. Lookup uses the
+  FULL identifier only — parsed labels are never trusted for routing.
 - The snapshot is swapped atomically under one lock; backend admission (including
   the cached ``expected_model`` pre-filter) takes the same lock. The lock does
   NOT serialize a worker load — the worker can swap models between discovery
@@ -65,7 +68,7 @@ from enum import Enum
 
 import aiohttp
 
-from .config import GatewayConfig, ServerConfig
+from .config import ConfigError, GatewayConfig, ServerConfig
 from .ids import (FALLBACK_SECRET, IdError, load_or_create_secret, public_id,
                   readable_model_id, server_label, worker_revision)
 from .redact import (ErrorSanitizer, ServerDirectory, classify_infrastructure,
@@ -282,6 +285,16 @@ class StaleIdentity(Exception):
         self.expected = expected
 
 
+class AmbiguousIdError(ConfigError):
+    """R1 (P0): a config alias collides with a computed public ID of a
+    DIFFERENT (server, model) pair — the identifier has two resolution rules
+    that disagree. The ambiguous revision is rejected and the previously
+    published world stays intact; a hot reload records the apply failure and
+    keeps the last valid configuration active until the alias is renamed.
+    Raised by :meth:`Registry._merge` at publication; an alias equal to its
+    OWN pin's computed ID is consistent and never raises."""
+
+
 def _first_present(*values):
     for value in values:
         if value is not None:
@@ -327,6 +340,13 @@ _EFFORT_MEMBERSHIP = re.compile(
 _EFFORT_WORD = re.compile(r"'([^']*)'|\"([^\"]*)\"")
 
 
+def _template_code(source):
+    if not isinstance(source, str) or len(source) > 512_000:
+        return ""
+    code = re.sub(r"\{#.*?#\}", "", source, flags=re.S)
+    return "" if "{#" in code or re.search(r"\{%-?\s*raw\b", code) else code
+
+
 def _effort_levels_from_template(source: str) -> list[str] | None:
     """The reasoning-effort levels the worker's chat template accepts.
 
@@ -339,7 +359,7 @@ def _effort_levels_from_template(source: str) -> list[str] | None:
     """
     if not isinstance(source, str) or not source:
         return None
-    match = _EFFORT_MEMBERSHIP.search(source)
+    match = _EFFORT_MEMBERSHIP.search(_template_code(source))
     if match is None:
         return None
     words: list[str] = []
@@ -347,7 +367,9 @@ def _effort_levels_from_template(source: str) -> list[str] | None:
         word = (found.group(1) if found.group(1) is not None
                 else found.group(2) or "")
         word = word.strip()
-        if word and word not in words:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", word) or len(words) >= 32:
+            return None
+        if word not in words:
             words.append(word)
     return words or None
 
@@ -355,14 +377,9 @@ def _effort_levels_from_template(source: str) -> list[str] | None:
 def _native_caps_from_props(props: dict) -> dict:
     """P2.7: the tool/reasoning evidence from the worker's ``/props``.
 
-    ``chat_template_caps`` are the worker's own rendering probes:
-    ``supports_tool_calls`` proves the template renders a tool-call turn
-    (tool calling support), ``supports_preserve_reasoning`` proves the
-    template carries reasoning content (reasoning support). Only real
-    booleans count — a missing, non-boolean or malformed value stays None
-    (unknown), and the config declaration may fill it. Preservation alone
-    is the worker's own verified signal; support is never inferred from a
-    model name or an isolated template keyword.
+    Strata's supports_preserve_reasoning probes rendering of a past turn.
+    For generation, require explicit support or the validated effort
+    vocabulary together with conditional opening/closing of a thinking turn.
     """
     caps = props.get("chat_template_caps")
     caps = caps if isinstance(caps, dict) else {}
@@ -371,8 +388,20 @@ def _native_caps_from_props(props: dict) -> dict:
         value = caps.get(key)
         return value if isinstance(value, bool) else None
 
-    return {"tool_calling": flag("supports_tool_calls"),
-            "reasoning": flag("supports_preserve_reasoning")}
+    reasoning = flag("supports_reasoning")
+    source = _template_code(props.get("chat_template"))
+    levels = _effort_levels_from_template(source)
+    if reasoning is None and levels and "off" in levels and len(levels) > 1:
+        compact = " ".join(source.replace("{%-", "{%").replace("-%}", "%}")
+                           .replace("{{-", "{{").replace("-}}", "}}").split())
+        if ("{% if reasoning_effort is not none and reasoning_effort not in (" in compact
+                and "{{ raise_exception(" in compact and (
+                    "{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}" in compact
+                    or ("{% if add_generation_prompt %}" in compact and
+                        "{{ '<think>' }} {% if effort == 'off' %} {{ '</think>' }} {% endif %}"
+                        in compact))):
+            reasoning = True
+    return {"tool_calling": flag("supports_tool_calls"), "reasoning": reasoning}
 
 
 def _selected_effort(settings_payload) -> str | None:
@@ -390,7 +419,9 @@ def _selected_effort(settings_payload) -> str | None:
     defaults = settings_payload.get("defaults")
     defaults = defaults if isinstance(defaults, dict) else {}
     value = defaults.get("reasoning_effort")
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value.strip()):
+        return value.strip()
+    return None
 
 
 def _limits_from_model(entry: dict) -> tuple[int | None, int | None]:
@@ -402,8 +433,8 @@ def _limits_from_model(entry: dict) -> tuple[int | None, int | None]:
         entry.get("max_context_length"), meta.get("n_ctx"), limit.get("context"),
     )
     output = _first_present(limit.get("output"), llamaswap.get("max_output_tokens"))
-    return (context if isinstance(context, int) else None,
-            output if isinstance(output, int) else None)
+    return (context if type(context) is int and 0 <= context < 2**63 else None,
+            output if type(output) is int and 0 <= output < 2**63 else None)
 
 
 class Registry:
@@ -467,6 +498,9 @@ class Registry:
         #: P1.13): an infrastructure-bearing display_name falls back to the
         #: opaque public ID and the owner is warned server-side only.
         self._warned_labels: set[str] = set()
+        #: R1: the last discovery rejection signature, logged once per change
+        #: so a periodically ambiguous config does not spam the log.
+        self._last_probe_error: str | None = None
         self._rebuild_presentation(config)
 
     def generation(self) -> int:
@@ -498,9 +532,18 @@ class Registry:
         object they were admitted with, so they drain gracefully.
         """
         async with self._lock:
+            previous = self._config
             self._generation += 1
+            generation = self._generation
             self._config = config
-        await self.probe_all()
+        try:
+            await self.probe_all()
+        except AmbiguousIdError:
+            async with self._lock:
+                if generation == self._generation:
+                    self._config = previous
+                    self._generation += 1
+            raise
 
     def _publish(self, snapshot: RegistrySnapshot, config: GatewayConfig,
                  generation: int) -> None:
@@ -624,7 +667,7 @@ class Registry:
             self._session = None
 
     async def _run(self) -> None:
-        await self.probe_all()
+        await self._probe_all_guarded()
         interval = self._config.discovery_interval_seconds
         while not self._stop.is_set():
             try:
@@ -633,7 +676,23 @@ class Registry:
                 pass
             if self._stop.is_set():
                 break
+            await self._probe_all_guarded()
+
+    async def _probe_all_guarded(self) -> None:
+        """R1: discovery that survives an ambiguous-ID rejection — the
+        previous published world stays intact and the next cycle retries,
+        logged once per distinct rejection (never an unbounded history).
+        Only :class:`AmbiguousIdError` is held here; any other failure
+        propagates as before."""
+        try:
             await self.probe_all()
+            self._last_probe_error = None
+        except AmbiguousIdError as exc:
+            sig = str(exc)
+            if sig != self._last_probe_error:
+                self._last_probe_error = sig
+                log.error("[ID NAMESPACE] discovery cannot publish a new "
+                          "revision: %s — the previous world stays active", sig)
 
     # -- probing ----------------------------------------------------------
 
@@ -745,21 +804,35 @@ class Registry:
                                            shown),
                                        server_display=shown))
             merged[i] = replace(info, routes=tuple(updated))
+        # Defend publication independently of the file validator, including
+        # retained routes and any future changes to the ID format.
+        aliases = {m.alias: (server.name, m.id) for server in config.servers
+                   for m in server.models or () if m.alias}
+        if aliases:
+            for info in merged:
+                for route in info.routes:
+                    for key in (route.public_id, route.readable_id):
+                        pin = aliases.get(key)
+                        if pin and pin != (route.server, route.model_id):
+                            raise AmbiguousIdError(
+                                f"alias {key!r} on {pin[0]!r} collides with the "
+                                f"computed public ID on {route.server!r}; rename the alias")
+
         routes: dict[str, Route] = {}
         readable: dict[str, Route] = {}
-        for info in merged:
+        for i, info in enumerate(merged):
             if info.state not in ROUTABLE_STATES:
                 continue
             for route in info.routes:
-                existing = routes.get(route.public_id)
-                if existing is not None and (existing.server, existing.model_id) != (route.server, route.model_id):
-                    # Defensive: public IDs are injective, so a collision means
-                    # something upstream changed shape. Reject the duplicate.
-                    log.error("route id collision %r: %s vs %s", route.public_id,
-                              (existing.server, existing.model_id), (route.server, route.model_id))
+                keys = (route.public_id, route.readable_id)
+                if any(key in routes or key in readable for key in keys):
+                    log.error("route id collision for %r on %r", keys, route.server)
                     continue
                 routes[route.public_id] = route
                 readable[route.readable_id] = route
+            # The catalog and the lookup indexes must expose the same routes.
+            merged[i] = replace(info, routes=tuple(
+                r for r in info.routes if routes.get(r.public_id) is r))
         return RegistrySnapshot(published_at=time.time(), servers=tuple(merged),
                                 routes=routes, readable=readable)
 
@@ -1190,9 +1263,16 @@ class Registry:
         async with self._lock:
             if generation != self._generation:
                 return                      # replaced while refreshing
-            snapshot = self._merge([info] + [i for i in self._snapshot.servers
-                                             if i.name != server_name],
-                                   self._config)
+            try:
+                snapshot = self._merge([info] + [i for i in self._snapshot.servers
+                                                 if i.name != server_name],
+                                       self._config)
+            except AmbiguousIdError as exc:
+                # R1: the refreshed world is ambiguous — keep the previous
+                # published snapshot; the next discovery cycle retries.
+                log.debug("refresh of %s rejected (ambiguous id namespace): %r",
+                          server_name, exc)
+                return
             self._snapshot = snapshot
 
     # -- helpers ----------------------------------------------------------

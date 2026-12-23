@@ -21,6 +21,7 @@ Covers the owner decision of 21 December 2026:
   applies gateway-wide.
 """
 import json
+import time
 
 import aiohttp
 import pytest
@@ -410,6 +411,109 @@ async def test_dual_mode_shared_state_gates_public_listener(make_config,
             assert body["allow_public_monitoring"] is True
     finally:
         await teardown(h)
+
+
+async def test_public_overview_strictly_validates_worker_payload(make_config,
+                                                                 tmp_path):
+    """R2 (P0, 23 December 2026): reviewer reproduction — an extra field in
+    ``hardware.gpu_pcie_bottleneck`` reached anonymous ``/public/overview``
+    in BOTH listener modes. Now every approved nested field and type is
+    strictly validated over the shared sample: the bottleneck object keeps
+    only its approved integer fields (unknown keys and wrong-typed values
+    are dropped), wrong-typed live fields are omitted, non-finite readings
+    become explicit unavailable values, and the safe names and valid
+    monitoring stay intact — in single-port AND legacy dual mode."""
+    for dual in (False, True):
+        h = await stack(make_config, tmp_path, dual=dual)
+        try:
+            # The owner enables public monitoring through the toggle.
+            async with aiohttp.ClientSession() as s:
+                async with s.post(h["priv_origin"] + "/admin/state",
+                                  json={"allow_public_monitoring": True},
+                                  headers=AUTH) as resp:
+                    assert (await resp.json())["saved"] is True
+            # A deterministic worker sample: the harness does not run the
+            # metrics poller, so apply() is the only writer of the sample.
+            h["metrics"].apply("alpha", {
+                "engine": {"model": "qwen4-iq3-s", "max_context": 131072,
+                           "version": "mock-0.1", "kv": "int8", "gen": 1,
+                           "drafting": "leak", "cvec": 0, "spec": 5},
+                "requests": [{"time": 10, "id": "leak", "finish": "leak"},
+                             {"time": float("inf"), "finish": "stop"}],
+                "live": {
+                    "state": "idle", "phase": "leak", "queued": 0,
+                    "prompt_tokens": 12, "generated": 0, "max_tokens": 4096,
+                    "reused": 0, "elapsed_s": 0.0, "tok_s": 12.5,
+                    "tok_s_mean": 12.5, "prefill_tok_s_mean": 30.0,
+                    "tok_s_window_s": 2.0,
+                    # Wrong-typed approved fields — omitted, never raw.
+                    "prompt_read": "12",           # string, not int
+                    "prompt_total": True,          # bool, not int
+                    # Unexpected values — never pass through.
+                    "unexpected": {"nested": {"deep": "leak"}},
+                    "note": "prompt text must not leak",
+                },
+                "hardware": {
+                    "gpu_util": float("nan"),      # non-finite -> unavailable
+                    "gpu_temp": 41.0, "gpu_power": 12.0,
+                    "gpu_power_limit": 100.0,
+                    "gpu_mem_used": 1024, "gpu_mem_total": 2048,
+                    "gpu_pcie_bottleneck": {
+                        "card": 0, "gen": 4, "width": 16,   # approved ints
+                        "gen_max": "4",                     # wrong type
+                        "width_max": True,                  # bool
+                        "extra": {"nested": "leak"},        # unknown key
+                    },
+                    "cpu": 7.0, "ram_used": 4096, "ram_total": 8192,
+                },
+                "totals": {"requests": 3, "prompt_tokens": 36,
+                           "output_tokens": 120, "prompt_ms": 900.0,
+                           "decode_ms": 12000.0},
+                "conversation_cache": {"enabled": True, "parked": 0,
+                                       "bytes": 0, "last_event": "leak"},
+            }, time.time())
+            # The anonymous monitoring surface: the single-port listener
+            # serves it directly; in legacy dual mode the PUBLIC listener
+            # serves it (the private listener keeps the admin surface).
+            origins = [h["pub_origin"]] if dual else [h["priv_origin"]]
+            for origin in origins:
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(origin + "/public/overview") as resp:
+                        assert resp.status == 200
+                        data = await resp.json()
+                    async with s.get(origin + "/gateway/public/metrics") as resp:
+                        assert resp.status == 200
+                        assert "leak" not in await resp.text()
+                entry = data["servers"][0]
+                assert entry["engine"]["cvec"] == 0
+                assert entry["engine"]["spec"] == 5
+                assert entry["last_request"]["time"] == 10
+                # Safe names and valid monitoring stay intact.
+                assert entry["name"] == "alpha"
+                assert entry["health"] == "ready"
+                assert entry["models"][0]["id"]
+                # The live block: valid values preserved, invalid omitted.
+                live = entry["live"]
+                assert live["state"] == "idle"
+                assert live["tok_s"] == 12.5
+                assert live["prompt_tokens"] == 12
+                assert "prompt_read" not in live
+                assert "prompt_total" not in live
+                assert "unexpected" not in live
+                assert "note" not in live
+                # The hardware block: strictly typed at ingest.
+                hw = entry["hardware"]
+                assert hw["gpu_util"] is None            # NaN unavailable
+                assert hw["gpu_temp"] == 41.0
+                assert hw["gpu_pcie_bottleneck"] == {"card": 0, "gen": 4,
+                                                    "width": 16}
+                # Totals and cache: typed and bounded.
+                assert entry["totals"]["requests"] == 3
+                assert entry["conversation_cache"]["enabled"] is True
+                # No raw leak anywhere in the entry.
+                assert "leak" not in json.dumps(entry)
+        finally:
+            await teardown(h)
 
 
 async def test_toggle_state_is_gateway_wide_not_per_session(make_config,

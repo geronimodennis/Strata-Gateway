@@ -182,6 +182,12 @@ def _validate_models(models_raw, where: str, server_name: str,
             if not isinstance(alias, str) or not _SAFE_NAME.match(alias):
                 raise ConfigError(
                     f"{mwhere}.alias must match {_SAFE_NAME.pattern}, got {alias!r}")
+            # Reserve both generated formats even while a worker is absent.
+            # Validation must be independent of discovery and secret storage.
+            if re.fullmatch(r"(?:m_|[a-z0-9-]+-)?[a-z2-7]{16}", alias):
+                raise ConfigError(
+                    f"{mwhere}.alias {alias!r} matches a reserved computed "
+                    "model ID; choose a different alias")
             if alias in seen_aliases:
                 raise ConfigError(
                     f"{mwhere}.alias {alias!r} duplicates the alias on {seen_aliases[alias]!r}")

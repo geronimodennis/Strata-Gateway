@@ -2,6 +2,75 @@
 
 Review baseline **390228c** · 17 December 2026 · Scope covers the independent review and the owner's first-run report.
 
+## Independent Code Review — 22 December 2026
+
+**Handoff record.** Single implementation agent, single task on Strata-ally.
+Assigned model `strata-gateway/qwen4-iq3-xxs-strata-ally-ffzkggzqe6md3iri` was
+ready, monitoring OK, idle and queued=0 immediately before handoff (recorded
+here per the owner directive). No delegation, no other model calls, no live
+Strata probes/generations/settings operations during this pass — disposable
+local mock workers only. Owner's `gateway.json`, `gateway.state.json` and the
+identifier secret untouched; no production restarts or live inference.
+
+**Baseline.** Windows v0.2.3, commit `8604698` (`main`, clean tree).
+Independent full-suite verification before any change:
+`.venv\Scripts\python.exe -m pytest -q -W error::DeprecationWarning
+-p no:cacheprovider --basetemp=<fresh %LOCALAPPDATA%\Temp\opencode dir>` →
+**453 passed, 0 failed, 0 skipped in 84.12 s**. P0.5 native atomic admission
+remains **BLOCKED** (not solved by this pass — see its entry).
+
+Findings registered below use the existing status conventions
+(OPEN / ACTIVE / VERIFY / BLOCKED / DONE / DISPUTED). Cross-references:
+R1 → P0.2/P0.6/P1.13, R2 → P0.6/P1.5/P1.7/P1.17, R3 → P1.5, R4 → P1.9,
+R5 → P1.17/P2.7, R6 → P1.5. Each fix is reproduced and regression-tested
+before its status moves; only verified checks close.
+
+| ID | Finding (reproduction) | Status | Cross-refs |
+|---|---|---|---|
+| R1 | P0. A readable ID switched workers after removal. `config.py` reserves readable, bare and opaque token formats before discovery, without secret I/O. `registry.py` also checks published routes and keeps conflicting revisions out. Mock reload, removal, re-registration, duplicate IDs and receiving-worker traces for alias/readable/opaque in `test_registry.py`, `test_dialects.py`. | DONE | P0.2, P0.6, P1.13 |
+| R2 | P0. PCIe extras reached anonymous JSON. `metrics.py` validates nested fields and finite values, `app.py` limits public labels. Synthetic canaries, both listener modes and monitoring APIs in `test_metrics.py`, `test_public_monitoring.py`. Unknown labels are unavailable. | DONE | P1.7 |
+| R3 | P1. Fixed ticks discarded all five delayed replies. `dashboard.py` schedules after completion, aborts after 10 seconds including body reads, and respects Retry-After. Both modes at 100/500/1000/1200/1500/3000/5000 ms, cancellation, recovery and backoff in `dashboard_harness.js` and `test_dashboard.py`. | DONE | P1.5 |
+| R4 | P1. Stale decode samples crossed resets. `metrics.py` clears the rolling window and resets prefill baselines across observable boundaries. `test_metrics.py`: 0,100,200,0,10,20 now yields unavailable,100,100,unavailable,10,10. Includes changed IDs, versions, model and totals epoch. A change without any observable boundary cannot be identified. | DONE | P1.9 |
+| R5 | P1. Strata `frontend.py` probes past-turn rendering. `registry.py` requires explicit generation support or conditional thinking with validated effort levels. Matched the real `terminal/tests/data/qwen4/chat_template.jinja` and `qwen4_dialect.py`. `test_registry.py` and `test_dialects.py` cover unknown/false/true, replacement, selection off, list/detail and OpenRouter metadata. Other template shapes may remain unknown. | DONE | P1.15, P1.17, P2.7 |
+| R6 | P2. Existing tabs missed theme changes. Shared browser storage and OS listeners, page-local fallback on write failure. Harness exercises changes, deletion, clear and invalid values. | DONE | P1.5 |
+| R7 | P1. `dashboard.py` and `pyproject.toml`: bundled SVG, status, Fleet rates, theme left; auth right. Fixed table columns and responsive dialog. | DONE | P1.5 |
+| R8 | P2. Unlock title row links the SVG to `/` with Home label and keyboard focus, including validation errors. | DONE | P1.5 |
+
+### Independent verification — 23 December 2026
+
+The Strata-ally session stopped when the model became unavailable. The local
+review resumed from 472 passing tests. It uncovered a remaining alias takeover
+on removal, an unnecessary secret write in config loading, an unbounded public
+response body read, and incomplete R5–R8. The final implementation supersedes
+the partial changes. No second agent ran.
+
+**Regression gate.** Windows, same strict pytest command as the baseline:
+497 passed, 0 failed, 0 skipped in 86.56 s (+44). `python -m compileall -q gateway tests`,
+`node --check` on the harness and emitted scripts from all four pages, and
+`git diff --check` passed. No new runtime dependencies. Discovery checks
+current routes and aliases without storing historical identifiers; each
+viewer has one scheduled poll cycle and uses the shared telemetry sample.
+
+**Chrome on Windows, disposable loopback gateway and two mock workers.**
+Admin and anonymous dashboards rendered over 1.5 s response delays. Switched
+workers, checked the configuration and public bubbles, simulated two active
+streams, confirmed 10.0 tok/s after reset and recovered from a failed poll.
+Missing, zero and long rates produced identical column widths. Dialog width:
+760 px at 1300 px viewport, 345 px at 375 px viewport. Cross-tab themes worked
+on dashboard, public, disabled and unlock pages, including clearing storage.
+With writes blocked and no matchMedia the page defaulted to dark and kept a
+manual light choice. The SVG Home link returned to `/`. Anonymous revocation
+closed the modal. An authenticated browser session is exempt from anonymous
+revocation; the test cleared its session cookie before checking the 401.
+Worker metrics GET counts remained one per worker across all views. No uncaught
+page errors. Reload restored the open modal. Clearing the admin session during
+slow polling returned the browser to the unlock form. A simulated public 403
+closed the dialog and the following successful poll restored the controls.
+The local wheel contained the original SVG bytes.
+
+**Scope.** No production traffic or deployment changes during verification.
+Linux and macOS await CI. No release or version change. P0.5 remains blocked.
+
 ## Independent review of unresolved items - 20 December 2026
 
 At review time the 40 distinct top-level entries recorded **10 DONE, 28 OPEN, 1 BLOCKED and 1 VERIFY**. The second P1.5 OPEN line is a follow-up, not another item. Older summaries below are historical. The table reviews every unresolved ID without granting acceptance or altering historical evidence.

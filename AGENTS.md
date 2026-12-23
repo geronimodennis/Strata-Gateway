@@ -193,8 +193,9 @@ tag alone does not publish. Manual workflow runs test and build only.
   `gateway/proxy.py`, `tools/parity.py`): the catalog publishes client-neutral models with
   stable public IDs and verified capabilities — input/output modalities, vision and image
   generation from each worker's OWN report; tool/reasoning support from the worker's own
-  `/props` chat-template evidence matched to the loaded model (`supports_tool_calls` /
-  `supports_preserve_reasoning`), the reasoning-effort vocabulary derived from the model's
+  `/props` evidence matched to the loaded model (`supports_tool_calls`, an explicit
+  generation flag or a verified conditional thinking template). `supports_preserve_reasoning`
+  describes history rendering only. The reasoning-effort vocabulary comes from the model's
   own chat template and the selected level from its `/settings` (distinct from support);
   config declarations fill only what native evidence leaves unknown (an explicit native
   false precedes a config true); unknown stays null and is never inferred. The catalog entry

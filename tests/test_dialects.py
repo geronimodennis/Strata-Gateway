@@ -145,6 +145,13 @@ async def test_model_detail_resolves_aliases(make_config):
             async with s.get(h.origin + "/v1/models/fast", headers=AUTH) as resp:
                 assert resp.status == 200
                 detail = await resp.json()
+            for key in ("fast", detail["id"], pid("alpha", "qwen4-iq3-s")):
+                async with s.post(h.origin + "/v1/chat/completions", headers=AUTH,
+                                  json={"model": key, "messages": [
+                                      {"role": "user", "content": "test"}]}) as response:
+                    assert response.status == 200
+        assert [r["model"] for r in h.state.request_log
+                if r["method"] == "POST"] == ["qwen4-iq3-s"] * 3
         # The alias resolves to the same route; the catalog advertises the
         # readable public ID (owner decision, 21 December 2026) whose suffix
         # is the opaque token.
@@ -1033,7 +1040,8 @@ async def test_native_explicit_false_precedes_declaration(make_config):
         mock_state=MockState(label="alpha", models=[
             MockModel("qwen4-iq3-s",
                       caps={"supports_tool_calls": False,
-                            "supports_preserve_reasoning": False},
+                            "supports_preserve_reasoning": True,
+                            "supports_reasoning": False},
                       chat_template=QWEN4_TEMPLATE)]))
     try:
         async with aiohttp.ClientSession() as s:

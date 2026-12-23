@@ -309,13 +309,116 @@ def test_pages_reconnect_by_polling():
     session returns to the unlock page (P1.5 reconnect). M09: one shared
     upstream sample per worker per second, so both pages poll at 1 s.
     P1.7 follow-up: one Monitor implementation — the public branch polls
-    the sanitized snapshot and never redirects."""
-    assert "setInterval(tick, 1000)" in DASHBOARD_HTML
+    the sanitized snapshot and never redirects. R3 (P1, 23 December 2026):
+    the loop is self-paced — exactly one active cycle, the next scheduled
+    only after the current settles, so a slow response renders instead of
+    being dropped by the seq guard (no fixed setInterval)."""
+    assert "scheduleNextTick" in DASHBOARD_HTML             # R3: self-paced loop
+    assert "setInterval(tick, 1000)" not in DASHBOARD_HTML  # R3: no fixed interval
+    assert "tickInFlight" in DASHBOARD_HTML                 # R3: one active cycle
     assert ".catch(function () {" in DASHBOARD_HTML         # errors do not stop polling
     assert 'location.replace("/admin/unlock")' in DASHBOARD_HTML
     assert "tickPublic" in DASHBOARD_HTML                   # public branch polls
     assert "/public/overview" in DASHBOARD_HTML
     assert "reconnecting" in DASHBOARD_HTML
+
+
+# ---------------------------------------------------------------------------
+# R3 (P1, 23 December 2026): self-paced polling. The old fixed
+# setInterval + seq guard dropped EVERY response slower than the cadence
+# (five delayed cycles never rendered). The loop now runs exactly one
+# active cycle, schedules the next only after the current settles, bounds
+# hung requests, honors Retry-After and cleans up on page exit.
+# ---------------------------------------------------------------------------
+
+@requires_node
+@pytest.mark.parametrize("latency", [100, 500, 1000, 1200, 1500, 3000, 5000])
+def test_dashboard_slow_cycles_render_self_paced(tmp_path, latency):
+    """Five slow cycles (each response slower than the 1 s cadence) with a
+    different decode rate: every one renders on its own self-paced cycle —
+    the reviewer's starvation reproduction. No setInterval is registered and
+    exactly one cycle is ever scheduled (no duplicate loops)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-self-paced",
+                       _extract_script(_dashboard_html(True)), tmp_path,
+                       env=dict(_harness_env(), SG_LATENCY=str(latency)))
+    pace = out["pace"]
+    assert pace["rendered_each_cycle"] == [True] * 5   # every slow cycle rendered
+    assert pace["set_interval_calls"] == 0             # self-paced, no interval
+    assert pace["pending_timers"] == [1000]            # exactly one next cycle
+    assert pace["console_errors"] == []
+
+
+@requires_node
+@pytest.mark.parametrize("latency", [100, 500, 1000, 1200, 1500, 3000, 5000])
+def test_dashboard_public_slow_cycles_render_self_paced(tmp_path, latency):
+    """The public branch self-paces identically: five slow
+    /public/overview responses each render, no interval, one scheduled cycle."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("public-self-paced",
+                       _extract_script(_dashboard_html(True, public_mode=True)),
+                       tmp_path, env=dict(_harness_env(), SG_LATENCY=str(latency)))
+    pace = out["pace"]
+    assert pace["rendered_each_cycle"] == [True] * 5
+    assert pace["set_interval_calls"] == 0
+    assert pace["pending_timers"] == [1000]
+    assert pace["console_errors"] == []
+
+
+@requires_node
+def test_dashboard_retry_after_backs_the_loop_off(tmp_path):
+    """A 429 carrying Retry-After backs the loop off as long as the server
+    asked (2 s private / 3 s public), then the next cycle recovers."""
+    from gateway.app import _dashboard_html
+    admin = _run_harness("admin-retry-after",
+                         _extract_script(_dashboard_html(True)), tmp_path)
+    retry = admin["retry"]
+    assert retry["backoff_pending"] == [2000]          # Retry-After: 2 honored
+    assert "HTTP 429" in retry["meta"]                 # classified, retrying
+    assert retry["recovered_meta"].startswith("Updated")
+    # The 429 failure is surfaced once (never spammed across retries).
+    assert any("HTTP 429" in e for e in retry["console_errors"])
+    public = _run_harness("public-retry-after",
+                          _extract_script(_dashboard_html(True,
+                                                   public_mode=True)),
+                          tmp_path)
+    retry = public["retry"]
+    assert retry["backoff_pending"] == [3000]          # Retry-After: 3 honored
+    assert retry["meta"] == "reconnecting..."          # keeps content, says so
+    assert retry["recovered_rates"]                    # the recovered rate renders
+    assert retry["console_errors"] == []               # public path stays quiet
+
+
+@requires_node
+def test_dashboard_hung_request_is_bounded(tmp_path):
+    """A hung request is bounded by the deadline: the cycle fails as
+    'timed out' (never stalls), exactly one next cycle is scheduled, and
+    the following cycle recovers."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-hung",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    hung = out["hung"]
+    assert "timed out" in hung["timed_out_meta"]       # classified, not a stall
+    assert hung["pending_timers"] == [1000]            # the loop keeps running
+    assert hung["recovered_meta"].startswith("Updated")
+    # Each hung request is classified on its own merit (all "timed out").
+    assert any("timed out" in e for e in hung["console_errors"])
+    assert hung["console_errors_after"] == hung["console_errors"]  # recovery quiet
+
+
+@requires_node
+def test_dashboard_page_exit_cleans_timers_and_requests(tmp_path):
+    """Page exit clears every timer and cancels the in-flight request; a
+    bfcache restore resumes exactly one self-paced loop."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-page-exit",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    page = out["page"]
+    assert page["pending_timers_after_hide"] == []     # every timer cleared
+    assert page["in_flight_aborted"]                   # the hung request cancelled
+    assert page["resumed_pending"] == [1000]           # one loop resumes
+    # Navigation cancels intentionally; stale callbacks must not report an outage.
+    assert page["console_errors"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -1238,7 +1341,22 @@ def test_theme_control_change_persists_preference(tmp_path):
     assert t["storage"] == {}                     # nothing written until changed
     assert t["theme_after_change"] == "light"
     assert t["storage_after_change"] == {"strata-gateway.theme": "light"}
+    dark, light, system = ["dark", "dark"], ["light", "light"], ["system", "light"]
+    assert t["sync"] == [dark, dark, light, system, dark, system, dark, system]
     assert out["console_errors"] == []
+
+
+def test_dashboard_brand_and_home_link():
+    from gateway.app import _dashboard_html, _unlock_html
+    for public in (True, False):
+        html = _dashboard_html(True, public_mode=public)
+        header = html.split('<header class="topbar">')[1].split("</header>")[0]
+        positions = [header.index(part) for part in (
+            '<svg', 'bubble', 'id="fleet-rates-btn"', 'id="theme-select"', 'topbar-actions')]
+        assert positions == sorted(positions)
+        assert 'width: min(92vw, 760px)' in html and 'table-layout: fixed' in html
+    for error in ("", "Invalid key"):
+        assert '<a href="/" title="Home" aria-label="Home"><svg' in _unlock_html(error)
 
 
 @requires_node

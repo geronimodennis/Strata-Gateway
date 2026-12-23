@@ -205,9 +205,22 @@ Key fields:
 }
 ```
 
-`pageTitle` renders in the browser tab and the page header of every page; `display_name`
+`pageTitle` sets the browser tab and heading. On the dashboards the SVG logo is visible
+and the heading is available to screen readers. On the unlock page, the logo links to `/`.
+`display_name`
 is the explicitly approved human-readable label — when set it takes precedence over the
 model's native name. Both hot-reload with the config — no restart.
+
+**Aliases.** Choose a unique label such as `fast`. Generated ID formats are reserved
+even when their worker is offline: avoid `m_` followed by 16 lowercase base32 characters
+(`a-z`, `2-7`), a bare 16-character token, or such a token after a lowercase
+hyphenated label. Rename matching aliases before upgrading. A rejected reload keeps
+the previous configuration active.
+
+**Appearance and rates.** The theme follows the system by default. Light and Dark
+choices synchronize across same-origin tabs when browser storage is available.
+Fleet rates opens a fixed-width table with horizontal scrolling on small screens.
+The dashboard waits one second after each poll and allows ten seconds per request.
 
 **Public model IDs.** The catalog advertises human-readable IDs by default:
 `{model-name}-{server-display-name}-{computed-id}` (for example

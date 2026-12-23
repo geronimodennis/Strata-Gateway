@@ -33,6 +33,20 @@ def live(**kw):
 
 # --- state labels -----------------------------------------------------------
 
+@pytest.mark.parametrize("change", ["request_id", "model", "version", "since"])
+def test_new_identity_resets_rates_even_with_larger_counters(change):
+    c = make_collector()
+    for i in range(3):
+        payload = live(state="generating", generated=10*i, prompt_read=5*i)
+        group = {"request_id": "live", "since": "totals"}.get(change, "engine")
+        payload.setdefault(group, {})[change] = (i // 2 + 1 if group == "totals"
+                                                 else str(i // 2))
+        c.apply("a", payload, 1000+i)
+        m = c.metrics_of("a")
+        assert m.live_decode_tok_s == (10 if i == 1 else None)
+        assert m.live_prefill_tok_s == (5 if i == 1 else None)
+
+
 def test_state_labels():
     c = make_collector()
     t = 1000.0
@@ -122,8 +136,10 @@ def test_zero_progress_reports_no_rate():
 
 
 def test_counter_reset_uses_the_new_baseline_span():
-    """A counter reset re-baselines at the reset sample; the next delta is
-    matched to the interval since that reset — never across the boundary."""
+    """A counter reset re-baselines at the reset sample AND discards the
+    previous window (R4): the next delta is matched to the interval since
+    that reset — never across the boundary, and the finished generation's
+    tokens never bleed into the new one."""
     c = make_collector()
     t0 = 1000.0
     c.apply("a", live(state="generating", generated=0), t0)
@@ -133,11 +149,117 @@ def test_counter_reset_uses_the_new_baseline_span():
     m = c.metrics_of("a")
     assert all(delta >= 0 for _, delta in m._window)
     assert m._last_generated == 5
-    # The reset sample re-baselines at t0+3; the next delta (10 tokens) is
-    # matched to [t0+3, t0+4] only for the new request — the window still
-    # holds the earlier real deltas, each on its own interval.
+    # R4: the reset discards the earlier window — it holds no stale deltas
+    # from the finished generation. The reset sample re-baselines at t0+3.
+    assert not m._window
+    # The next delta (10 tokens) is matched to [t0+3, t0+4] only for the new
+    # request — a fresh rate, never the old one's bleed-through.
     c.apply("a", live(state="generating", generated=15), t0 + 4)
-    assert m.live_decode_tok_s is not None
+    assert m.live_decode_tok_s == pytest.approx(10.0)
+
+
+# --- R4 (P1): the generation boundary clears the window and resets ----------
+
+def test_rolling_rate_clears_on_generation_boundary():
+    """R4 (P1, 23 December 2026): reviewer reproduction — applying generated
+    0,100,200,0,10,20 at 1 s intervals (no idle between) reported stale
+    66.67, 52.5, 44 after the reset because the finished generation's window
+    bled into the new one. The generation boundary clears the old window and
+    resets the baseline: the rate is None at the boundary, then rebuilds
+    cleanly from the new generation's deltas — None,100,100,None,10,10."""
+    c = make_collector()
+    t0 = 1000.0
+    rates = []
+    for i, gen in enumerate([0, 100, 200, 0, 10, 20]):
+        c.apply("a", live(state="generating", generated=gen), t0 + i)
+        rates.append(c.metrics_of("a").live_decode_tok_s)
+    assert rates[0] is None                        # first sample: no delta yet
+    assert rates[1] == pytest.approx(100.0)        # 100 tokens over 1 s
+    assert rates[2] == pytest.approx(100.0)        # 200 tokens over 2 s
+    assert rates[3] is None                        # reset: old window dropped
+    assert rates[4] == pytest.approx(10.0)         # 10 tokens over 1 s
+    assert rates[5] == pytest.approx(10.0)         # 20 tokens over 2 s
+
+
+def test_generation_boundary_smaller_nonzero_reset():
+    """R4: a reset to a smaller NON-ZERO value is still a generation boundary
+    — the old window is discarded and the baseline resets to the new value;
+    the new generation rebuilds cleanly."""
+    c = make_collector()
+    t0 = 1000.0
+    c.apply("a", live(state="generating", generated=100), t0)
+    c.apply("a", live(state="generating", generated=200), t0 + 1)
+    assert c.metrics_of("a").live_decode_tok_s == pytest.approx(100.0)
+    # A new generation starting at 5 (smaller, non-zero): a boundary.
+    c.apply("a", live(state="generating", generated=5), t0 + 2)
+    m = c.metrics_of("a")
+    assert not m._window                         # old window discarded
+    assert m._last_generated == 5
+    assert m.live_decode_tok_s is None             # no delta yet at boundary
+    # The new generation rebuilds cleanly.
+    c.apply("a", live(state="generating", generated=25), t0 + 3)
+    assert m.live_decode_tok_s == pytest.approx(20.0)   # 20 tokens over 1 s
+
+
+def test_generation_boundary_stall_then_resume():
+    """R4: a stalled generation (frozen counter) invents no delta; a reset
+    after the stall drops the window and the new rate rebuilds from the new
+    generation only."""
+    c = make_collector()
+    t0 = 1000.0
+    c.apply("a", live(state="generating", generated=50), t0)
+    c.apply("a", live(state="generating", generated=100), t0 + 1)
+    # Stall: the counter is frozen for two polls.
+    c.apply("a", live(state="generating", generated=100), t0 + 2)
+    c.apply("a", live(state="generating", generated=100), t0 + 3)
+    # A frozen counter adds no new delta; the real one is still in the window.
+    assert c.metrics_of("a")._window[-1][1] == 50
+    # A new generation after the stall: boundary, window dropped.
+    c.apply("a", live(state="generating", generated=10), t0 + 4)
+    assert not c.metrics_of("a")._window
+    c.apply("a", live(state="generating", generated=30), t0 + 5)
+    assert c.metrics_of("a").live_decode_tok_s == pytest.approx(20.0)
+
+
+def test_generation_boundary_missing_counter():
+    """R4: a missing (None) generated counter yields no rate and re-baselines
+    on return — the delta is never invented across the gap, and no stale
+    window survives the missing reading."""
+    c = make_collector()
+    t0 = 1000.0
+    c.apply("a", live(state="generating", generated=50), t0)
+    c.apply("a", live(state="generating", generated=100), t0 + 1)
+    assert c.metrics_of("a").live_decode_tok_s == pytest.approx(50.0)
+    # Missing counter: no rate, and the window does not survive the gap.
+    c.apply("a", live(state="generating", generated=None), t0 + 2)
+    m = c.metrics_of("a")
+    assert m.live_decode_tok_s is None
+    assert not m._window
+    # The counter returns: re-baseline at the new value, no delta invented.
+    c.apply("a", live(state="generating", generated=120), t0 + 3)
+    assert m.live_decode_tok_s is None             # re-baselined, no delta yet
+    assert m._last_generated == 120
+    c.apply("a", live(state="generating", generated=140), t0 + 4)
+    assert m.live_decode_tok_s == pytest.approx(20.0)   # 20 tokens over 1 s
+
+
+def test_generation_boundary_irregular_intervals():
+    """R4: irregular poll intervals across a generation boundary — the old
+    window is discarded at the boundary and the new rate uses only the new
+    generation's deltas on their real spans."""
+    c = make_collector(metrics_interval_seconds=2.0)
+    t0 = 1000.0
+    c.apply("a", live(state="generating", generated=0), t0)
+    c.apply("a", live(state="generating", generated=80), t0 + 2.0)    # 40 t/s
+    c.apply("a", live(state="generating", generated=200), t0 + 4.0)   # 60 t/s
+    # 80 + 120 = 200 tokens over 4.0 s.
+    assert c.metrics_of("a").live_decode_tok_s == pytest.approx(50.0)
+    # Generation boundary at an irregular gap: window dropped, re-baseline.
+    c.apply("a", live(state="generating", generated=20), t0 + 6.0)
+    assert not c.metrics_of("a")._window
+    # The new generation on an irregular gap: 40 tokens over 3.0 s.
+    c.apply("a", live(state="generating", generated=60), t0 + 9.0)
+    assert c.metrics_of("a").live_decode_tok_s == pytest.approx(40.0 / 3.0)
 
 
 def test_variable_sampling_intervals_match_their_spans():
@@ -287,6 +409,75 @@ def test_admin_view_keeps_detail():
     row = c.admin_view()[0]
     assert row["engine_version"] == "v9"
     assert row["last_request"]["id"] == "req-1"
+
+
+# --- R2 (P0): strict validation of the public telemetry -----------------------
+
+def test_public_live_allowlists_fields_and_types():
+    """R2 (P0, 23 December 2026): the public ``live`` block carries ONLY the
+    approved fields with declared types. Invalid or unexpected values are
+    omitted, never passed through raw; a valid zero or false is preserved."""
+    from gateway.metrics import public_live
+    out = public_live({
+        # Valid approved values — preserved exactly.
+        "state": "idle", "phase": "idle", "queued": 0,
+        "prompt_tokens": 12, "generated": 0, "max_tokens": 4096,
+        "reused": 0, "tok_s": 12.5, "tok_s_mean": 12.5,
+        "prefill_tok_s_mean": 30.0, "tok_s_window_s": 2.0,
+        # Invalid approved values — omitted.
+        "prompt_read": "12",               # string, not int
+        "prompt_total": True,              # bool, not int
+        "elapsed_s": float("inf"),         # non-finite
+        # Unexpected values — never pass through.
+        "unexpected": {"nested": {"deep": "leak"}},
+        "note": "prompt text must not leak",
+        "_private": "underscore keys are not approved",
+    })
+    assert out == {
+        "state": "idle", "phase": "idle", "queued": 0,
+        "prompt_tokens": 12, "generated": 0, "max_tokens": 4096,
+        "reused": 0, "tok_s": 12.5, "tok_s_mean": 12.5,
+        "prefill_tok_s_mean": 30.0, "tok_s_window_s": 2.0,
+    }
+
+
+def test_hardware_groups_strictly_typed_at_ingest():
+    """R2 reviewer reproduction (unit level): the worker reports an extra
+    field inside ``hardware.gpu_pcie_bottleneck`` plus wrong-typed and
+    non-finite readings. Only the five approved integer fields of the
+    bottleneck object pass; unknown keys and wrong-typed values are dropped;
+    NaN/inf become explicit unavailable readings; zero is preserved."""
+    c = make_collector()
+    payload = live(state="idle")
+    payload["hardware"] = {
+        "gpu_util": float("nan"),           # non-finite -> unavailable
+        "gpu_temp": 41.0,                   # valid preserved
+        "gpu_mem_used": 0,                  # zero preserved
+        "gpu_pcie_bottleneck": {
+            "card": 0, "gen": 4, "width": 16,     # approved ints pass
+            "gen_max": "4",                      # wrong type dropped
+            "width_max": True,                   # bool dropped
+            "extra": {"nested": "leak"},         # unknown key dropped
+        },
+        "cpu": "8.0",                        # string -> None
+    }
+    payload["totals"] = {"requests": 3, "prompt_tokens": "36",
+                         "output_tokens": 120.0}
+    c.apply("a", payload, 1000.0)
+    m = c.metrics_of("a")
+    hw = m.hardware
+    assert hw["gpu_util"] is None
+    assert hw["gpu_temp"] == 41.0
+    assert hw["gpu_mem_used"] == 0
+    assert hw["gpu_pcie_bottleneck"] == {"card": 0, "gen": 4, "width": 16}
+    assert hw["cpu"] is None
+    assert m.totals["requests"] == 3
+    assert m.totals["prompt_tokens"] is None       # string -> None
+    assert m.totals["output_tokens"] is None       # float, not int -> None
+    # A non-dict bottleneck is unavailable, never raw.
+    payload["hardware"]["gpu_pcie_bottleneck"] = "bottleneck-text"
+    c.apply("a", payload, 1001.0)
+    assert c.metrics_of("a").hardware["gpu_pcie_bottleneck"] is None
 
 
 # --- polling integration --------------------------------------------------------

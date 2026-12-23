@@ -100,28 +100,61 @@ bearer header. Public listeners never expose an unlock or admin route, and
 the pages never show API keys or the raw configuration.
 """
 
+from pathlib import Path
+
+_logo = Path(__file__).with_name("strata-gateway-logo.svg")
+if not _logo.exists():  # source checkout
+    _logo = _logo.parent.parent / "assets" / _logo.name
+_LOGO = _logo.read_text(encoding="utf-8")
+_THEME_JS = """
+  function wireTheme(select) {
+    var key = "strata-gateway.theme", current = "system", localOnly = false;
+    var query = null;
+    try { query = window.matchMedia("(prefers-color-scheme: dark)"); }
+    catch (err) {}
+    function apply(pref) {
+      if (pref !== "light" && pref !== "dark" && pref !== "system") { return; }
+      current = pref;
+      if (select) { select.value = pref; }
+      var dark = pref === "dark" || (pref === "system" && (!query || query.matches));
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    }
+    function sync() {
+      if (localOnly) { return; }
+      var saved;
+      try { saved = window.localStorage.getItem(key); } catch (err) { return; }
+      apply(saved === null ? "system" : saved);
+    }
+    apply(current);
+    sync();
+    if (select) {
+      select.addEventListener("change", function () {
+        var pref = select.value;
+        if (["light","dark","system"].indexOf(pref) < 0) { return; }
+        try { window.localStorage.setItem("strata-gateway.theme", pref); localOnly = false; }
+        catch (err) { localOnly = true; }
+        apply(pref);
+      });
+    }
+    window.addEventListener("storage", function (ev) {
+      if (ev.key === key || ev.key === null) { sync(); }
+    });
+    window.addEventListener("pageshow", function (ev) { if (ev.persisted) { sync(); } });
+    if (query) {
+      var onSystem = function () { if (current === "system") { apply(current); } };
+      if (query.addEventListener) { query.addEventListener("change", onSystem); }
+      else if (query.addListener) { query.addListener(onSystem); }
+    }
+  }
+"""
+
 UNLOCK_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{PAGE_TITLE}} &mdash; unlock</title>
-<script>
-  (function () {
-    // P1.5 theme: apply the saved preference before the first paint so this
-    // page never flashes; the default follows the OS ("system").
-    var theme = "dark";
-    try {
-      var saved = window.localStorage.getItem("strata-gateway.theme");
-      if (saved === "light" || saved === "dark") { theme = saved; }
-      else if (window.matchMedia
-               && window.matchMedia("(prefers-color-scheme: light)").matches) {
-        theme = "light";
-      }
-    } catch (err) { }
-    document.documentElement.setAttribute("data-theme", theme);
-  })();
-</script>
+<script>\n(function () {\n""" + _THEME_JS + """  wireTheme();\n})();\n</script>
 <style>
   :root { --bg: #14161a; --surface: #1d2026; --line: #2a2e36;
           --ink: #d7dae0; --muted: #8a919e; --blue: #8ab4f8; }
@@ -145,10 +178,16 @@ UNLOCK_HTML = """<!doctype html>
            font-family: inherit; }
   button:hover { border-color: var(--muted); }
   footer { margin-top: 1.4rem; }
+  header { display: flex; align-items: center; justify-content: space-between;
+           gap: 1rem; overflow-wrap: anywhere; }
+  header svg { display: block; width: 44px; height: 44px; }
+  header a:focus-visible { outline: 2px solid var(--blue); border-radius: 6px; }
 </style>
 </head>
 <body>
-<h1>{{PAGE_TITLE}}</h1>
+<header><h1>{{PAGE_TITLE}}</h1>
+  <a href="/" title="Home" aria-label="Home">""" + _LOGO + """</a>
+</header>
 <div class="muted">Private admin listener &mdash; enter the owner key from gateway.json.</div>
 {{ERROR}}
 <form method="post" action="/admin/unlock">
@@ -224,15 +263,14 @@ DASHBOARD_HTML = """<!doctype html>
   .muted { color: var(--muted); font-size: 0.85rem; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
 
-  /* L01 header (P1.5 layout, 22 December 2026): page title left, the
-     configuration or public-monitoring bubble beside it, the theme control
-     and the docked action group (Fleet rates + Sign in/out) at the far
-     right. Vertically centred, wraps cleanly on narrow screens, never a
-     horizontal page scroll. The verbose session descriptions are gone. */
+  /* Logo, status, Fleet rates and theme wrap together on the left.
+     Only the authentication action is pushed to the right. */
   .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 0.8rem;
             align-items: center; overflow-wrap: anywhere;
             border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
-  .topbar h1 { font-size: 1.2rem; margin: 0; }
+  .topbar h1 { position: absolute; width: 1px; height: 1px; margin: 0;
+               overflow: hidden; clip-path: inset(50%); }
+  .brand svg { display: block; width: 42px; height: 42px; }
   .topbar-actions { display: flex; align-items: center; gap: 0.4rem;
                     margin-left: auto; }
 
@@ -344,7 +382,7 @@ DASHBOARD_HTML = """<!doctype html>
                        color: var(--ink); }
   dialog.rates-modal:not([open]) { display: none; }
   dialog.rates-modal[open] { position: fixed; inset: 0; margin: auto;
-                             height: fit-content; width: fit-content;
+                             height: fit-content; width: min(92vw, 760px);
                              max-width: min(92vw, 760px); max-height: 85vh; }
   dialog.rates-modal::backdrop { background: rgba(8, 10, 14, 0.66); }
   .modal-card { display: flex; flex-direction: column; min-width: 0;
@@ -362,6 +400,12 @@ DASHBOARD_HTML = """<!doctype html>
                  font-size: 1.05rem; line-height: 1; }
   .modal-close:hover { border-color: var(--muted); color: var(--ink); }
   .modal-scroll { overflow: auto; }
+  .modal-scroll table { table-layout: fixed; min-width: 660px; }
+  .modal-scroll :is(th,td) { overflow-wrap: anywhere; }
+  .modal-scroll th:first-child { width: 24%; }
+  .modal-scroll :is(th,td):is(:nth-child(3),:nth-child(4)) {
+    text-align: right; font-variant-numeric: tabular-nums;
+  }
   body.modal-open { overflow: hidden; }
   details summary { cursor: pointer; color: var(--blue); font-size: 0.85rem;
                     padding: 0.3rem 0; }
@@ -615,8 +659,10 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
 <main>
   <header class="topbar">
+    <span class="brand" aria-hidden="true">""" + _LOGO + """</span>
     <h1>{{PAGE_TITLE}}</h1>
     {{STATUS_BUBBLE}}
+    <button type="button" id="fleet-rates-btn" class="tab">Fleet rates</button>
     <select id="theme-select" class="theme-select" aria-label="Color theme"
             title="Color theme">
       <option value="system">System</option>
@@ -624,7 +670,6 @@ DASHBOARD_HTML = """<!doctype html>
       <option value="dark">Dark</option>
     </select>
     <span class="topbar-actions">
-      <button type="button" id="fleet-rates-btn" class="tab">Fleet rates</button>
       {{SESSION}}
     </span>
   </header>
@@ -885,14 +930,25 @@ DASHBOARD_HTML = """<!doctype html>
   // No credentials in browser storage: the HttpOnly session cookie rides
   // along automatically. A 401 means the session expired (or the owner key
   // was rotated, revoking this session) — go back to the unlock page.
-  function fetchJson(url) {
-    return fetch(url, { credentials: "same-origin" })
+  // R3: an optional ``init`` carries the cycle's AbortSignal (hung-request
+  // bound / page-exit cleanup), and a non-2xx response attaches the server's
+  // Retry-After to the error so the poll loop can back off as asked.
+  function fetchJson(url, init) {
+    var opts = { credentials: "same-origin" };
+    if (init && init.signal) { opts.signal = init.signal; }
+    return fetch(url, opts)
       .then(function (resp) {
         if (resp.status === 401) {
           window.location.replace("/admin/unlock");
           throw new Error("unauthorized");
         }
-        if (!resp.ok) { throw new Error("HTTP " + resp.status); }
+        if (!resp.ok) {
+          var err = new Error("HTTP " + resp.status);
+          var ra = resp.headers && resp.headers.get
+            ? resp.headers.get("Retry-After") : null;
+          if (ra !== null && ra !== undefined) { err.retryAfter = ra; }
+          throw err;
+        }
         return resp.json();
       });
   }
@@ -1029,6 +1085,20 @@ DASHBOARD_HTML = """<!doctype html>
   var requestsAll = false;      // retained-request checkbox (M09 shared flag)
   var settingsDraft = {};       // unsaved settings edits per worker (M06)
   var tickSeq = 0;              // newest poll sequence (out-of-order guard)
+  // R3 (P1, 23 December 2026): self-paced polling. The old fixed
+  // setInterval combined with the seq guard dropped EVERY response slower
+  // than the cadence (five delayed cycles never rendered). Now exactly ONE
+  // cycle is active at a time and the next is scheduled only after the
+  // current one settles; a hung request is bounded by a deadline; a 429
+  // Retry-After backs the loop off; page exit clears every timer and
+  // cancels the in-flight request.
+  var POLL_INTERVAL_MS = 1000;  // target cadence between cycles
+  var TICK_TIMEOUT_MS = 10000;  // allow slow links, including five-second polls
+  var tickTimer = null;         // the ONE scheduled next cycle (setTimeout id)
+  var tickInFlight = false;     // a cycle is running (no duplicate loops)
+  var tickRetryAfterMs = 0;     // server-requested backoff (429 Retry-After)
+  var tickCtrls = [];           // in-flight cycle request controllers (page exit)
+  var pageHidden = false;       // pagehide seen — the loop stays parked
   // P1.7 follow-up: the gateway-wide runtime preference. The checkbox in
   // the private dashboard mirrors the server-reported value only — browser
   // storage is never the authoritative source.
@@ -3150,22 +3220,97 @@ DASHBOARD_HTML = """<!doctype html>
   function classifyFetch(err) {
     var msg = (err && err.message) || String(err);
     if (msg === "unauthorized") { return "session expired"; }
+    if (msg === "timeout") { return "timed out"; }      // R3: hung request
     if (msg.indexOf("HTTP ") === 0) { return msg; }
     if (err && err.name === "SyntaxError") { return "invalid JSON"; }
     return "network";
+  }
+
+  // ---- R3 (P1): self-paced polling loop ---------------------------------
+  // Exactly one cycle is active at a time and the next is scheduled only
+  // after the current one settles (success OR failure), so a slow response
+  // renders on its own cadence instead of being dropped by the seq guard.
+  // A hung request is bounded by TICK_TIMEOUT_MS and aborted when the
+  // deadline wins; a 429 Retry-After backs the loop off as the server asks.
+  function parseRetryAfter(value) {
+    var ms = isFinite(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+    return ms > 0 ? Math.min(ms, 2147483647) : 0;
+  }
+
+  function abortInFlight() {
+    for (var i = 0; i < tickCtrls.length; i++) {
+      try { tickCtrls[i].abort(); } catch (err) { /* already settled */ }
+    }
+    tickCtrls = [];
+  }
+
+  function raceDeadline(promise, ms, onTimeout) {
+    // Bound ``promise``: if it has not settled within ``ms`` the deadline
+    // wins FIRST (so a hung request classifies as "timed out", never as a
+    // bare abort) and ``onTimeout`` then cancels the underlying request.
+    // The loser's late settlement is absorbed — the loop never waits forever.
+    var timer = null;
+    var guard = new Promise(function (resolve, reject) {
+      timer = setTimeout(function () {
+        reject(new Error("timeout"));
+        if (onTimeout) { onTimeout(); }
+      }, ms);
+    });
+    return Promise.race([promise, guard]).then(
+      function (value) { clearTimeout(timer); return value; },
+      function (err) { clearTimeout(timer); throw err; });
+  }
+
+  function scheduleNextTick(delayMs) {
+    if (tickTimer !== null) { clearTimeout(tickTimer); }
+    tickTimer = setTimeout(function () {
+      tickTimer = null;
+      tick();
+    }, delayMs);
+  }
+
+  function finishCycle() {
+    // The cycle settled — release its bound and schedule exactly one next
+    // cycle (a server-requested Retry-After backoff wins over the cadence).
+    tickInFlight = false;
+    tickCtrls = [];
+    var delay = tickRetryAfterMs > 0 ? tickRetryAfterMs : POLL_INTERVAL_MS;
+    tickRetryAfterMs = 0;
+    if (!pageHidden) { scheduleNextTick(delay); }
   }
 
   function tick() {
     // P1.7 follow-up: anonymous visitors render from the sanitized public
     // snapshot — one request per tick, no admin endpoints, no redirect ever.
     if (PUBLIC_MODE) { tickPublic(); return; }
-    // Review P1.5: prevent overlapping/out-of-order updates — a slow tick
+    // R3: exactly one active cycle — a re-entrant call never starts a
+    // second loop while the current one is in flight (no duplicate loops).
+    if (tickInFlight) { return; }
+    tickInFlight = true;
+    // Review P1.5: prevent overlapping/out-of-order updates — a stale cycle
     // that finishes after a newer one is dropped, never applied over it.
     var seq = ++tickSeq;
+    function newCtrl() {
+      if (typeof AbortController !== "function") { return null; }
+      var c = new AbortController();
+      tickCtrls.push(c);
+      return c;
+    }
     function load(url) {
-      return fetchJson(url).then(
+      var c = newCtrl();
+      var init = c ? { signal: c.signal } : null;
+      // R3: bound EACH request on its own deadline — a hung one becomes a
+      // classified poll failure ("timed out") and is aborted individually;
+      // the others keep their results.
+      return raceDeadline(fetchJson(url, init), TICK_TIMEOUT_MS,
+                          function () {
+                            if (c) { try { c.abort(); } catch (err) {} }
+                          }).then(
         function (data) { return { ok: true, data: data }; },
-        function (err) { return { ok: false, kind: classifyFetch(err) }; });
+        function (err) {
+          return { ok: false, kind: classifyFetch(err),
+                   retryAfter: err && err.retryAfter };
+        });
     }
     var pConfig = load("/admin/config");
     var pServers = load("/admin/servers");
@@ -3185,6 +3330,13 @@ DASHBOARD_HTML = """<!doctype html>
       for (var ci = 0; ci < cats.length; ci++) {
         if (uniq.indexOf(cats[ci]) < 0) { uniq.push(cats[ci]); }
       }
+      // R3: honor a server-requested backoff (429 Retry-After) — the next
+      // cycle waits as long as the server asked; the longest wins.
+      var backoff = 0;
+      if (cfgR.retryAfter) { backoff = Math.max(backoff, parseRetryAfter(cfgR.retryAfter)); }
+      if (srvR.retryAfter) { backoff = Math.max(backoff, parseRetryAfter(srvR.retryAfter)); }
+      if (metR.retryAfter) { backoff = Math.max(backoff, parseRetryAfter(metR.retryAfter)); }
+      if (backoff > 0) { tickRetryAfterMs = backoff; }
       pollError = labels.length > 0;
       // A single shared category is stated once; mixed failures are itemised
       // per endpoint so the operator can tell which surface broke.
@@ -3305,6 +3457,9 @@ DASHBOARD_HTML = """<!doctype html>
       // It is a component failure, not a failed poll (P1.5 review).
       guard("render-pass", null, function () { throw err; });
       indicator();
+    }).then(function () {
+      // R3: the cycle settled either way — schedule exactly one next cycle.
+      finishCycle();
     });
   }
 
@@ -3437,16 +3592,39 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   function tickPublic() {
+    // R3: exactly one active cycle — self-paced, bounded, no duplicate loops.
+    if (tickInFlight) { return; }
+    tickInFlight = true;
     var seq = ++tickSeq;
-    fetch("/public/overview", { credentials: "same-origin" })
+    var c = (typeof AbortController === "function") ? new AbortController() : null;
+    if (c) { tickCtrls.push(c); }
+    var init = { credentials: "same-origin" };
+    if (c) { init.signal = c.signal; }
+    var response = fetch("/public/overview", init).then(function (resp) {
+      // A response can stall after headers. Bound the body read as well.
+      if (!resp.ok) { return resp; }
+      return resp.json().then(function (body) { return { ok: true, body: body }; });
+    });
+    raceDeadline(response, TICK_TIMEOUT_MS,
+                 function () { if (c) { try { c.abort(); } catch (err) {} } })
       .then(function (resp) {
         if (seq !== tickSeq) { return; }
         if (resp.status === 401 || resp.status === 403) {
           publicDisabled();     // owner disabled it — clear, never redirect
           return;
         }
+        if (resp.status === 429) {
+          // R3: honor the server's Retry-After backoff (public rate limit) —
+          // the next cycle waits as long as the server asked.
+          var ra = resp.headers && resp.headers.get
+            ? resp.headers.get("Retry-After") : null;
+          var backoff = (ra === null || ra === undefined)
+            ? 0 : parseRetryAfter(ra);
+          if (backoff > 0) { tickRetryAfterMs = backoff; }
+          throw new Error("HTTP 429");
+        }
         if (!resp.ok) { throw new Error("HTTP " + resp.status); }
-        return resp.json().then(function (data) {
+        return Promise.resolve(resp.body).then(function (data) {
           if (seq !== tickSeq) { return; }
           mapPublicSnapshot(data);
           publicDown = false;
@@ -3484,6 +3662,10 @@ DASHBOARD_HTML = """<!doctype html>
           bubble.className = "bubble bubble-alert";
           bubble.textContent = "Cannot load dashboard data - retrying...";
         }
+      })
+      .then(function () {
+        // R3: the cycle settled either way — schedule exactly one next cycle.
+        finishCycle();
       });
   }
 
@@ -3645,48 +3827,32 @@ DASHBOARD_HTML = """<!doctype html>
   // default) follows the OS and stays live. Browser-local storage only —
   // never a credential or telemetry value. The head script already applied
   // the preference before first paint; this reconciles the control.
-  function wireTheme() {
-    var select = $("theme-select");
-    var query = window.matchMedia
-      ? window.matchMedia("(prefers-color-scheme: dark)") : null;
-    function saved() {
-      try {
-        var t = window.localStorage.getItem("strata-gateway.theme");
-        return (t === "light" || t === "dark") ? t : "system";
-      } catch (err) { return "system"; }
+""" + _THEME_JS + """
+  // R3: page exit — clear every timer and cancel the in-flight request so a
+  // parked page never keeps polling or holding a connection; a bfcache
+  // restore (pageshow with ``persisted``) resumes exactly one self-paced loop.
+  window.addEventListener("pagehide", function () {
+    pageHidden = true;
+    tickSeq++;
+    if (tickTimer !== null) { clearTimeout(tickTimer); tickTimer = null; }
+    abortInFlight();
+  });
+  window.addEventListener("pageshow", function (ev) {
+    if (ev && ev.persisted) {
+      pageHidden = false;
+      // Resume only when the aborted cycle has fully released the loop; if
+      // it is still settling, its finalizer schedules the next cycle itself.
+      if (!tickInFlight && tickTimer === null) {
+        scheduleNextTick(POLL_INTERVAL_MS);
+      }
     }
-    function apply(pref) {
-      var dark = pref === "dark"
-        || (pref === "system" && query && query.matches);
-      document.documentElement.setAttribute("data-theme",
-                                            dark ? "dark" : "light");
-    }
-    if (select) {
-      select.value = saved();
-      select.addEventListener("change", function () {
-        var pref = (select.value === "light" || select.value === "dark")
-          ? select.value : "system";
-        try { window.localStorage.setItem("strata-gateway.theme", pref); }
-        catch (err) { }
-        apply(pref);
-      });
-    }
-    apply(saved());
-    if (query) {
-      var onSystem = function () {
-        if (saved() === "system") { apply("system"); }
-      };
-      if (query.addEventListener) { query.addEventListener("change", onSystem); }
-      else if (query.addListener) { query.addListener(onSystem); }
-    }
-  }
+  });
 
   wireEvents();
   wireGatewayToggle();
   wireRatesModal();
-  wireTheme();
-  tick();
-  setInterval(tick, 1000);
+  wireTheme($("theme-select"));
+  tick();                          // the first cycle; the loop self-paces from here
 })();
 </script>
 </body>
@@ -3704,22 +3870,7 @@ DISABLED_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{PAGE_TITLE}}</title>
-<script>
-  (function () {
-    // P1.5 theme: apply the saved preference before the first paint so this
-    // page never flashes; the default follows the OS ("system").
-    var theme = "dark";
-    try {
-      var saved = window.localStorage.getItem("strata-gateway.theme");
-      if (saved === "light" || saved === "dark") { theme = saved; }
-      else if (window.matchMedia
-               && window.matchMedia("(prefers-color-scheme: light)").matches) {
-        theme = "light";
-      }
-    } catch (err) { }
-    document.documentElement.setAttribute("data-theme", theme);
-  })();
-</script>
+<script>\n(function () {\n""" + _THEME_JS + """  wireTheme();\n})();\n</script>
 <style>
   :root { --bg: #14161a; --surface: #1a1e24; --surface-2: #22262d;
           --line: #2a2e36; --ink: #e8eaee; --muted: #8a919e; --blue: #3aa9ff;

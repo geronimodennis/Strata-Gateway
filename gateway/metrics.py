@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -90,6 +91,7 @@ class ServerMetrics:
     _applied_seq: int | None = None                   # newest sample sequence applied (M09)
     _window: deque = field(default_factory=deque, repr=False)   # (start_wall, delta)
     _last_generated: int | None = None
+    _live_id: str | int | None = None
     _baseline: int | None = None
     #: Wall time at which ``_baseline`` was captured — the start of the next
     #: delta's interval (P1.9: every delta is matched to its ACTUAL elapsed
@@ -103,7 +105,9 @@ class ServerMetrics:
 def _rate(numerator, denominator_s):
     if numerator is None or denominator_s is None or denominator_s <= 0:
         return None
-    return numerator / denominator_s
+    rate = numerator / denominator_s
+    # R2: a non-finite result is unavailable, never published.
+    return rate if math.isfinite(rate) else None
 
 
 # --- P1.5 native telemetry allowlists (STRATA-MONITOR-API.md) ---------------
@@ -146,14 +150,20 @@ SERIES_KEYS = ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "cpu",
 
 
 def _num(value):
-    """Keep a real number; bools, strings and anything else become None."""
+    """Keep a real number; bools, strings, NaN and infinities become None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not -1e100 <= value <= 1e100:
         return None
     return value
 
 
 def _int(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return value if type(value) is int and abs(value) < 2**64 else None
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
 
 
 def _text(value):
@@ -164,9 +174,82 @@ def _bool(value):
     return value if isinstance(value, bool) else None
 
 
+#: R2 (P0): the native ``hardware.gpu_pcie_bottleneck`` is an object naming
+#: the card with the slowest PCIe link (``terminal/serve/telemetry.py``
+#: ``pcie_bottleneck``): five optional integer fields from ONE card. The
+#: gateway validates exactly those approved keys and types — an arbitrary
+#: dict from the worker never reaches any view unvalidated (the reviewer
+#: reproduction: an extra harmless field reached anonymous
+#: ``/public/overview`` in both listener modes).
+_PCIE_BOTTLENECK_KEYS = ("card", "gen", "gen_max", "width", "width_max")
+
+
+def _pcie_bottleneck(value):
+    """Strictly validated ``gpu_pcie_bottleneck``: a dict, or None; only the
+    five approved integer fields pass, unknown keys and wrong-typed values
+    are dropped; an empty result stays None (unavailable, never synthetic)."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for key in _PCIE_BOTTLENECK_KEYS:
+        found = value.get(key)
+        if _int(found) is not None and 0 <= found <= 65535:
+            out[key] = found
+    return out or None
+
+
 def _pick(source: dict, keys, coerce) -> dict:
     """Copy an allowlisted subset of ``source``, coercing each value."""
     return {key: coerce(source.get(key)) for key in keys}
+
+
+#: R2 (P0): the public ``live`` block — the explicit approved fields and
+#: types the anonymous snapshot may carry. A wrong-typed, non-finite or
+#: unexpected value is OMITTED (the renderer's existing missing-state marker
+#: covers it); a valid zero or false is preserved. Nothing passes through
+#: raw: no arbitrary dicts, prompts, outputs, tool content, credentials,
+#: addresses, versions, request ids or raw errors.
+_PUBLIC_LIVE_TYPES = {
+    "phase": str,
+    "state": str,
+    "prompt_tokens": int,
+    "prompt_read": int,
+    "prompt_total": int,
+    "generated": int,
+    "max_tokens": int,
+    "reused": int,
+    "queued": int,
+    "elapsed_s": float,
+    "tok_s": float,
+    "tok_s_mean": float,
+    "prefill_tok_s_mean": float,
+    "tok_s_window_s": float,
+}
+
+
+def _public_value(value, kind):
+    """One approved public value: None unless it matches the declared type
+    (ints reject bools; numbers must be finite; strings stay strings)."""
+    if kind is str:
+        return value if value in ("idle", "reading", "reading the prompt",
+                                  "generating", "generating tokens", "decode",
+                                  "prefill", "unloaded", "cached", "loading",
+                                  "warming up", "stale") else None
+    if kind is int:
+        return _int(value)
+    return _num(value)
+
+
+def public_live(live: dict) -> dict:
+    """The public ``live`` block over one shared sample: allowlisted fields,
+    declared types, finite numbers only (R2). Keys with invalid or unexpected
+    values are omitted, never passed through raw."""
+    out = {}
+    for key, kind in _PUBLIC_LIVE_TYPES.items():
+        value = _public_value(live.get(key), kind)
+        if value is not None:
+            out[key] = value
+    return out
 
 
 def _normalize_request(record) -> dict | None:
@@ -211,7 +294,7 @@ def _normalize_series(history) -> dict:
         if not isinstance(values, list):
             out[key] = []
             continue
-        out[key] = [_num(v) for v in values][-SERIES_CAP:]
+        out[key] = [_num(v) for v in values[-SERIES_CAP:]]
     return out
 
 
@@ -413,25 +496,35 @@ class MetricsCollector:
             return          # M09: a late response from an older sample never
                             # replaces data a newer sample already delivered.
 
-        engine = payload.get("engine") or {}
-        live = payload.get("live") or {}
+        engine = _object(payload.get("engine"))
+        live = _object(payload.get("live"))
         requests = payload.get("requests")
         requests = requests if isinstance(requests, list) else []
 
-        version = engine.get("version")
-        if version and m._last_engine_version and version != m._last_engine_version:
+        version = _text(engine.get("version"))
+        restarted = version and m._last_engine_version and version != m._last_engine_version
+        if restarted:
             m.restarts += 1
+        identity = live.get("request_id")
+        if type(identity) not in (str, int) or len(str(identity)) > 128:
+            identity = None
+        if restarted or any(old is not None and new is not None and old != new
+                            for old, new in (
+                                (m.engine.get("model"), _text(engine.get("model"))),
+                                (m._live_id, identity),
+                                (m.totals.get("since"), _num(_object(payload.get("totals")).get("since"))))):
+            m._prev_prompt_read = None
             m._last_generated = None
             m._baseline = None
             m._baseline_wall = None
             m._window.clear()
+        m._live_id = identity
         if version:
             m._last_engine_version = version
             m.engine_version = version
 
         state_raw = str(live.get("state") or "")
-        generated = live.get("generated")
-        generated = generated if isinstance(generated, int) else None
+        generated = _int(live.get("generated"))
 
         # Explicit state labels (plan: idle, cached, warming up, stale). The
         # native engine reports live.state as reading | generating | unloaded |
@@ -451,16 +544,21 @@ class MetricsCollector:
         # Fully cached prompt detection on the newest completed request.
         newest = None
         for record in requests:
-            if isinstance(record, dict) and isinstance(record.get("time"), (int, float)):
+            if isinstance(record, dict) and _num(record.get("time")) is not None:
                 if newest is None or record["time"] > newest.get("time", 0):
                     newest = record
         if newest is not None and state == "idle":
-            if _int(newest.get("prompt_read")) == 0 and _int(newest.get("reused") or 0) > 0:
+            if _int(newest.get("prompt_read")) == 0 and (_int(newest.get("reused")) or 0) > 0:
                 state = "cached"
 
         if m.last_updated and now - m.last_updated > STALE_FACTOR * self._config.metrics_interval_seconds:
             state = "stale" if state in ("idle", "reading", "generating") else state
 
+        if (state not in ("reading", "generating")
+                or (state == "reading" and m.state != "reading")
+                or (generated is not None and m._last_generated is not None
+                    and generated < m._last_generated)):
+            m._prev_prompt_read = None
         m.state = state
         m.live = {k: live.get(k) for k in ("phase", "prompt_tokens", "prompt_read",
                                            "prompt_total", "generated", "max_tokens",
@@ -480,10 +578,17 @@ class MetricsCollector:
         if generated is not None and state == "generating":
             if m._baseline is None or (m._last_generated is not None
                                        and generated < m._last_generated):
-                # First sample of a request, or a counter reset: baseline at the
-                # current value so no delta is invented across the boundary.
+                # First sample of a request, or a counter reset — the
+                # generation boundary (R4, P1, 23 December 2026): baseline at
+                # the current value so no delta is invented across the
+                # boundary, AND the previous window is DISCARDED. Its deltas
+                # belong to the finished generation; keeping them let the old
+                # tokens bleed into the new generation's rate (the reviewer
+                # reproduction: 0,100,200,0,10,20 reported stale 66.67, 52.5,
+                # 44 after the reset instead of None, 10, 10).
                 m._baseline = generated
                 m._baseline_wall = now
+                m._window.clear()
             if m._baseline is not None and m._baseline_wall is not None:
                 delta = generated - m._baseline
                 if delta > 0 and now > m._baseline_wall:
@@ -507,7 +612,7 @@ class MetricsCollector:
         # Both working states count: while reading, prompt_read climbs and the
         # delta is the true instantaneous prefill rate; while generating the
         # counter is frozen and the delta is noise the dashboard filters out.
-        prompt_read = live.get("prompt_read")
+        prompt_read = _int(live.get("prompt_read"))
         if isinstance(prompt_read, int) and state in ("reading", "generating"):
             prev = m._prev_prompt_read
             span = now - previous_updated if previous_updated else 0.0
@@ -517,7 +622,7 @@ class MetricsCollector:
                 m.live_prefill_tok_s = float(prompt_read - prev) / span
         else:
             m.live_prefill_tok_s = None
-        m._prev_prompt_read = prompt_read if isinstance(prompt_read, int) else None
+        m._prev_prompt_read = prompt_read if state in ("reading", "generating") else None
 
         # Final per-request phase averages.
         if newest is not None and str(newest.get("id")) not in m._request_ids:
@@ -550,16 +655,15 @@ class MetricsCollector:
             "kv_resident": _int(engine.get("kv_resident")),
             "expert_slots": _int(engine.get("expert_slots")),
             "expert_cache_mib": _num(engine.get("expert_cache_mib")),
-            "spec": _text(engine.get("spec")),
+            "spec": _text(engine.get("spec")) if isinstance(engine.get("spec"), str) else _int(engine.get("spec")),
             "drafting": _text(engine.get("drafting")),
             "mtp_max": _num(engine.get("mtp_max")),
             "lookup": engine.get("lookup") if isinstance(engine.get("lookup"), bool) else None,
             "images": _bool(engine.get("images")),
             "gen": _int(engine.get("gen")),
-            "cvec": _text(engine.get("cvec")),
+            "cvec": _text(engine.get("cvec")) if isinstance(engine.get("cvec"), str) else _int(engine.get("cvec")),
         }
-        hw = payload.get("hardware") or {}
-        bottleneck = hw.get("gpu_pcie_bottleneck")
+        hw = _object(payload.get("hardware"))
         m.hardware = {
             "gpu_util": _num(hw.get("gpu_util")),
             "gpu_temp": _num(hw.get("gpu_temp")),
@@ -567,7 +671,10 @@ class MetricsCollector:
             "gpu_power_limit": _num(hw.get("gpu_power_limit")),
             "gpu_mem_used": _int(hw.get("gpu_mem_used")),
             "gpu_mem_total": _int(hw.get("gpu_mem_total")),
-            "gpu_pcie_bottleneck": bottleneck if isinstance(bottleneck, dict) else None,
+            # R2: strictly validated — only the five approved integer fields
+            # of the native bottleneck object pass; an arbitrary dict never
+            # reaches a view unvalidated.
+            "gpu_pcie_bottleneck": _pcie_bottleneck(hw.get("gpu_pcie_bottleneck")),
             "gpu_pcie_rx_mb": _num(hw.get("gpu_pcie_rx_mb")),
             "gpu_pcie_gen": _int(hw.get("gpu_pcie_gen")),
             "gpu_pcie_gen_max": _int(hw.get("gpu_pcie_gen_max")),
@@ -579,7 +686,7 @@ class MetricsCollector:
             "disk_read_mb": _num(hw.get("disk_read_mb")),
             "disk_write_mb": _num(hw.get("disk_write_mb")),
         }
-        st = payload.get("hardware_static") or {}
+        st = _object(payload.get("hardware_static"))
         m.hardware_static = {
             "gpu_name": _text(st.get("gpu_name")),
             "gpu_count": _int(st.get("gpu_count")),
@@ -592,7 +699,7 @@ class MetricsCollector:
             "numa_nodes": _int(st.get("numa_nodes")),
             "psutil": _bool(st.get("psutil")),
         }
-        totals = payload.get("totals") or {}
+        totals = _object(payload.get("totals"))
         m.totals = {
             "since": _num(totals.get("since")),
             "requests": _int(totals.get("requests")),
@@ -602,7 +709,7 @@ class MetricsCollector:
             "prompt_ms": _num(totals.get("prompt_ms")),
             "decode_ms": _num(totals.get("decode_ms")),
         }
-        cache = payload.get("conversation_cache") or {}
+        cache = _object(payload.get("conversation_cache"))
         m.conversation_cache = {
             "enabled": _bool(cache.get("enabled")),
             "budget_mib": _num(cache.get("budget_mib")),
@@ -725,11 +832,11 @@ def _request_timing(record: dict) -> RequestTiming:
     prompt_read = _int(record.get("prompt_read"))
     reused = _int(record.get("reused"))
     output = _int(record.get("output_tokens"))
-    prompt_ms = record.get("prompt_ms")
-    decode_ms = record.get("decode_ms")
-    prompt_ms = float(prompt_ms) if isinstance(prompt_ms, (int, float)) else None
-    decode_ms = float(decode_ms) if isinstance(decode_ms, (int, float)) else None
-    first = record.get("first_engine_token_s")
+    # R2: finite numbers only — a NaN or infinity from the worker never
+    # reaches a view (it becomes an explicit unavailable reading).
+    prompt_ms = _num(record.get("prompt_ms"))
+    decode_ms = _num(record.get("decode_ms"))
+    first = _num(record.get("first_engine_token_s"))
     return RequestTiming(
         id=str(record.get("id") or ""),
         time=float(record.get("time") or 0.0),
@@ -739,7 +846,7 @@ def _request_timing(record: dict) -> RequestTiming:
         output_tokens=output,
         prompt_ms=prompt_ms,
         decode_ms=decode_ms,
-        first_token_s=float(first) if isinstance(first, (int, float)) else None,
+        first_token_s=first,
         prefill_tok_s=_rate(prompt_read, (prompt_ms or 0) / 1000 if prompt_ms else None),
         decode_tok_s=_rate(output, (decode_ms or 0) / 1000 if decode_ms else None),
         drafts_offered=_int(record.get("drafts_offered")),

@@ -81,7 +81,7 @@ from aiohttp import web
 
 from .config import DEFAULT_PAGE_TITLE, GatewayConfig
 from .dashboard import DASHBOARD_HTML, DISABLED_HTML, UNLOCK_HTML
-from .metrics import MetricsCollector, _asdict
+from .metrics import MetricsCollector, _asdict, public_live
 from .proxy import GatewayError, Proxy, error_response, new_session
 from .registry import Registry, public_label
 from .reload import DEBOUNCE_SECONDS, ConfigReloader
@@ -880,7 +880,23 @@ PUBLIC_SERIES_CAP = 120
 #: P1.7 follow-up: engine fields withheld from the public snapshot — the raw
 #: backend model id (the approved display label is published via the catalog
 #: instead) and the internal engine version.
-_PUBLIC_ENGINE_SKIP = frozenset(("model", "version"))
+_PUBLIC_ENGINE_FIELDS = ("max_context", "kv_resident", "expert_slots",
+                         "expert_cache_mib", "mtp_max", "lookup", "images", "gen")
+_PUBLIC_ENGINE_LABELS = {
+    "kv": ("int4", "int8", "fp16", "f16", "bf16", "q8_0", "q4_0", "auto"),
+    "spec": ("on", "off", "auto", "mtp", "lookup", "none"),
+    "drafting": ("on", "off", "auto", "mtp", "lookup", "none", "draft", "ngram"),
+    "cvec": ("on", "off", "none"),
+}
+
+
+def _public_engine(engine):
+    result = {key: engine.get(key) for key in _PUBLIC_ENGINE_FIELDS}
+    for key, allowed in _PUBLIC_ENGINE_LABELS.items():
+        value = engine.get(key)
+        numeric = key in ("spec", "cvec") and type(value) is int
+        result[key] = value if numeric or value in allowed else None
+    return result
 
 
 def _public_request_row(timing) -> dict | None:
@@ -891,6 +907,10 @@ def _public_request_row(timing) -> dict | None:
         return None
     row = _asdict(timing)
     row.pop("id", None)
+    if row["finish"] not in ("stop", "length", "max_tokens", "cancel",
+                             "cancelled", "disconnect", "error", "timeout",
+                             "tool_calls", "done", "eos", "aborted"):
+        row["finish"] = None
     return row
 
 
@@ -942,20 +962,33 @@ def _public_overview(registry: Registry, metrics: MetricsCollector,
         if m is None:
             entry["metrics_missing"] = True
         else:
+            # R2 (P0): every public group is an explicit allowlist with
+            # declared types over the shared sample. ``live`` carries only
+            # the approved fields with matching types (finite numbers, real
+            # strings, real ints — invalid or unexpected values are omitted,
+            # never passed through raw); ``engine``/``hardware``/``totals``/
+            # ``conversation_cache``/``series`` are normalized and typed at
+            # ingest (including the strictly validated PCIe bottleneck
+            # object), so no arbitrary dict, prompt, output, tool content,
+            # credential, address, version, request id or raw error can
+            # reach an anonymous client through any of them.
             entry.update({
                 "state": m.state,
                 "metrics_missing": m.metrics_missing,
                 "last_updated": m.last_updated,
                 "live_decode_tok_s": m.live_decode_tok_s,
                 "live_prefill_tok_s": m.live_prefill_tok_s,
-                "live": {k: v for k, v in m.live.items()
-                         if not k.startswith("_")},
+                "live": public_live(m.live),
                 "last_request": _public_request_row(m.last_request),
-                "engine": {k: v for k, v in m.engine.items()
-                           if k not in _PUBLIC_ENGINE_SKIP},
+                "engine": _public_engine(m.engine),
                 "hardware": dict(m.hardware),
                 "totals": dict(m.totals),
-                "conversation_cache": dict(m.conversation_cache),
+                "conversation_cache": {
+                    **m.conversation_cache,
+                    "last_event": (m.conversation_cache.get("last_event")
+                                   if m.conversation_cache.get("last_event") in
+                                   ("park", "restore", "evict", "hit", "miss", "restored from disk",
+                                    "parked", "restored", "evicted") else None)},
                 "restarts": m.restarts,
                 "series": {k: list(v)[-PUBLIC_SERIES_CAP:]
                            for k, v in m.series.items()},

@@ -57,6 +57,7 @@ const fs = require("fs");
 const vm = require("vm");
 
 const scenario = process.argv[2];
+const latency = Number(process.env.SG_LATENCY || 1200);
 const scriptText = fs.readFileSync(process.argv[3], "utf8");
 
 // ---- mini DOM (P1.5) ------------------------------------------------------
@@ -504,21 +505,30 @@ const planIndex = Object.create(null);
 
 function ok(body) { return { status: 200, body }; }
 function fail() { return { reject: true }; }
-function httpFail(status) { return { status, body: {} }; }
+function httpFail(status, headers) { return { status, body: {}, headers }; }
 function badJson() { return { status: 200, badJson: true }; }
+// R3: a slow response (resolves after ``delay`` virtual ms) and a hung
+// response (never settles on its own; rejected when the request's
+// AbortSignal aborts — exactly like a real fetch).
+function delayed(delay, body) { return Object.assign({ delay }, ok(body)); }
+function hung() { return { hang: true }; }
 
-function fetchStub(url) {
-  fetchCalls.push(url);
-  const steps = plan[url] || [{ status: 500, body: {} }];
-  const i = planIndex[url] || 0;
-  planIndex[url] = i + 1;
-  const step = steps[Math.min(i, steps.length - 1)];
-  if (step.reject) {
-    return Promise.reject(new Error("network failure"));
-  }
-  return Promise.resolve({
+function makeHeaders(headers) {
+  const map = Object.create(null);
+  for (const k in (headers || {})) { map[k.toLowerCase()] = String(headers[k]); }
+  return {
+    get: (n) => {
+      const key = String(n).toLowerCase();
+      return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+    },
+  };
+}
+
+function settleResponse(resolve, step) {
+  resolve({
     ok: step.status >= 200 && step.status < 300,
     status: step.status,
+    headers: makeHeaders(step.headers),
     json: async () => {
       if (step.badJson) { throw new SyntaxError("Unexpected token < in JSON"); }
       return step.body;
@@ -526,12 +536,97 @@ function fetchStub(url) {
   });
 }
 
+// R3: every AbortSignal the page passes to fetch, so a scenario can prove
+// page exit cancels the in-flight request (signal.aborted).
+const allSignals = [];
+
+function fetchStub(url, init) {
+  fetchCalls.push(url);
+  const signal = init && init.signal;
+  if (signal) { allSignals.push(signal); }
+  const steps = plan[url] || [{ status: 500, body: {} }];
+  const i = planIndex[url] || 0;
+  planIndex[url] = i + 1;
+  const step = steps[Math.min(i, steps.length - 1)];
+  if (step.reject) {
+    return Promise.reject(new Error("network failure"));
+  }
+  if (step.hang) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.addEventListener) {
+        signal.addEventListener("abort", () => reject(new Error("AbortError")));
+      }
+    });
+  }
+  if (step.delay) {
+    return new Promise((resolve) => {
+      setTimeoutStub(() => settleResponse(resolve, step), step.delay);
+    });
+  }
+  return new Promise((resolve) => settleResponse(resolve, step));
+}
+
 // ---- timers -------------------------------------------------------------
+// R3 (P1, 23 December 2026): the dashboard self-paces its poll loop with
+// setTimeout/clearTimeout (no setInterval, exactly one active cycle). The
+// harness replaces real time with a virtual clock: timers fire only when the
+// scenario advances the clock, so slow responses and hung requests are fully
+// deterministic. ``fireTick`` fires the ONE pending cycle timer; a cycle
+// already in flight (a slow response) is simply let to settle.
+const timers = new Map();          // id -> { fn, at } (virtual deadline)
+let timerSeq = 0;
+let virtualNow = 0;
 let intervalFn = null;
-function setIntervalStub(fn) { intervalFn = fn; return 1; }
-function fireTick() {
-  if (!intervalFn) { throw new Error("setInterval(tick, ...) never registered"); }
-  intervalFn();
+let intervalCalls = 0;
+
+function setTimeoutStub(fn, delay) {
+  const id = ++timerSeq;
+  timers.set(id, { fn, at: virtualNow + (delay || 0) });
+  return id;
+}
+function clearTimeoutStub(id) { timers.delete(id); }
+function setIntervalStub(fn) { intervalFn = fn; intervalCalls++; return 1; }
+
+// Fire every timer due at or before ``target`` in deadline order; a callback
+// may schedule more timers, which are evaluated against the same target.
+async function advanceTo(target) {
+  target = Math.max(target, virtualNow);
+  for (;;) {
+    let nextId = null;
+    for (const [id, t] of timers) {
+      if (t.at <= target
+          && (nextId === null || t.at < timers.get(nextId).at)) {
+        nextId = id;
+      }
+    }
+    if (nextId === null) { break; }
+    const t = timers.get(nextId);
+    timers.delete(nextId);
+    virtualNow = t.at;
+    t.fn();
+    await drain();               // let the callback's microtasks settle
+  }
+  virtualNow = target;
+  await drain();
+}
+
+async function advance(ms) { await advanceTo(virtualNow + ms); }
+
+async function fireTick() {
+  let earliest = null;
+  for (const [, t] of timers) {
+    if (earliest === null || t.at < earliest) { earliest = t.at; }
+  }
+  if (earliest !== null) { await advanceTo(earliest); }
+  await drain();
+}
+
+// R3: the pending timers' remaining delays (ms, ascending) — proves exactly
+// one scheduled cycle and the requested backoff, never a duplicate loop.
+function pendingTimers() {
+  const out = [];
+  for (const [, t] of timers) { out.push(t.at - virtualNow); }
+  return out.sort((a, b) => a - b);
 }
 
 // ---- payloads -----------------------------------------------------------
@@ -1084,6 +1179,10 @@ let reqOut = null;
 let navOut = null;
 let modalOut = null;
 let themeOut = null;
+let paceOut = null;         // R3: self-paced slow-cycle rendering
+let retryOut = null;        // R3: Retry-After backoff and recovery
+let hungOut = null;         // R3: hung-request bound and recovery
+let pageOut = null;         // R3: page-exit cleanup and bfcache resume
 
 (async function main() {
   let quotedName = null;
@@ -1209,32 +1308,133 @@ let themeOut = null;
       : scenario === "public-fail"
         ? [fail()]
         : [ok(PUB_OVERVIEW), httpFail(401)] };
+  } else if (scenario === "admin-self-paced" || scenario === "public-self-paced") {
+    // R3 (P1, 23 December 2026): the reviewer reproduction — five slow
+    // cycles, every response slower than the 1s cadence, each with a
+    // different decode rate. With the old fixed setInterval + seq guard the
+    // page dropped every slow response (five delayed cycles never
+    // rendered); the self-paced loop renders each one.
+    const rates = [11.5, 12.5, 13.5, 14.5, 15.5];
+    if (scenario === "admin-self-paced") {
+      plan = {
+        "/admin/config": rates.map(() => delayed(latency, CFG_OK)),
+        "/admin/servers": rates.map(() => delayed(latency, serversWith("alpha", MODELS))),
+        "/admin/metrics": rates.map((r) => {
+          const m = metricsWith("alpha");
+          m.servers[0].live_decode_tok_s = r;
+          return delayed(latency, m);
+        }),
+      };
+    } else {
+      plan = {
+        "/public/overview": rates.map((r) => {
+          const pub = JSON.parse(JSON.stringify(PUB_OVERVIEW));
+          // The real public overview publishes the safe name alongside the
+          // opaque label; the rate row matches on it (as in production).
+          pub.servers[0].name = "alpha";
+          pub.servers[0].decode_tok_s = r;
+          pub.servers[0].live_decode_tok_s = r;
+          return delayed(latency, pub);
+        }),
+      };
+    }
+  } else if (scenario === "admin-retry-after" || scenario === "public-retry-after") {
+    // R3: a 429 carrying Retry-After backs the loop off as long as the
+    // server asked, then the next cycle recovers.
+    if (scenario === "admin-retry-after") {
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha"));
+      plan["/admin/servers"] = [
+        ok(serversWith("alpha", MODELS)),
+        { status: 429, body: {}, headers: { "Retry-After": "2" } },
+        ok(serversWith("alpha", MODELS)),
+      ];
+    } else {
+      const recovered = JSON.parse(JSON.stringify(PUB_OVERVIEW));
+      recovered.servers[0].name = "alpha";
+      recovered.servers[0].decode_tok_s = 99.5;
+      recovered.servers[0].live_decode_tok_s = 99.5;
+      plan = {
+        "/public/overview": [
+          ok(PUB_OVERVIEW),
+          { status: 429, body: {}, headers: { "Retry-After": "3" } },
+          ok(recovered),
+        ],
+      };
+    }
+  } else if (scenario === "admin-hung") {
+    // R3: the first cycle's requests hang forever; the deadline bounds the
+    // cycle (classified "timed out"), the loop keeps running and recovers.
+    plan = {
+      "/admin/config": [hung(), ok(CFG_OK), ok(CFG_OK)],
+      "/admin/servers": [hung(), ok(serversWith("alpha", MODELS)),
+                        ok(serversWith("alpha", MODELS))],
+      "/admin/metrics": [hung(), ok(metricsWith("alpha")), ok(metricsWith("alpha"))],
+    };
+  } else if (scenario === "admin-page-exit") {
+    // R3: the first cycle hangs; page exit must clear every timer and
+    // cancel the in-flight request, and a bfcache restore resumes one loop.
+    plan = {
+      "/admin/config": [hung()],
+      "/admin/servers": [hung()],
+      "/admin/metrics": [hung()],
+    };
   } else {
     throw new Error("unknown scenario: " + scenario);
   }
+
+  // R3: the in-flight request cancellation (AbortController) the page uses.
+  class AbortSignalStub {
+    constructor() { this.aborted = false; this._listeners = []; }
+    addEventListener(type, fn) { if (type === "abort") { this._listeners.push(fn); } }
+    removeEventListener() {}
+    dispatchAbort() {
+      this.aborted = true;
+      this._listeners.forEach((fn) => fn({}));
+    }
+  }
+  class AbortControllerStub {
+    constructor() {
+      const signal = new AbortSignalStub();
+      this.signal = signal;
+      this.abort = () => signal.dispatchAbort();
+    }
+  }
+
+  // R3: window-level listeners (pagehide/pageshow cleanup on page exit).
+  const windowListeners = Object.create(null);
+  const windowStub = {
+    location: {
+      replace: (u) => redirects.push(u),
+      origin: "http://gw.example",
+      pathname: "/admin/dashboard",
+    },
+    // P1.5 nav persistence: per-tab sessionStorage, unless the scenario
+    // simulates an unavailable store.
+    ...(storageAvailable ? { sessionStorage: sessionStorageStub } : {}),
+    // P1.5 theme: the browser-local preference store and the OS colour
+    // scheme the "system" theme follows.
+    ...(storageAvailable ? { localStorage: localStorageStub } : {}),
+    matchMedia: (q) => ({
+      matches: SYSTEM_DARK && /dark/.test(String(q)),
+      addEventListener: function () {},
+      addListener: function () {},
+    }),
+    addEventListener: (type, fn) => {
+      (windowListeners[type] = windowListeners[type] || []).push(fn);
+    },
+    dispatchWindow: (type, event) => {
+      (windowListeners[type] || []).forEach((fn) => fn(event));
+    },
+  };
 
   const sandbox = {
     document: documentStub,
     fetch: fetchStub,
     setInterval: setIntervalStub,
-    window: {
-      location: {
-        replace: (u) => redirects.push(u),
-        origin: "http://gw.example",
-        pathname: "/admin/dashboard",
-      },
-      // P1.5 nav persistence: per-tab sessionStorage, unless the scenario
-      // simulates an unavailable store.
-      ...(storageAvailable ? { sessionStorage: sessionStorageStub } : {}),
-      // P1.5 theme: the browser-local preference store and the OS colour
-      // scheme the "system" theme follows.
-      ...(storageAvailable ? { localStorage: localStorageStub } : {}),
-      matchMedia: (q) => ({
-        matches: SYSTEM_DARK && /dark/.test(String(q)),
-        addEventListener: function () {},
-        addListener: function () {},
-      }),
-    },
+    setTimeout: setTimeoutStub,
+    clearTimeout: clearTimeoutStub,
+    AbortController: AbortControllerStub,
+    window: windowStub,
     navigator: { clipboard: { writeText: (t) => {
       clipboardWrites.push(t);
       return Promise.resolve();
@@ -1278,6 +1478,13 @@ let themeOut = null;
       documentStub.documentElement.getAttribute("data-theme");
     themeOut.storage_after_change =
       storageAvailable ? localStorageStub.dump() : null;
+    const key = "strata-gateway.theme";
+    themeOut.sync = ["dark","invalid","light","system","dark",null,"dark","clear"].map(value=>{
+      if (!value || value === "clear") localStorageStub.removeItem(key);
+      else localStorageStub.setItem(key,value);
+      windowStub.dispatchWindow("storage",{key:value==="clear"?null:key});
+      return [select.value,documentStub.documentElement.getAttribute("data-theme")];
+    });
   } else if (scenario === "admin-modal") {
     // P1.5 layout: the header button opens the native dialog; telemetry
     // updates patch the rows in place while it stays open; the backdrop and
@@ -1588,6 +1795,69 @@ let themeOut = null;
     if (signOut) { signOut.dispatch("click", { target: signOut }); }
     steps.after_signout = sessionStorageStub.dump();
     navOut = { steps: steps, console_errors: consoleErrors.slice() };
+  } else if (scenario === "admin-self-paced" || scenario === "public-self-paced") {
+    // R3: the page's own first tick is already in flight (slow). Let it
+    // settle, then fire four more slow cycles — every one must render.
+    const rates = [11.5, 12.5, 13.5, 14.5, 15.5];
+    await advance(latency); await drain();
+    const rendered =
+      [snapshot().metrics.indexOf(String(rates[0])) >= 0];
+    for (let i = 1; i < 5; i++) {
+      await fireTick();               // fires the ONE pending cycle timer
+      await advance(latency);         // the response arrives
+      await drain();
+      rendered.push(snapshot().metrics.indexOf(String(rates[i])) >= 0);
+    }
+    paceOut = {
+      rendered_each_cycle: rendered,
+      set_interval_calls: intervalCalls,      // self-paced: none registered
+      pending_timers: pendingTimers(),        // exactly one scheduled cycle
+      console_errors: consoleErrors.slice(),
+    };
+  } else if (scenario === "admin-retry-after" || scenario === "public-retry-after") {
+    // R3: cycle 1 rendered; cycle 2 gets a 429 with Retry-After — the loop
+    // must wait the requested backoff before the next cycle.
+    await drain();
+    await fireTick(); await drain();
+    retryOut = {
+      backoff_pending: pendingTimers(),       // [2000] / [3000] — as asked
+      meta: elements["meta"].textContent,
+    };
+    await advance(retryOut.backoff_pending[0] || 0); await drain();
+    retryOut.recovered_meta = elements["meta"].textContent;
+    if (scenario === "public-retry-after") {
+      retryOut.recovered_rates =
+        elements["rates-body"].innerHTML.indexOf("99.5") >= 0;
+    }
+    retryOut.console_errors = consoleErrors.slice();
+  } else if (scenario === "admin-hung") {
+    // R3: cycle 1 hangs; the deadline bounds it (classified "timed out"),
+    // the loop keeps running (one scheduled cycle) and then recovers.
+    await advance(10000); await drain();
+    hungOut = {
+      timed_out_meta: elements["meta"].textContent,
+      pending_timers: pendingTimers(),        // [1000] — loop never stalls
+      console_errors: consoleErrors.slice(),
+    };
+    await advance(1000); await drain();       // the next cycle recovers
+    hungOut.recovered_meta = elements["meta"].textContent;
+    hungOut.console_errors_after = consoleErrors.slice();
+  } else if (scenario === "admin-page-exit") {
+    // R3: cycle 1 hangs; page exit clears every timer and cancels the
+    // in-flight request; a bfcache restore resumes exactly one loop.
+    await drain();
+    const signals = allSignals.slice();
+    windowStub.dispatchWindow("pagehide", {});
+    await drain();
+    pageOut = {
+      pending_timers_after_hide: pendingTimers(),   // [] — every timer cleared
+      in_flight_aborted: signals.some((s) => s.aborted),
+      console_errors: consoleErrors.slice(),
+    };
+    windowStub.dispatchWindow("pageshow", { persisted: true });
+    await drain();
+    pageOut.resumed_pending = pendingTimers();      // [1000] — one loop resumes
+    pageOut.console_errors_after_resume = consoleErrors.slice();
   }
 
   const out = snapshot();
@@ -1602,6 +1872,14 @@ let themeOut = null;
   if (navOut !== null) { out.nav = navOut; }
   if (modalOut !== null) { out.modal = modalOut; }
   if (themeOut !== null) { out.theme_out = themeOut; }
+  if (paceOut !== null) { out.pace = paceOut; }
+  if (retryOut !== null) { out.retry = retryOut; }
+  if (hungOut !== null) { out.hung = hungOut; }
+  if (pageOut !== null) { out.page = pageOut; }
+  // R3: the self-paced loop registers NO setInterval and always leaves
+  // exactly one scheduled cycle (no duplicate loops).
+  out.set_interval_calls = intervalCalls;
+  out.pending_timers = pendingTimers();
   process.stdout.write(JSON.stringify(out));
 })().catch((err) => {
   console.error(String(err && err.stack || err));

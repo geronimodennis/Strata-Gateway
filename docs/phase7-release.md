@@ -1,5 +1,13 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.4 release candidate — 23 December 2026
+
+See [R1–R8](review/REVIEW-TRACKER.md#independent-code-review--22-december-2026)
+for local validation. Check existing aliases against the reserved formats in
+[installation](installation.md) before deployment. The gateway wheel now bundles
+the dashboard SVG. Cross-platform CI and the native
+P0.5 atomic-admission dependency remain outstanding.
+
 ## 0.2.3 — 22 December 2026
 
 Published [v0.2.3](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.3)
