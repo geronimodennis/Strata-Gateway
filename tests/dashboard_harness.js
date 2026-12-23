@@ -53,7 +53,8 @@
 //                      save reverts and says so privately
 //   admin-settings-restore the saved open state restores on the first tick
 //   public-settings      public visitor opens the same dialog: theme control
-//                      present, admin section stays hidden, never persists
+//                      present, admin section not server-rendered (absent),
+//                      never persists
 //   public-disabled-modal owner disables monitoring while the public modal
 //                      is open: close, clear, remove controls, say so
 //
@@ -69,6 +70,13 @@ const vm = require("vm");
 const scenario = process.argv[2];
 const latency = Number(process.env.SG_LATENCY || 1200);
 const scriptText = fs.readFileSync(process.argv[3], "utf8");
+
+// Security review (23 December 2026): the rendered script carries the
+// server-side mode flag. The owner-only "Allow public monitoring" section
+// is server-rendered ONLY on the authenticated dashboard, so the harness
+// pre-builds it only when the script is NOT in public mode — the public
+// page's dialog carries the theme control alone, exactly like production.
+const PUBLIC_MODE = /var\s+PUBLIC_MODE\s*=\s*true\b/.test(scriptText);
 
 // ---- mini DOM (P1.5) ------------------------------------------------------
 // The dashboard now patches mounted nodes in place, so the harness needs a
@@ -453,26 +461,31 @@ const SEG_LABELS = { system: "System", light: "Light", dark: "Dark" };
 });
 elements["theme-segmented"] = themeGroup;
 
-// Owner directive (23 December 2026): the admin-only "Allow public
-// monitoring" section inside the Gateway Settings dialog starts hidden
-// exactly like the rendered markup — renderGatewayToggle reveals it in
-// admin mode; public mode never touches it, so it stays hidden.
-const gwSection = new Element("section");
-gwSection.setAttribute("id", "gateway-settings");
-gwSection.setAttribute("class", "settings-group");
-gwSection.hidden = true;
-const gwLabel = new Element("label");
-gwLabel.setAttribute("class", "toggle-row");
-const gwBox = new Element("input");
-gwBox.setAttribute("type", "checkbox");
-gwBox.setAttribute("id", "allow-public-monitoring");
-gwLabel.appendChild(gwBox);
-const gwSpan = new Element("span");
-gwSpan.appendChild(new TextNode("Allow public monitoring"));
-gwLabel.appendChild(gwSpan);
-gwSection.appendChild(gwLabel);
-elements["gateway-settings"] = gwSection;
-elements["allow-public-monitoring"] = gwBox;
+// Owner directive (23 December 2026) + security review (23 December 2026):
+// the admin-only "Allow public monitoring" section inside the Gateway
+// Settings dialog is server-rendered ONLY on the authenticated dashboard.
+// In admin mode it starts hidden exactly like the rendered markup —
+// renderGatewayToggle reveals it. In public mode the section is NOT
+// rendered at all (the public dialog carries the theme control alone), so
+// the harness pre-builds it only when the script is not in public mode.
+if (!PUBLIC_MODE) {
+  const gwSection = new Element("section");
+  gwSection.setAttribute("id", "gateway-settings");
+  gwSection.setAttribute("class", "settings-group");
+  gwSection.hidden = true;
+  const gwLabel = new Element("label");
+  gwLabel.setAttribute("class", "toggle-row");
+  const gwBox = new Element("input");
+  gwBox.setAttribute("type", "checkbox");
+  gwBox.setAttribute("id", "allow-public-monitoring");
+  gwLabel.appendChild(gwBox);
+  const gwSpan = new Element("span");
+  gwSpan.appendChild(new TextNode("Allow public monitoring"));
+  gwLabel.appendChild(gwSpan);
+  gwSection.appendChild(gwLabel);
+  elements["gateway-settings"] = gwSection;
+  elements["allow-public-monitoring"] = gwBox;
+}
 
 // P1.5 nav persistence: one in-memory sessionStorage per harness process —
 // each process mirrors one browser tab, so every run has an independent
@@ -1671,19 +1684,24 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
       console_errors: consoleErrors.slice(),
     };
   } else if (scenario === "public-settings") {
-    // Owner directive (23 December 2026): the public visitor opens the same
-    // Gateway Settings dialog — the theme control is present, the admin
-    // section stays hidden (never exposed), closing works like any mode and
-    // the public page never writes the tab's navigation state.
+    // Owner directive (23 December 2026) + security review (23 December
+    // 2026): the public visitor opens the same Gateway Settings dialog —
+    // the theme control is present, the owner-only admin section is NOT
+    // server-rendered in public mode at all (never exposed, not even
+    // hidden), closing works like any mode and the public page never
+    // writes the tab's navigation state. Read the raw element map so the
+    // on-demand getElementById fallback cannot mask the absence.
     const btn = elements["gateway-settings-btn"];
     const modal = elements["settings-modal"];
     const closeBtn = elements["settings-close"];
     btn.dispatch("click", { target: btn });
     await drain();
+    const gwEl = elements["gateway-settings"];
     pubSettings = {
       open: !!modal.open,
       body_locked: documentStub.body.classList.contains("modal-open"),
-      section_hidden: !!el("gateway-settings").hidden,
+      section_present: !!gwEl,
+      section_hidden: gwEl ? !!gwEl.hidden : true,
       theme_present: !!elements["theme-segmented"],
       console_errors: consoleErrors.slice(),
     };

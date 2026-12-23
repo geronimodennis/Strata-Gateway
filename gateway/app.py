@@ -80,7 +80,8 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from .config import DEFAULT_PAGE_TITLE, GatewayConfig
-from .dashboard import DASHBOARD_HTML, DISABLED_HTML, UNLOCK_HTML
+from .dashboard import (DASHBOARD_HTML, DISABLED_HTML, UNLOCK_HTML,
+                        GATEWAY_SETTINGS_SECTION)
 from .metrics import MetricsCollector, _asdict, public_live
 from .proxy import GatewayError, Proxy, error_response, new_session
 from .registry import Registry, public_label
@@ -249,17 +250,23 @@ def _bearer_state(request: web.Request, api_key: str) -> str:
     """Classify the Authorization credential (DESIGN access contract).
 
     Two credential channels, exactly as the native worker accepts them
-    (P1.18 SDK parity — the Anthropic SDK sends ``x-api-key``):
-    ``Authorization: Bearer <api_key>`` or ``x-api-key: <api_key>``. The
-    Authorization header wins when present (as natively); ``x-api-key`` is
-    read only when no Authorization header is sent.
+    (P1.18 SDK parity — the Anthropic SDK sends ``x-api-key``; native
+    ``terminal/serve/server.py::_authorized``): ``Authorization: Bearer
+    <api_key>`` or ``x-api-key: <api_key>``. The bearer token is the
+    credential when the Authorization header carries the Bearer scheme (as
+    natively); otherwise — no Authorization header, or a non-Bearer scheme —
+    the ``x-api-key`` header is the credential, which is exactly the native
+    fallback. A request carrying both a Bearer Authorization and an
+    ``x-api-key`` is judged on the bearer token alone, so a wrong bearer is
+    never rescued by a valid ``x-api-key``.
 
-    - ``"valid"``   — one of the two matching the live owner key.
+    - ``"valid"``   — the selected channel's token matches the live owner
+      key (constant-time comparison).
     - ``"invalid"`` — an explicit credential that cannot be used: a wrong
-      key or an unsupported scheme. Invalid explicit authorization must
-      answer 401 and never silently downgrade to anonymous or session
-      access.
-    - ``"missing"`` — no credential header at all.
+      bearer token, or a non-Bearer Authorization with no matching
+      ``x-api-key``. Invalid explicit authorization must answer 401 and
+      never silently downgrade to anonymous or session access.
+    - ``"missing"`` — no Authorization and no ``x-api-key`` header at all.
     """
     header = request.headers.get("Authorization")
     if header is not None and header.lower().startswith("bearer "):
@@ -279,6 +286,44 @@ def _no_store(response):
     if isinstance(response, web.Response):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
+
+
+def _security_headers(headers) -> None:
+    """Standard hardening headers on every response (security review,
+    23 December 2026). ``setdefault`` never overwrites an explicit handler
+    value.
+
+    - ``X-Content-Type-Options: nosniff`` — the browser must trust the
+      declared Content-Type and never sniff a different one.
+    - ``X-Frame-Options: DENY`` — the admin surface stays out of frames
+      (clickjacking); the dashboard is a standalone page and is never
+      framed legitimately. (The session cookie's ``SameSite=Lax`` already
+      keeps a cross-site frame anonymous; DENY removes the surface entirely.)
+    - ``Referrer-Policy: no-referrer`` — no external resource is loaded, so
+      the gateway URL never leaks as a referrer.
+    """
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Referrer-Policy", "no-referrer")
+
+
+def _security_headers_middleware():
+    """Apply :func:`_security_headers` to every response of a listener —
+    including the responses raised as ``HTTPException`` redirects (unlock and
+    logout), which the handler-wrapping middlewares propagate. Outermost in
+    every middleware list so it sees the final response of every route."""
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            _security_headers(exc.headers)
+            raise
+        _security_headers(response.headers)
+        return response
+
+    return middleware
 
 
 def _origin_matches_host(request: web.Request) -> bool:
@@ -360,9 +405,16 @@ def _dashboard_html(single_port: bool,
     visitors — no second implementation: the status bubble carries the
     public-monitoring indicator instead of the configuration bubble, the
     action group carries Sign in instead of Sign out, and the emitted
-    script switches to the public polling branch (``PUBLIC_MODE``). The
-    title is substituted last so a configured title containing another
-    placeholder is never rescanned.
+    script switches to the public polling branch (``PUBLIC_MODE``).
+
+    Security review (23 December 2026): the owner-only "Allow public
+    monitoring" section is server-rendered ONLY here for the authenticated
+    dashboard — the public page's Gateway Settings dialog carries the Color
+    theme control alone, so the admin control is never shipped to anonymous
+    visitors (not even hidden). Authorization itself is enforced server-side
+    on every admin route regardless of this markup. The title is substituted
+    last so a configured title containing another placeholder is never
+    rescanned.
     """
     return (DASHBOARD_HTML
             .replace("{{TITLE_SUFFIX}}",
@@ -370,6 +422,8 @@ def _dashboard_html(single_port: bool,
             .replace("{{STATUS_BUBBLE}}", _status_bubble_html(public_mode))
             .replace("{{SESSION}}", _session_html(single_port, public_mode))
             .replace("{{PUBLIC_MODE}}", "true" if public_mode else "false")
+            .replace("{{GATEWAY_SETTINGS_SECTION}}",
+                     GATEWAY_SETTINGS_SECTION if not public_mode else "")
             .replace("{{PAGE_TITLE}}", _html_escape(page_title)))
 
 
@@ -844,7 +898,8 @@ def build_private_app(config: GatewayConfig, registry: Registry,
     the public listener's monitoring surface and serves /admin/state."""
     proxy = proxy if proxy is not None else Proxy(config, registry, session)
     state = state if state is not None else RuntimeState()
-    app = web.Application(middlewares=[_owner_auth_middleware()],
+    app = web.Application(middlewares=[_security_headers_middleware(),
+                                       _owner_auth_middleware()],
                           client_max_size=0)  # the proxy enforces its own bound
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[SESSIONS_KEY] = SessionStore()
@@ -1086,7 +1141,8 @@ def build_public_app(config: GatewayConfig, registry: Registry,
             content_type="text/html",
             headers={"Cache-Control": "no-store"})
 
-    app = web.Application(middlewares=[_public_middleware()],
+    app = web.Application(middlewares=[_security_headers_middleware(),
+                                       _public_middleware()],
                           client_max_size=PUBLIC_MAX_BODY_BYTES)
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[RATE_LIMITER_KEY] = PublicRateLimiter()
@@ -1266,7 +1322,8 @@ def build_single_port_app(config: GatewayConfig, registry: Registry,
     inference authentication stay independent of the toggle."""
     proxy = proxy if proxy is not None else Proxy(config, registry, session)
     state = state if state is not None else RuntimeState()
-    app = web.Application(middlewares=[_single_port_middleware()],
+    app = web.Application(middlewares=[_security_headers_middleware(),
+                                       _single_port_middleware()],
                           client_max_size=0)  # the proxy enforces its own bound
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[SESSIONS_KEY] = SessionStore()

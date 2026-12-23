@@ -1435,3 +1435,78 @@ async def test_anonymous_public_routes_never_touch_outbound(make_config):
                     assert resp.status == 200
     finally:
         await h.close()
+
+
+# ---------------------------------------------------------------------------
+# Security review (23 December 2026): standard hardening headers on every
+# response of every listener, including the raised redirect responses.
+# ---------------------------------------------------------------------------
+
+_SEC_HEADERS = {"X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer"}
+
+
+def _assert_sec_headers(headers):
+    for name, value in _SEC_HEADERS.items():
+        assert headers.get(name) == value, f"{name}: {headers.get(name)!r}"
+
+
+async def test_security_headers_dual_mode_listeners(make_config):
+    """The legacy dual listeners carry the hardening headers on their open,
+    admin, public and raised-redirect responses — the middleware is
+    outermost, so no route skips them."""
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with aiohttp.ClientSession() as s:
+            # Private listener: open route and authenticated admin route.
+            async with s.get(h.priv_origin + "/health") as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+            async with s.get(h.priv_origin + "/admin/servers",
+                             headers=AUTH) as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+            # The raised unlock redirect carries them too (HTTPException path).
+            async with browser_session() as b:
+                async with b.post(h.priv_origin + "/admin/unlock",
+                                  data={"api_key": "test-owner-key"},
+                                  allow_redirects=False) as r:
+                    assert r.status == 302
+                    _assert_sec_headers(r.headers)
+            # Public listener: open route and the monitoring snapshot.
+            async with s.get(h.pub_origin + "/health") as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+            async with s.get(h.pub_origin + "/public/overview") as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+    finally:
+        await h.close()
+
+
+async def test_security_headers_single_port_listener(make_config):
+    """The single-port listener carries the same headers on its adaptive
+    dashboard, open routes, admin routes and the raised unlock redirect."""
+    h = await single_harness(make_config,
+                             [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.priv_origin + "/health") as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+            async with s.get(h.priv_origin + "/dashboard") as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+            async with s.get(h.priv_origin + "/admin/servers",
+                             headers=AUTH) as r:
+                assert r.status == 200
+                _assert_sec_headers(r.headers)
+            async with browser_session() as b:
+                async with b.post(h.priv_origin + "/admin/unlock",
+                                  data={"api_key": "test-owner-key"},
+                                  allow_redirects=False) as r:
+                    assert r.status == 302
+                    _assert_sec_headers(r.headers)
+    finally:
+        await h.close()

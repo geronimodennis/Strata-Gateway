@@ -222,6 +222,25 @@ header. Sessions expire after 12 hours.</footer>
 </html>
 """
 
+#: The owner-only "Allow public monitoring" section inside the Gateway
+#: Settings dialog (security review, 23 December 2026). Server-rendered
+#: ONLY on the authenticated dashboard: anonymous visitors never receive
+#: the admin control at all — not even hidden — so the public page's
+#: dialog carries the Color theme segmented control alone.
+#: :func:`gateway.app._dashboard_html` substitutes this into
+#: DASHBOARD_HTML's ``{{GATEWAY_SETTINGS_SECTION}}`` placeholder for the
+#: private dashboard and the empty string for the public one. The section
+#: starts hidden; ``renderGatewayToggle`` reveals it in admin mode only.
+GATEWAY_SETTINGS_SECTION = """        <section id="gateway-settings" class="settings-group"
+                 aria-label="Gateway settings" hidden>
+          <label class="toggle-row">
+            <input type="checkbox" id="allow-public-monitoring">
+            <span>Allow public monitoring</span>
+          </label>
+          <div class="muted toggle-desc">Allow anyone to view read-only performance metrics, worker availability and approved model and worker names. Applies gateway-wide to every visitor and survives restarts.</div>
+          <div class="msg" id="gateway-msg" hidden></div>
+        </section>"""
+
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -762,15 +781,7 @@ DASHBOARD_HTML = """<!doctype html>
                     aria-pressed="false">Dark</button>
           </div>
         </div>
-        <section id="gateway-settings" class="settings-group"
-                 aria-label="Gateway settings" hidden>
-          <label class="toggle-row">
-            <input type="checkbox" id="allow-public-monitoring">
-            <span>Allow public monitoring</span>
-          </label>
-          <div class="muted toggle-desc">Allow anyone to view read-only performance metrics, worker availability and approved model and worker names. Applies gateway-wide to every visitor and survives restarts.</div>
-          <div class="msg" id="gateway-msg" hidden></div>
-        </section>
+{{GATEWAY_SETTINGS_SECTION}}
       </div>
     </div>
   </dialog>
@@ -1143,7 +1154,7 @@ DASHBOARD_HTML = """<!doctype html>
   var lastTelemetryAt = null;   // last successful /admin/metrics retrieval
   var activeTab = "monitor";    // detail tab; Monitor is the default (L03)
   var requestsAll = false;      // retained-request checkbox (M09 shared flag)
-  var settingsDraft = {};       // unsaved settings edits per worker (M06)
+  var settingsDraft = Object.create(null);  // unsaved settings edits per worker (M06)
   var tickSeq = 0;              // newest poll sequence (out-of-order guard)
   // R3 (P1, 23 December 2026): self-paced polling. The old fixed
   // setInterval combined with the seq guard dropped EVERY response slower

@@ -643,6 +643,34 @@ Owner-directed layout revision: move the Color theme control and the gateway set
 - [x] **Allow public monitoring.** It is a checkbox labelled "Allow public monitoring", with the exact description directly below the label: "Allow anyone to view read-only performance metrics, worker availability and approved model and worker names. Applies gateway-wide to every visitor and survives restarts." Owner-only visibility, enable-persists-first, immediate-disable, sign-out independence and `gateway.json` immutability (`gateway.state.json` only) are preserved.
 - [x] **Modal behavior and coverage.** The dialog matches the Fleet rates native `<dialog>` pattern: Esc/X/backdrop close, focus restoration, body scroll lock, settings-state persistence and no extra polls. Dashboard regression coverage includes markup, segmented theme selection, checkbox POST/revert flow, modal persistence and public-mode hiding. Dev MF verified the harness and strict suite: **501 passed, 0 failed**, including four new tests; documentation was updated in `docs/installation.md`.
 
+### Security review - Gateway Settings and public/admin surfaces (23 December 2026)
+
+The targeted review was expanded to every route, listener middleware, state
+persistence path, public allowlist, response sanitization, XSS sink, credential
+channel and CSRF/Origin check. A 17-probe in-process harness covered single-port,
+legacy-private and legacy-public listeners. **No high- or critical-severity
+vulnerability was found.**
+
+- [x] The owner-only monitoring control is now server-rendered only for the
+  authenticated dashboard. Public HTML contains the theme control but not the
+  monitoring checkbox, label or description. This is defense in depth; the
+  `/admin/state` endpoint and every admin route remain server-authorized.
+- [x] DOM tampering, removing `hidden`, or changing `PUBLIC_MODE` cannot grant
+  access: anonymous admin requests still receive `401`, and the legacy public
+  listener has no admin-state route.
+- [x] Added `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+  `Referrer-Policy: no-referrer` to all listeners, including raised redirects.
+- [x] Replaced the worker draft map with `Object.create(null)` to remove the
+  latent prototype-key collision risk.
+- [x] Corrected the `_bearer_state` documentation to match verified native
+  fallback behavior; no credential-code change was required.
+
+Strict full suite: **503 passed, 0 failed** with
+`-W error::DeprecationWarning`. Remaining owner/deployment decisions are the
+intentional plain-HTTP owner-credential policy, the legacy dual-mode credential
+precedence difference, optional CSP, iframe compatibility with `DENY`, and
+owner-key minimum-strength policy.
+
 ### Independent review - 20 December 2026
 
 Release remains blocked. Full suite reported 323 passed in 71.19 s with deprecation warnings promoted to errors. Live read-only checks found three workers. Anonymous admin metrics returned 401. Chrome public monitoring refreshed without observed console errors and the fleet table stopped growing on wide screens. Signed-in browser acceptance remains pending.

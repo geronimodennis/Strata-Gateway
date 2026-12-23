@@ -1423,7 +1423,8 @@ def test_public_monitoring_checkbox_posts_state(tmp_path):
 @requires_node
 def test_public_settings_dialog_hides_admin_section(tmp_path):
     """Public mode: the anonymous visitor opens the same dialog — the theme
-    control is present, the admin section stays hidden (never exposed) and
+    control is present, the owner-only admin section is NOT server-rendered
+    at all (absent, never exposed — security review 23 December 2026) and
     the public page never writes the tab's navigation state."""
     from gateway.app import _dashboard_html
     out = _run_harness("public-settings",
@@ -1432,12 +1433,13 @@ def test_public_settings_dialog_hides_admin_section(tmp_path):
     p = out["pub_settings"]
     assert p["open"] is True
     assert p["body_locked"] is True
-    assert p["section_hidden"] is True            # admin setting never exposed
-    assert p["theme_present"] is True             # theme control stays available
+    assert p["section_present"] is False           # admin control not rendered
+    assert p["section_hidden"] is True             # ...so never exposed
+    assert p["theme_present"] is True              # theme control stays available
     assert p["closed"] is True
     assert p["body_unlocked"] is True
     assert p["focus_restored"] is True
-    assert p["nav_storage"] == {}                 # public mode never persists
+    assert p["nav_storage"] == {}                  # public mode never persists
     assert p["console_errors"] == []
 
 
@@ -1462,20 +1464,31 @@ def test_dashboard_brand_and_home_link():
         assert 'height: 1cap' in html
         assert 'clip-path: inset(50%)' not in html
         assert 'width: min(92vw, 760px)' in html and 'table-layout: fixed' in html
-        # The Gateway Settings dialog carries both controls: the segmented
-        # theme toggle and the "Allow public monitoring" checkbox with its
-        # description directly below the label (verbatim).
+        # The Gateway Settings dialog always carries the Color theme
+        # segmented control (a browser-local preference, every mode).
         dialog = html.split('<dialog id="settings-modal"')[1].split('</dialog>')[0]
         for part in ('id="theme-segmented"', 'role="radiogroup"',
                      'data-theme-pref="system"', 'data-theme-pref="light"',
-                     'data-theme-pref="dark"', 'id="allow-public-monitoring"',
-                     'id="gateway-settings"', 'id="gateway-msg"',
+                     'data-theme-pref="dark"',
                      'aria-labelledby="theme-group-label"'):
             assert part in dialog, part
-        assert ('Allow anyone to view read-only performance metrics, worker '
-                'availability and approved model and worker names. Applies '
-                'gateway-wide to every visitor and survives restarts.'
-                in dialog)
+        # Security review (23 December 2026): the owner-only "Allow public
+        # monitoring" section with its verbatim description is server-
+        # rendered ONLY on the authenticated dashboard — the public page's
+        # dialog never ships the admin control, not even hidden.
+        admin_parts = ('id="allow-public-monitoring"', 'id="gateway-settings"',
+                       'id="gateway-msg"')
+        if public:
+            for part in admin_parts:
+                assert part not in dialog, part
+            assert 'Allow anyone to view read-only' not in dialog
+        else:
+            for part in admin_parts:
+                assert part in dialog, part
+            assert ('Allow anyone to view read-only performance metrics, worker '
+                    'availability and approved model and worker names. Applies '
+                    'gateway-wide to every visitor and survives restarts.'
+                    in dialog)
     for error in ("", "Invalid key"):
         home = _unlock_html(error).split('<a href="/" title="Home" aria-label="Home">')[1].split('</a>')[0]
         assert '<svg viewBox="0 0 24 24"' in home and '<path' in home
