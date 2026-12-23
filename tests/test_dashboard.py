@@ -1352,8 +1352,12 @@ def test_dashboard_brand_and_home_link():
         html = _dashboard_html(True, public_mode=public)
         header = html.split('<header class="topbar">')[1].split("</header>")[0]
         positions = [header.index(part) for part in (
-            '<svg', 'bubble', 'id="fleet-rates-btn"', 'id="theme-select"', 'topbar-actions')]
+            '<svg', '<h1>Strata Gateway</h1>', 'bubble', 'id="fleet-rates-btn"',
+            'id="theme-select"', 'topbar-actions')]
         assert positions == sorted(positions)
+        assert 'viewBox="88 194 336 126"' in header
+        assert 'height: 1cap' in html
+        assert 'clip-path: inset(50%)' not in html
         assert 'width: min(92vw, 760px)' in html and 'table-layout: fixed' in html
     for error in ("", "Invalid key"):
         assert '<a href="/" title="Home" aria-label="Home"><svg' in _unlock_html(error)

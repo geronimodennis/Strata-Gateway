@@ -106,6 +106,9 @@ _logo = Path(__file__).with_name("strata-gateway-logo.svg")
 if not _logo.exists():  # source checkout
     _logo = _logo.parent.parent / "assets" / _logo.name
 _LOGO = _logo.read_text(encoding="utf-8")
+# Fit the visible layers and arch to the heading's cap height. Keep the
+# square artwork and its padding on the unlock page's Home link.
+_HEADER_LOGO = _LOGO.replace('viewBox="0 0 512 512"', 'viewBox="88 194 336 126"')
 _THEME_JS = """
   function wireTheme(select) {
     var key = "strata-gateway.theme", current = "system", localOnly = false;
@@ -268,9 +271,11 @@ DASHBOARD_HTML = """<!doctype html>
   .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 0.8rem;
             align-items: center; overflow-wrap: anywhere;
             border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
-  .topbar h1 { position: absolute; width: 1px; height: 1px; margin: 0;
-               overflow: hidden; clip-path: inset(50%); }
-  .brand svg { display: block; width: 42px; height: 42px; }
+  .brand { display: flex; align-items: center; gap: 0.45em; min-width: 0;
+           max-width: 100%; font-size: 1.375rem; font-weight: 700; }
+  .brand h1 { margin: 0; font: inherit; line-height: 1.25; min-width: 0; }
+  .brand svg { display: block; flex: none; width: auto; aspect-ratio: 336 / 126;
+               height: 0.73em; height: 1cap; }
   .topbar-actions { display: flex; align-items: center; gap: 0.4rem;
                     margin-left: auto; }
 
@@ -659,8 +664,10 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
 <main>
   <header class="topbar">
-    <span class="brand" aria-hidden="true">""" + _LOGO + """</span>
-    <h1>{{PAGE_TITLE}}</h1>
+    <div class="brand">
+      <span aria-hidden="true">""" + _HEADER_LOGO + """</span>
+      <h1>{{PAGE_TITLE}}</h1>
+    </div>
     {{STATUS_BUBBLE}}
     <button type="button" id="fleet-rates-btn" class="tab">Fleet rates</button>
     <select id="theme-select" class="theme-select" aria-label="Color theme"

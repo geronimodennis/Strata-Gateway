@@ -38,6 +38,12 @@ before its status moves; only verified checks close.
 
 ### Independent verification — 23 December 2026
 
+**Post-tag header correction (R7).** The owner requested a visible configured
+title after the SVG. The dashboards now group both together and size the logo
+artwork to the capital letters. Chrome measured 41 × 15.4 px of artwork and
+a 9.9 px gap before “Dengero Lab” on both pages at 1300 and 375 px, without
+horizontal page overflow. All 66 dashboard tests passed. This follows v0.2.4.
+
 The Strata-ally session stopped when the model became unavailable. The local
 review resumed from 472 passing tests. It uncovered a remaining alias takeover
 on removal, an unnecessary secret write in config loading, an unbounded public
