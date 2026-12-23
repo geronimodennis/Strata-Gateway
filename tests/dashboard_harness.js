@@ -42,8 +42,18 @@
 //   public-fail        public page shows "reconnecting..." and keeps polling
 //   admin-modal        fleet rates modal: open, live update while open,
 //                      backdrop/X close, focus restoration, scroll lock
-//   admin-theme-change theme control: saved preference mirrored, change
-//                      persists under strata-gateway.theme and applies live
+//   admin-theme-change theme segmented control ([System][Light][Dark] in the
+//                      Gateway Settings dialog): saved preference reflected
+//                      as the pressed segment; picking one persists under
+//                      strata-gateway.theme and applies it live
+//   admin-settings-modal gateway settings dialog: open, backdrop/X close,
+//                      focus restoration, scroll lock, persisted open state
+//   admin-settings-toggle "Allow public monitoring" checkbox: mirrors the
+//                      polled server value; POSTs /admin/state; a failed
+//                      save reverts and says so privately
+//   admin-settings-restore the saved open state restores on the first tick
+//   public-settings      public visitor opens the same dialog: theme control
+//                      present, admin section stays hidden, never persists
 //   public-disabled-modal owner disables monitoring while the public modal
 //                      is open: close, clear, remove controls, say so
 //
@@ -421,6 +431,48 @@ signOutLink.setAttribute("class", "btn btn-signout");
 signOutLink.appendChild(new TextNode("Sign out"));
 sessionBar.appendChild(signOutLink);
 elements["session"] = sessionBar;
+
+// Owner directive (23 December 2026): mirror the Gateway Settings dialog's
+// segmented theme control — the three segment buttons the page's theme
+// adapter reflects (aria-pressed + active class) and picks from via a
+// delegated click. Pre-built like the static markup so every scenario
+// carries the real control.
+const themeGroup = new Element("div");
+themeGroup.setAttribute("id", "theme-segmented");
+themeGroup.setAttribute("class", "theme-segmented");
+themeGroup.setAttribute("role", "radiogroup");
+const SEG_LABELS = { system: "System", light: "Light", dark: "Dark" };
+["system", "light", "dark"].forEach(function (pref) {
+  const seg = new Element("button");
+  seg.setAttribute("type", "button");
+  seg.setAttribute("class", "seg");
+  seg.setAttribute("data-theme-pref", pref);
+  seg.setAttribute("aria-pressed", "false");
+  seg.appendChild(new TextNode(SEG_LABELS[pref]));
+  themeGroup.appendChild(seg);
+});
+elements["theme-segmented"] = themeGroup;
+
+// Owner directive (23 December 2026): the admin-only "Allow public
+// monitoring" section inside the Gateway Settings dialog starts hidden
+// exactly like the rendered markup — renderGatewayToggle reveals it in
+// admin mode; public mode never touches it, so it stays hidden.
+const gwSection = new Element("section");
+gwSection.setAttribute("id", "gateway-settings");
+gwSection.setAttribute("class", "settings-group");
+gwSection.hidden = true;
+const gwLabel = new Element("label");
+gwLabel.setAttribute("class", "toggle-row");
+const gwBox = new Element("input");
+gwBox.setAttribute("type", "checkbox");
+gwBox.setAttribute("id", "allow-public-monitoring");
+gwLabel.appendChild(gwBox);
+const gwSpan = new Element("span");
+gwSpan.appendChild(new TextNode("Allow public monitoring"));
+gwLabel.appendChild(gwSpan);
+gwSection.appendChild(gwLabel);
+elements["gateway-settings"] = gwSection;
+elements["allow-public-monitoring"] = gwBox;
 
 // P1.5 nav persistence: one in-memory sessionStorage per harness process —
 // each process mirrors one browser tab, so every run has an independent
@@ -1179,6 +1231,9 @@ let reqOut = null;
 let navOut = null;
 let modalOut = null;
 let themeOut = null;
+let settingsOut = null;     // owner directive: the Gateway Settings dialog
+let toggleOut = null;       // owner directive: the monitoring checkbox save
+let pubSettings = null;     // owner directive: public-mode settings dialog
 let paceOut = null;         // R3: self-paced slow-cycle rendering
 let retryOut = null;        // R3: Retry-After backoff and recovery
 let hungOut = null;         // R3: hung-request bound and recovery
@@ -1298,9 +1353,26 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
       plan = adminPlan(CFG_OK, { servers: both, active_streams: 0 },
         { servers: bothMetrics });
     }
-  } else if (scenario === "admin-modal") {
+  } else if (scenario === "admin-modal" || scenario === "admin-settings-modal"
+              || scenario === "admin-settings-restore") {
     plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
       metricsWith("alpha"));
+  } else if (scenario === "admin-settings-toggle") {
+    // Owner directive (23 December 2026): the "Allow public monitoring"
+    // checkbox inside the Gateway Settings dialog. The fleet payload carries
+    // the server-reported value (as the real /admin/servers does); the POST
+    // responses cover a successful disable, a failed enable (revert) and the
+    // successful retry.
+    const srv = serversWith("alpha", MODELS);
+    srv.allow_public_monitoring = true;
+    plan = adminPlan(CFG_OK, srv, metricsWith("alpha"));
+    plan["/admin/state"] = [
+      ok({ allow_public_monitoring: false, saved: true }),
+      { status: 500, body: { error: { code: "internal", message: "disk full" } } },
+      ok({ allow_public_monitoring: true, saved: true }),
+    ];
+  } else if (scenario === "public-settings") {
+    plan = { "/public/overview": [ok(PUB_OVERVIEW)] };
   } else if (scenario === "public-happy" || scenario === "public-fail"
       || scenario === "public-disabled-modal") {
     plan = { "/public/overview": scenario === "public-happy"
@@ -1464,18 +1536,44 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
     navOut = { session_storage: sessionStorageStub.dump(),
                console_errors: consoleErrors.slice() };
   } else if (scenario === "admin-theme-change") {
-    // P1.5 theme: the reconciled control mirrors the saved preference; a
-    // change persists it under strata-gateway.theme and applies it live.
-    const select = elements["theme-select"];
+    // P1.5 theme + owner directive (23 December 2026): the segmented control
+    // in the Gateway Settings dialog mirrors the saved preference (the
+    // pressed segment); picking a segment persists it under
+    // strata-gateway.theme and applies it live. Cross-tab storage events and
+    // the bfcache pageshow path keep syncing the pressed segment.
+    const group = elements["theme-segmented"];
+    const segFor = function (pref) {
+      const segs = group.querySelectorAll("button[data-theme-pref]");
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i].getAttribute("data-theme-pref") === pref) { return segs[i]; }
+      }
+      return null;
+    };
+    const pressed = function () {
+      const segs = group.querySelectorAll("button[data-theme-pref]");
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i].getAttribute("aria-pressed") === "true") {
+          return segs[i].getAttribute("data-theme-pref");
+        }
+      }
+      return null;
+    };
+    const pick = function (pref) {
+      // A real click on the segment bubbles to the group; the harness
+      // dispatch carries the button as the target (delegated handler).
+      group.dispatch("click", { target: segFor(pref) });
+    };
     themeOut = {
       initial_theme: documentStub.documentElement.getAttribute("data-theme"),
-      control_value: select.value,
+      pressed: pressed(),
+      pressed_class: segFor(pressed() || "system").className,
+      idle_class: segFor(pressed() === "system" ? "light" : "system").className,
       storage: storageAvailable ? localStorageStub.dump() : null,
     };
-    select.value = "light";
-    select.dispatch("change", { target: select });
+    pick("light");
     themeOut.theme_after_change =
       documentStub.documentElement.getAttribute("data-theme");
+    themeOut.pressed_after_change = pressed();
     themeOut.storage_after_change =
       storageAvailable ? localStorageStub.dump() : null;
     const key = "strata-gateway.theme";
@@ -1483,8 +1581,119 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
       if (!value || value === "clear") localStorageStub.removeItem(key);
       else localStorageStub.setItem(key,value);
       windowStub.dispatchWindow("storage",{key:value==="clear"?null:key});
-      return [select.value,documentStub.documentElement.getAttribute("data-theme")];
+      return [pressed(),documentStub.documentElement.getAttribute("data-theme")];
     });
+  } else if (scenario === "admin-settings-modal") {
+    // Owner directive (23 December 2026): the Gateway Settings dialog follows
+    // the fleet rates modal pattern — the header button opens it; the
+    // backdrop and the X close it; focus returns to the button; the
+    // background-scroll lock is released; polls never open, close or rebuild
+    // it; and the open state persists like every other disclosure.
+    const modal = elements["settings-modal"];
+    const btn = elements["gateway-settings-btn"];
+    const closeBtn = elements["settings-close"];
+    settingsOut = { open_initial: !!modal.open };
+    btn.dispatch("click", { target: btn });
+    settingsOut.open_after_click = !!modal.open;
+    settingsOut.body_locked = documentStub.body.classList.contains("modal-open");
+    settingsOut.nav_after_open = sessionStorageStub.dump();
+    // A poll while open: the dialog stays open and no extra request appears.
+    const callsBefore = fetchCalls.length;
+    fireTick();
+    await drain();
+    settingsOut.open_after_poll = !!modal.open;
+    settingsOut.extra_requests = fetchCalls.length - callsBefore;
+    // Backdrop click (target === dialog element) closes it.
+    modal.dispatch("click", { target: modal });
+    settingsOut.open_after_backdrop = !!modal.open;
+    settingsOut.body_unlocked =
+      !documentStub.body.classList.contains("modal-open");
+    // Reopen; the X button closes it and restores focus.
+    btn.dispatch("click", { target: btn });
+    closeBtn.dispatch("click", { target: closeBtn });
+    settingsOut.open_after_close = !!modal.open;
+    settingsOut.focus_restored = documentStub.activeElement === btn;
+    settingsOut.nav_after_close = sessionStorageStub.dump();
+    settingsOut.console_errors = consoleErrors.slice();
+  } else if (scenario === "admin-settings-toggle") {
+    // Owner directive (23 December 2026): open the Gateway Settings dialog,
+    // prove the checkbox mirrors the polled server value, then drive the
+    // three save outcomes — a successful disable, a failed enable that
+    // reverts to the server value, and the successful retry — each with its
+    // private message. No extra monitoring request is introduced.
+    const btn = elements["gateway-settings-btn"];
+    btn.dispatch("click", { target: btn });
+    await drain();
+    const box = elements["allow-public-monitoring"];
+    const msgEl = el("gateway-msg");   // created on demand; the page finds the
+                                       // same node through getElementById
+    const callsBefore = fetchCalls.length;
+    toggleOut = {
+      dialog_open: !!elements["settings-modal"].open,
+      section_hidden: !!el("gateway-settings").hidden,
+      mirrored: box.checked,                 // the server reported true
+      steps: [],
+    };
+    // 1. Disable succeeds.
+    box.checked = false;
+    box.dispatch("change", { target: box });
+    await drain();
+    toggleOut.steps.push({
+      checked: box.checked, msg: msgEl.textContent,
+      msg_class: msgEl.className, msg_hidden: !!msgEl.hidden,
+    });
+    // 2. Enable fails (500): the checkbox reverts to the server value and
+    //    the error is stated privately.
+    box.checked = true;
+    box.dispatch("change", { target: box });
+    await drain();
+    toggleOut.steps.push({
+      checked: box.checked, msg: msgEl.textContent,
+      msg_class: msgEl.className, msg_hidden: !!msgEl.hidden,
+    });
+    // 3. The retry succeeds.
+    box.checked = true;
+    box.dispatch("change", { target: box });
+    await drain();
+    toggleOut.steps.push({
+      checked: box.checked, msg: msgEl.textContent,
+      msg_class: msgEl.className, msg_hidden: !!msgEl.hidden,
+    });
+    toggleOut.state_posts = fetchCalls.length - callsBefore;  // exactly three
+    toggleOut.console_errors = consoleErrors.slice();
+  } else if (scenario === "admin-settings-restore") {
+    // The page's own first tick already restored the saved open state during
+    // the initial drain above; read the restored state.
+    settingsOut = {
+      open_after_restore: !!elements["settings-modal"].open,
+      body_locked: documentStub.body.classList.contains("modal-open"),
+      nav: sessionStorageStub.dump(),
+      console_errors: consoleErrors.slice(),
+    };
+  } else if (scenario === "public-settings") {
+    // Owner directive (23 December 2026): the public visitor opens the same
+    // Gateway Settings dialog — the theme control is present, the admin
+    // section stays hidden (never exposed), closing works like any mode and
+    // the public page never writes the tab's navigation state.
+    const btn = elements["gateway-settings-btn"];
+    const modal = elements["settings-modal"];
+    const closeBtn = elements["settings-close"];
+    btn.dispatch("click", { target: btn });
+    await drain();
+    pubSettings = {
+      open: !!modal.open,
+      body_locked: documentStub.body.classList.contains("modal-open"),
+      section_hidden: !!el("gateway-settings").hidden,
+      theme_present: !!elements["theme-segmented"],
+      console_errors: consoleErrors.slice(),
+    };
+    closeBtn.dispatch("click", { target: closeBtn });
+    pubSettings.closed = !modal.open;
+    pubSettings.body_unlocked =
+      !documentStub.body.classList.contains("modal-open");
+    pubSettings.focus_restored = documentStub.activeElement === btn;
+    pubSettings.nav_storage = sessionStorageStub.dump();
+    pubSettings.console_errors = consoleErrors.slice();
   } else if (scenario === "admin-modal") {
     // P1.5 layout: the header button opens the native dialog; telemetry
     // updates patch the rows in place while it stays open; the backdrop and
@@ -1872,6 +2081,9 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
   if (navOut !== null) { out.nav = navOut; }
   if (modalOut !== null) { out.modal = modalOut; }
   if (themeOut !== null) { out.theme_out = themeOut; }
+  if (settingsOut !== null) { out.settings_modal = settingsOut; }
+  if (toggleOut !== null) { out.toggle = toggleOut; }
+  if (pubSettings !== null) { out.pub_settings = pubSettings; }
   if (paceOut !== null) { out.pace = paceOut; }
   if (retryOut !== null) { out.retry = retryOut; }
   if (hungOut !== null) { out.hung = hungOut; }

@@ -81,13 +81,16 @@ made server-side per request; the pages carry ``{{STATUS_BUBBLE}}`` /
 slots filled by gateway.app (the page title comes from the ``pageTitle``
 config field). P1.5 layout (22 December 2026): the header carries the page
 title, the status bubble (configuration for owners, public monitoring for
-anonymous visitors), a light/dark/system theme control and the docked
-action group (Fleet rates + Sign out / Sign in); the status row below the
-divider holds the timestamp bubble and the active-gateway-streams bubble,
-and the fleet rates table opens in a native modal dialog.
-The authenticated dashboard additionally carries the gateway-level
-"Allow public monitoring" toggle card (owner-only; the state is read from
-the polled fleet payload, never from browser storage).
+anonymous visitors) and the docked action group (Sign out / Sign in); the
+status row below the divider holds the timestamp bubble and the
+active-gateway-streams bubble. The Fleet rates button and the Gateway
+Settings button open native modal dialogs: the fleet rates table, and —
+owner directive (23 December 2026) — the Color theme segmented control
+([System][Light][Dark], replacing the header dropdown) plus the gateway-
+level "Allow public monitoring" checkbox (owner-only; the state is read
+from the polled fleet payload, never from browser storage). Public mode
+opens the same dialog with the theme control only — the admin setting is
+never exposed to anonymous visitors.
 
 Authentication (P0.3): the private page itself carries no credentials. A
 browser that reaches the private listener without a session is shown the
@@ -109,7 +112,16 @@ _LOGO = _logo.read_text(encoding="utf-8")
 # Fit the visible layers and arch to the heading's cap height.
 _HEADER_LOGO = _LOGO.replace('viewBox="0 0 512 512"', 'viewBox="88 194 336 126"')
 _THEME_JS = """
-  function wireTheme(select) {
+  // The theme preference is browser-local ("strata-gateway.theme"): "system"
+  // (the default) follows the OS colour scheme live; an explicit choice
+  // persists, every same-origin tab syncs via the storage event, and a
+  // bfcache restore re-reads it. ``control`` is an optional adapter —
+  // { reflect(pref), onPick(handler) } — supplied by the Gateway Settings
+  // dialog's segmented theme toggle (owner directive, 23 December 2026);
+  // pages without a control (the unlock page, the disabled notice) only
+  // apply the saved preference. The control interface keeps the persisted
+  // behaviour identical for any control shape.
+  function wireTheme(control) {
     var key = "strata-gateway.theme", current = "system", localOnly = false;
     var query = null;
     try { query = window.matchMedia("(prefers-color-scheme: dark)"); }
@@ -117,7 +129,7 @@ _THEME_JS = """
     function apply(pref) {
       if (pref !== "light" && pref !== "dark" && pref !== "system") { return; }
       current = pref;
-      if (select) { select.value = pref; }
+      if (control) { control.reflect(pref); }
       var dark = pref === "dark" || (pref === "system" && (!query || query.matches));
       document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
     }
@@ -129,9 +141,8 @@ _THEME_JS = """
     }
     apply(current);
     sync();
-    if (select) {
-      select.addEventListener("change", function () {
-        var pref = select.value;
+    if (control) {
+      control.onPick(function (pref) {
         if (["light","dark","system"].indexOf(pref) < 0) { return; }
         try { window.localStorage.setItem("strata-gateway.theme", pref); localOnly = false; }
         catch (err) { localOnly = true; }
@@ -273,8 +284,9 @@ DASHBOARD_HTML = """<!doctype html>
   .muted { color: var(--muted); font-size: 0.85rem; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
 
-  /* Logo, status, Fleet rates and theme wrap together on the left.
-     Only the authentication action is pushed to the right. */
+  /* Logo, page title, status bubble, Fleet rates and the Gateway Settings
+     button wrap together on the left. Only the authentication action is
+     pushed to the right. */
   .topbar { display: flex; flex-wrap: wrap; gap: 0.5rem 0.8rem;
             align-items: center; overflow-wrap: anywhere;
             border-bottom: 1px solid var(--line); padding-bottom: 0.7rem; }
@@ -335,9 +347,12 @@ DASHBOARD_HTML = """<!doctype html>
                  font-size: 0.85rem; white-space: pre-wrap;
                  overflow-wrap: anywhere; }
 
-  /* P1.7 follow-up: the gateway-level runtime-preference card (private
-     dashboard only — the owner toggles public monitoring here). */
-  .gateway-card { margin-top: 0.8rem; max-width: 620px; }
+  /* Gateway Settings dialog (owner directive, 23 December 2026): the
+     "Allow public monitoring" group keeps its toggle row inside the modal;
+     the Color theme segmented control replaces the old header dropdown. */
+  .settings-group { margin-top: 0.2rem; }
+  .settings-group-label { display: block; font-weight: 700; font-size: 0.9rem;
+                          margin-bottom: 0.45rem; }
   .toggle-row { display: flex; align-items: center; gap: 0.5rem;
                 font-weight: 600; cursor: pointer; }
   .toggle-desc { margin-top: 0.4rem; }
@@ -381,10 +396,21 @@ DASHBOARD_HTML = """<!doctype html>
   .btn-signout:hover { background: #2d1517; border-color: var(--red); }
   .btn-signin { border-color: #2b5c8f; color: #9cd0ff; }
   .btn-signin:hover { background: #12233a; border-color: var(--blue); }
-  .theme-select { height: 1.9rem; padding: 0 0.4rem; background: var(--surface-2);
-                  color: var(--ink); border: 1px solid var(--line);
-                  border-radius: 6px; font-family: inherit; font-size: 0.85rem;
-                  cursor: pointer; }
+  /* Color theme segmented control (owner directive, 23 December 2026):
+     replaces the header dropdown — [System][Light][Dark] inside the
+     Gateway Settings dialog. Exactly one segment is pressed at a time
+     (aria-pressed mirrors the saved preference); the active segment
+     carries the selected scheme. */
+  .theme-segmented { display: inline-flex; border: 1px solid var(--line);
+                     border-radius: 6px; overflow: hidden;
+                     background: var(--surface-2); }
+  .seg { height: 1.9rem; padding: 0 0.9rem; border: none; border-radius: 0;
+         background: transparent; color: var(--ink); font-family: inherit;
+         font-size: 0.85rem; cursor: pointer; }
+  .seg + .seg { border-left: 1px solid var(--line); }
+  .seg:hover { color: var(--blue); }
+  .seg.active { background: #12291a; color: var(--mint); }
+  .seg:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
 
   /* Fleet rates modal (P1.5 layout): a native dialog centred over a dimmed
      backdrop; the card is the only clickable surface, so a click outside it
@@ -412,6 +438,10 @@ DASHBOARD_HTML = """<!doctype html>
                  font-size: 1.05rem; line-height: 1; }
   .modal-close:hover { border-color: var(--muted); color: var(--ink); }
   .modal-scroll { overflow: auto; }
+  /* Gateway Settings dialog body: stacked groups with breathing room; the
+     fleet rates table keeps its own fixed-layout rules below. */
+  .modal-body { padding: 0.9rem 1rem; display: flex; flex-direction: column;
+                gap: 1.1rem; }
   .modal-scroll table { table-layout: fixed; min-width: 660px; }
   .modal-scroll :is(th,td) { overflow-wrap: anywhere; }
   .modal-scroll th:first-child { width: 24%; }
@@ -651,6 +681,7 @@ DASHBOARD_HTML = """<!doctype html>
                                             color: #a01e30; }
   [data-theme="light"] dialog.rates-modal::backdrop { background: rgba(40, 44, 52, 0.45); }
   [data-theme="light"] .modal-card { box-shadow: 0 12px 40px rgba(30, 34, 42, 0.25); }
+  [data-theme="light"] .seg.active { background: #e3f4e9; color: #1b7a43; }
 
   /* L08 responsive reflow (reading order preserved by DOM order). The metric
      and worker grids are auto-fit (owner directive): the column count follows
@@ -677,12 +708,8 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
     {{STATUS_BUBBLE}}
     <button type="button" id="fleet-rates-btn" class="tab">Fleet rates</button>
-    <select id="theme-select" class="theme-select" aria-label="Color theme"
-            title="Color theme">
-      <option value="system">System</option>
-      <option value="light">Light</option>
-      <option value="dark">Dark</option>
-    </select>
+    <button type="button" id="gateway-settings-btn" class="tab"
+            aria-haspopup="dialog">Gateway Settings</button>
     <span class="topbar-actions">
       {{SESSION}}
     </span>
@@ -694,20 +721,6 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
   <section id="fleet" aria-label="Fleet overview">
     <div id="servers"></div>
-  </section>
-  <section id="gateway-settings" aria-label="Gateway settings" hidden>
-    <div class="card gateway-card">
-      <div class="card-title">Gateway</div>
-      <label class="toggle-row">
-        <input type="checkbox" id="allow-public-monitoring">
-        <span>Allow public monitoring</span>
-      </label>
-      <div class="muted toggle-desc">Allow anyone to view read-only
-        performance metrics, worker availability and approved model and
-        worker names. Applies gateway-wide to every visitor and survives
-        restarts.</div>
-      <div class="msg" id="gateway-msg" hidden></div>
-    </div>
   </section>
   <section id="detail-section" aria-label="Selected worker">
     <div id="detail"></div>
@@ -725,6 +738,39 @@ DASHBOARD_HTML = """<!doctype html>
             <th>Prefill</th><th>Sample</th></tr></thead>
           <tbody id="rates-body"></tbody>
         </table>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="settings-modal" class="rates-modal"
+          aria-labelledby="settings-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title" id="settings-modal-title">Gateway Settings</span>
+        <button type="button" id="settings-close" class="modal-close"
+                aria-label="Close gateway settings">&#215;</button>
+      </div>
+      <div class="modal-scroll modal-body">
+        <div class="settings-group">
+          <span class="settings-group-label" id="theme-group-label">Color theme</span>
+          <div id="theme-segmented" class="theme-segmented" role="radiogroup"
+               aria-labelledby="theme-group-label">
+            <button type="button" class="seg" data-theme-pref="system"
+                    aria-pressed="false">System</button>
+            <button type="button" class="seg" data-theme-pref="light"
+                    aria-pressed="false">Light</button>
+            <button type="button" class="seg" data-theme-pref="dark"
+                    aria-pressed="false">Dark</button>
+          </div>
+        </div>
+        <section id="gateway-settings" class="settings-group"
+                 aria-label="Gateway settings" hidden>
+          <label class="toggle-row">
+            <input type="checkbox" id="allow-public-monitoring">
+            <span>Allow public monitoring</span>
+          </label>
+          <div class="muted toggle-desc">Allow anyone to view read-only performance metrics, worker availability and approved model and worker names. Applies gateway-wide to every visitor and survives restarts.</div>
+          <div class="msg" id="gateway-msg" hidden></div>
+        </section>
       </div>
     </div>
   </dialog>
@@ -1152,7 +1198,8 @@ DASHBOARD_HTML = """<!doctype html>
     }
     if (!st || typeof st !== "object") { return null; }
     var out = { server: null, rev: null, tab: "monitor",
-                diag: false, hist: false, rates: false, legacy: false };
+                diag: false, hist: false, rates: false, settings: false,
+                legacy: false };
     if (typeof st.server === "string" && st.server.indexOf("s_") === 0) {
       out.server = st.server;            // stable opaque server identifier
     }
@@ -1169,6 +1216,7 @@ DASHBOARD_HTML = """<!doctype html>
     out.diag = st.diag === true;
     out.hist = st.hist === true;
     out.rates = st.rates === true;
+    out.settings = st.settings === true;
     return out;
   }
 
@@ -1187,7 +1235,8 @@ DASHBOARD_HTML = """<!doctype html>
         tab: state.tab || "monitor",
         diag: state.diag === true,
         hist: state.hist === true,
-        rates: state.rates === true
+        rates: state.rates === true,
+        settings: state.settings === true
       }));
     } catch (err) { }
   }
@@ -1201,13 +1250,16 @@ DASHBOARD_HTML = """<!doctype html>
 
   var navState = navLoad() ||
     { server: null, rev: null, tab: "monitor", diag: false,
-      hist: false, rates: false, legacy: false };
+      hist: false, rates: false, settings: false, legacy: false };
   // Resolve the persisted selection on the first successful /admin/servers
   // payload, BEFORE the first render, so the page never flashes Overview.
   var pendingRestore = !!navState.server;
   // P1.5 nav persistence: the fleet rates modal's open state restores on the
   // first successful tick (one-shot), exactly like the saved disclosures.
   var pendingRatesRestore = !!navState.rates;
+  // Owner directive (23 December 2026): the Gateway Settings dialog's open
+  // state persists and restores the same way.
+  var pendingSettingsRestore = !!navState.settings;
 
   // Map the persisted opaque label back to the current fleet entry. A failed
   // first poll keeps pendingRestore (transient API failures never clear the
@@ -3455,7 +3507,7 @@ DASHBOARD_HTML = """<!doctype html>
         function () { renderFleet(); });
       guard("detail", document.getElementById("detail"),
         function () { renderDetail(); });
-      guard("gateway-toggle", document.querySelector(".gateway-card"),
+      guard("gateway-toggle", $("gateway-settings"),
         function () { renderGatewayToggle(); });
       indicator();
       // P1.5 nav persistence: restore the saved fleet-rates modal state on
@@ -3464,6 +3516,13 @@ DASHBOARD_HTML = """<!doctype html>
       if (pendingRatesRestore && !pollError) {
         pendingRatesRestore = false;
         if (navState.rates) { openRatesModal($("fleet-rates-btn")); }
+      }
+      // Owner directive (23 December 2026): the Gateway Settings dialog's
+      // saved open state restores the same way (one-shot, admin mode only —
+      // the public branch never reads or writes the navigation state).
+      if (pendingSettingsRestore && !pollError) {
+        pendingSettingsRestore = false;
+        if (navState.settings) { openSettingsModal($("gateway-settings-btn")); }
       }
     }).catch(function (err) {
       if (seq !== tickSeq) { return; }
@@ -3684,13 +3743,16 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   // ---- gateway runtime preference (P1.7 follow-up) ------------------------
-  // Owner-only card in the private dashboard: the gateway-wide
-  // "Allow public monitoring" toggle. The checkbox mirrors the server-
-  // reported value (polled with every fleet payload, so every admin
-  // session stays synchronised); a change POSTs /admin/state, which
-  // persists it atomically into gateway.state.json. A failed save shows a
-  // private error message and reverts the checkbox — the server value is
-  // never assumed from the click.
+  // Owner-only control inside the Gateway Settings dialog (private dashboard
+  // only, owner directive 23 December 2026): the gateway-wide "Allow public
+  // monitoring" checkbox with its description directly below the label. The
+  // checkbox mirrors the server-reported value (polled with every fleet
+  // payload, so every admin session stays synchronised); a change POSTs
+  // /admin/state, which persists it atomically into gateway.state.json. A
+  // failed save shows a private error message and reverts the checkbox —
+  // the server value is never assumed from the click. Public mode never
+  // exposes the section: the early return below keeps it hidden for
+  // anonymous visitors, so the admin setting is never shown or synced.
   function gatewayMsg(text, isError) {
     var el = $("gateway-msg");
     if (!el) { return; }
@@ -3836,12 +3898,82 @@ DASHBOARD_HTML = """<!doctype html>
     });
   }
 
+  // ---- gateway settings modal (owner directive, 23 December 2026) ---------
+  // The same native-dialog pattern as the fleet rates modal: the header
+  // button opens it; the X button, the Escape key and a backdrop click all
+  // close it — the close event releases the background-scroll lock and
+  // restores focus to the button. The dialog carries the Color theme
+  // segmented control (every mode) and the owner-only "Allow public
+  // monitoring" checkbox (admin mode only — renderGatewayToggle keeps the
+  // section hidden in public mode, so anonymous visitors never see it).
+  // Telemetry updates never touch this dialog: polls patch the fleet and the
+  // rates table in place, and no poll ever opens or closes it.
+  var settingsLastFocus = null;
+
+  function openSettingsModal(trigger) {
+    var modal = $("settings-modal");
+    settingsLastFocus = trigger || null;
+    modal.showModal();
+    document.body.classList.add("modal-open");
+    // The open state persists across refreshes like every other disclosure
+    // (public mode: navSave is gated, so the anonymous view never writes it).
+    navState.settings = true;
+    navSave(navState);
+  }
+
+  function wireSettingsModal() {
+    var modal = $("settings-modal");
+    var button = $("gateway-settings-btn");
+    var close = $("settings-close");
+    button.addEventListener("click", function () { openSettingsModal(button); });
+    close.addEventListener("click", function () { modal.close(); });
+    // A click whose target is the dialog element itself is the backdrop —
+    // the card fills the dialog box, so clicks inside it never match.
+    modal.addEventListener("click", function (ev) {
+      if (ev.target === modal) { modal.close(); }
+    });
+    modal.addEventListener("close", function () {
+      document.body.classList.remove("modal-open");
+      if (settingsLastFocus) { settingsLastFocus.focus(); settingsLastFocus = null; }
+      navState.settings = false;
+      navSave(navState);
+    });
+  }
+
   // ---- theme (light/dark/system, P1.5, 22 December 2026) -----------------
   // The saved preference drives the data-theme attribute; "system" (the
   // default) follows the OS and stays live. Browser-local storage only —
   // never a credential or telemetry value. The head script already applied
   // the preference before first paint; this reconciles the control.
+  // Owner directive (23 December 2026): the control is the segmented
+  // [System][Light][Dark] toggle inside the Gateway Settings dialog — the
+  // adapter reflects the pressed segment (aria-pressed + the active class)
+  // and picks the new preference from a delegated click on the group. The
+  // persisted behaviour (localStorage key, cross-tab sync, live system
+  // following, default-to-system) is unchanged.
 """ + _THEME_JS + """
+  function segmentedThemeControl() {
+    var group = $("theme-segmented");
+    if (!group) { return null; }
+    var segs = group.querySelectorAll("button[data-theme-pref]");
+    return {
+      reflect: function (pref) {
+        for (var i = 0; i < segs.length; i++) {
+          var on = segs[i].getAttribute("data-theme-pref") === pref;
+          setAttr(segs[i], "aria-pressed", on ? "true" : "false");
+          setCls(segs[i], on ? "seg active" : "seg");
+        }
+      },
+      onPick: function (handler) {
+        group.addEventListener("click", function (ev) {
+          var t = ev.target && ev.target.closest
+            ? ev.target.closest("button[data-theme-pref]") : null;
+          if (!t) { return; }
+          handler(t.getAttribute("data-theme-pref"));
+        });
+      },
+    };
+  }
   // R3: page exit — clear every timer and cancel the in-flight request so a
   // parked page never keeps polling or holding a connection; a bfcache
   // restore (pageshow with ``persisted``) resumes exactly one self-paced loop.
@@ -3865,7 +3997,8 @@ DASHBOARD_HTML = """<!doctype html>
   wireEvents();
   wireGatewayToggle();
   wireRatesModal();
-  wireTheme($("theme-select"));
+  wireSettingsModal();
+  wireTheme(segmentedThemeControl());
   tick();                          // the first cycle; the loop self-paces from here
 })();
 </script>

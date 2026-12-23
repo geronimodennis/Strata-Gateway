@@ -975,14 +975,16 @@ def test_nav_state_persists_interactions_and_clears_on_signout(tmp_path):
 @requires_node
 def test_nav_state_persists_no_secrets(tmp_path):
     """The persisted navigation state carries only the opaque server label,
-    the opaque worker revision token, the tab and the disclosure booleans —
+    the opaque worker revision token, the tab and the disclosure booleans
+    (including the fleet rates and Gateway Settings dialogs' open states) —
     never the raw worker origin, API keys, credentials, session cookies,
     telemetry or request content (P1.5 privacy, owner directive 20 December)."""
     from gateway.app import _dashboard_html
     out = _run_harness("admin-nav-persist",
                        _extract_script(_dashboard_html(True)), tmp_path)
     stored = json.loads(out["nav"]["steps"]["after_details"][NAV_KEY])
-    assert sorted(stored) == ["diag", "hist", "rates", "rev", "server", "tab"]
+    assert sorted(stored) == ["diag", "hist", "rates", "rev", "server",
+                              "settings", "tab"]
     assert stored["server"] == ALPHA_LABEL
     assert stored["rev"] == ALPHA_REV
     # No raw worker origin anywhere in the persisted record.
@@ -1330,15 +1332,21 @@ def test_theme_preference_applies_and_follows_system(tmp_path):
 
 @requires_node
 def test_theme_control_change_persists_preference(tmp_path):
-    """Changing the theme control persists the choice under
-    strata-gateway.theme and applies it live (P1.5 theme)."""
+    """Owner directive (23 December 2026): the segmented theme control
+    ([System][Light][Dark] inside the Gateway Settings dialog) mirrors the
+    saved preference as the pressed segment; picking one persists it under
+    strata-gateway.theme, applies it live, and the cross-tab sync behaviour
+    is unchanged (P1.5 theme)."""
     from gateway.app import _dashboard_html
     out = _run_harness("admin-theme-change",
                        _extract_script(_dashboard_html(True)), tmp_path)
     t = out["theme_out"]
     assert t["initial_theme"] == "light"          # system default, light OS
-    assert t["control_value"] == "system"         # control mirrors the saved value
-    assert t["storage"] == {}                     # nothing written until changed
+    assert t["pressed"] == "system"               # segment mirrors the saved value
+    assert t["pressed_class"] == "seg active"     # the pressed segment is active
+    assert t["idle_class"] == "seg"               # the others are not
+    assert t["storage"] == {}                     # nothing written until picked
+    assert t["pressed_after_change"] == "light"
     assert t["theme_after_change"] == "light"
     assert t["storage_after_change"] == {"strata-gateway.theme": "light"}
     dark, light, system = ["dark", "dark"], ["light", "light"], ["system", "light"]
@@ -1346,19 +1354,128 @@ def test_theme_control_change_persists_preference(tmp_path):
     assert out["console_errors"] == []
 
 
+@requires_node
+def test_settings_dialog_opens_closes_and_persists(tmp_path):
+    """Owner directive (23 December 2026): the Gateway Settings dialog
+    follows the fleet rates modal pattern — the header button opens it, the
+    backdrop and the X close it, focus returns to the button, the
+    background-scroll lock is released, polls never close or rebuild it and
+    the open state persists like every other disclosure."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-settings-modal",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    m = out["settings_modal"]
+    assert m["open_initial"] is False
+    assert m["open_after_click"] is True
+    assert m["body_locked"] is True               # background scroll locked
+    assert m["open_after_poll"] is True           # stays open across polls
+    assert m["extra_requests"] == 3               # one normal tick, nothing extra
+    assert m["open_after_backdrop"] is False      # backdrop click closes
+    assert m["body_unlocked"] is True
+    assert m["open_after_close"] is False         # X closes
+    assert m["focus_restored"] is True            # focus returns to the button
+    assert m["console_errors"] == []
+    # The open state persisted while open and was cleared on close.
+    assert json.loads(m["nav_after_open"][NAV_KEY])["settings"] is True
+    assert json.loads(m["nav_after_close"][NAV_KEY])["settings"] is False
+
+
+@requires_node
+def test_settings_dialog_restores_from_nav(tmp_path):
+    """The saved open state restores on the first successful tick (one-shot),
+    exactly like the fleet rates modal — a refresh reopens the dialog the
+    owner left open."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-settings-restore",
+                       _extract_script(_dashboard_html(True)), tmp_path,
+                       env=_harness_env(seed='{"settings": true}'))
+    m = out["settings_modal"]
+    assert m["open_after_restore"] is True
+    assert m["body_locked"] is True
+    assert m["console_errors"] == []
+
+
+@requires_node
+def test_public_monitoring_checkbox_posts_state(tmp_path):
+    """Owner directive (23 December 2026): the "Allow public monitoring"
+    checkbox inside the Gateway Settings dialog mirrors the server-reported
+    value, POSTs /admin/state on change, and a failed save reverts it with a
+    private error — the server value is never assumed from the click."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-settings-toggle",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    t = out["toggle"]
+    assert t["dialog_open"] is True               # opened via the header button
+    assert t["section_hidden"] is False           # admin mode: section visible
+    assert t["mirrored"] is True                  # mirrors the polled server value
+    assert t["state_posts"] == 3                  # exactly the three changes
+    assert t["steps"][0] == {"checked": False,
+                             "msg": "Public monitoring disabled.",
+                             "msg_class": "msg ok", "msg_hidden": False}
+    assert t["steps"][1]["checked"] is False      # failed save reverts
+    assert t["steps"][1]["msg"] == "error: disk full"
+    assert t["steps"][1]["msg_class"] == "msg err"
+    assert t["steps"][2]["checked"] is True       # the retry succeeds
+    assert t["steps"][2]["msg"] == "Public monitoring enabled."
+    assert t["console_errors"] == []
+
+
+@requires_node
+def test_public_settings_dialog_hides_admin_section(tmp_path):
+    """Public mode: the anonymous visitor opens the same dialog — the theme
+    control is present, the admin section stays hidden (never exposed) and
+    the public page never writes the tab's navigation state."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("public-settings",
+                       _extract_script(_dashboard_html(True, public_mode=True)),
+                       tmp_path)
+    p = out["pub_settings"]
+    assert p["open"] is True
+    assert p["body_locked"] is True
+    assert p["section_hidden"] is True            # admin setting never exposed
+    assert p["theme_present"] is True             # theme control stays available
+    assert p["closed"] is True
+    assert p["body_unlocked"] is True
+    assert p["focus_restored"] is True
+    assert p["nav_storage"] == {}                 # public mode never persists
+    assert p["console_errors"] == []
+
+
 def test_dashboard_brand_and_home_link():
     from gateway.app import _dashboard_html, _unlock_html
     for public in (True, False):
         html = _dashboard_html(True, public_mode=public)
         header = html.split('<header class="topbar">')[1].split("</header>")[0]
+        # Owner directive (23 December 2026): [logo][page title][status
+        # bubble][Fleet rates][Gateway Settings] on the left, the
+        # authentication action on the right; the theme control moved into
+        # the Gateway Settings dialog.
         positions = [header.index(part) for part in (
             '<svg', '<h1>Strata Gateway</h1>', 'bubble', 'id="fleet-rates-btn"',
-            'id="theme-select"', 'topbar-actions')]
+            'id="gateway-settings-btn"', 'topbar-actions')]
         assert positions == sorted(positions)
+        assert 'id="theme-select"' not in header        # dropdown gone
+        assert 'aria-haspopup="dialog"' in header       # the button opens a dialog
+        assert 'theme-segmented' not in header          # controls live in the dialog
+        assert 'allow-public-monitoring' not in header
         assert 'viewBox="88 194 336 126"' in header
         assert 'height: 1cap' in html
         assert 'clip-path: inset(50%)' not in html
         assert 'width: min(92vw, 760px)' in html and 'table-layout: fixed' in html
+        # The Gateway Settings dialog carries both controls: the segmented
+        # theme toggle and the "Allow public monitoring" checkbox with its
+        # description directly below the label (verbatim).
+        dialog = html.split('<dialog id="settings-modal"')[1].split('</dialog>')[0]
+        for part in ('id="theme-segmented"', 'role="radiogroup"',
+                     'data-theme-pref="system"', 'data-theme-pref="light"',
+                     'data-theme-pref="dark"', 'id="allow-public-monitoring"',
+                     'id="gateway-settings"', 'id="gateway-msg"',
+                     'aria-labelledby="theme-group-label"'):
+            assert part in dialog, part
+        assert ('Allow anyone to view read-only performance metrics, worker '
+                'availability and approved model and worker names. Applies '
+                'gateway-wide to every visitor and survives restarts.'
+                in dialog)
     for error in ("", "Invalid key"):
         home = _unlock_html(error).split('<a href="/" title="Home" aria-label="Home">')[1].split('</a>')[0]
         assert '<svg viewBox="0 0 24 24"' in home and '<path' in home

@@ -320,8 +320,8 @@ def _unlock_html(error: str = "", page_title: str = DEFAULT_PAGE_TITLE) -> str:
 
 # P1.5 layout (22 December 2026): the header carries no verbose session
 # descriptions. The status bubble conveys the viewer's mode; the far-right
-# action group holds only the authentication control (the Fleet rates
-# button and the theme control are static template parts). Sign out keeps
+# action group holds only the authentication control (the Fleet rates and
+# Gateway Settings buttons are static template parts). Sign out keeps
 # the GET /admin/logout route; Sign in keeps /admin/unlock and appears only
 # where sign-in is supported — single-port mode; the legacy public-only
 # listener intentionally has no authentication.
