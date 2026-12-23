@@ -106,8 +106,7 @@ _logo = Path(__file__).with_name("strata-gateway-logo.svg")
 if not _logo.exists():  # source checkout
     _logo = _logo.parent.parent / "assets" / _logo.name
 _LOGO = _logo.read_text(encoding="utf-8")
-# Fit the visible layers and arch to the heading's cap height. Keep the
-# square artwork and its padding on the unlock page's Home link.
+# Fit the visible layers and arch to the heading's cap height.
 _HEADER_LOGO = _LOGO.replace('viewBox="0 0 512 512"', 'viewBox="88 194 336 126"')
 _THEME_JS = """
   function wireTheme(select) {
@@ -183,13 +182,21 @@ UNLOCK_HTML = """<!doctype html>
   footer { margin-top: 1.4rem; }
   header { display: flex; align-items: center; justify-content: space-between;
            gap: 1rem; overflow-wrap: anywhere; }
-  header svg { display: block; width: 44px; height: 44px; }
+  header a { display: grid; place-items: center; flex: none;
+             width: 44px; height: 44px; color: var(--blue); border-radius: 6px; }
+  header a:hover { background: var(--surface); }
+  header svg { display: block; width: 24px; height: 24px; }
   header a:focus-visible { outline: 2px solid var(--blue); border-radius: 6px; }
 </style>
 </head>
 <body>
 <header><h1>{{PAGE_TITLE}}</h1>
-  <a href="/" title="Home" aria-label="Home">""" + _LOGO + """</a>
+  <a href="/" title="Home" aria-label="Home">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2 11 12 2l10 9M5 9v12h5v-7h4v7h5V9"/>
+    </svg>
+  </a>
 </header>
 <div class="muted">Private admin listener &mdash; enter the owner key from gateway.json.</div>
 {{ERROR}}

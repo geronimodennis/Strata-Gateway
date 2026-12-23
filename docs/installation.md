@@ -206,7 +206,7 @@ Key fields:
 ```
 
 `pageTitle` sets the browser tab and the visible heading immediately after the SVG
-logo on both dashboards. On the unlock page, the logo links to `/`.
+logo on both dashboards. On the unlock page, the house icon links to `/`.
 `display_name`
 is the explicitly approved human-readable label — when set it takes precedence over the
 model's native name. Both hot-reload with the config — no restart.

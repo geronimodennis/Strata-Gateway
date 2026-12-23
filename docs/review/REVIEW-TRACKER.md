@@ -38,6 +38,10 @@ before its status moves; only verified checks close.
 
 ### Independent verification — 23 December 2026
 
+**Post-tag Home correction (R8).** The annotated screenshot supersedes the
+earlier branding request for the unlock page. Its Home link uses an inline
+SVG house; the dashboards retain the Strata logo.
+
 **Post-tag header correction (R7).** The owner requested a visible configured
 title after the SVG. The dashboards now group both together and size the logo
 artwork to the capital letters. Chrome measured 41 × 15.4 px of artwork and

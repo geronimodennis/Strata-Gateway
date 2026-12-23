@@ -1360,7 +1360,9 @@ def test_dashboard_brand_and_home_link():
         assert 'clip-path: inset(50%)' not in html
         assert 'width: min(92vw, 760px)' in html and 'table-layout: fixed' in html
     for error in ("", "Invalid key"):
-        assert '<a href="/" title="Home" aria-label="Home"><svg' in _unlock_html(error)
+        home = _unlock_html(error).split('<a href="/" title="Home" aria-label="Home">')[1].split('</a>')[0]
+        assert '<svg viewBox="0 0 24 24"' in home and '<path' in home
+        assert "strataFlow" not in home
 
 
 @requires_node
