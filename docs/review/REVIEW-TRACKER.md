@@ -633,6 +633,16 @@ Owner-directed layout and usability pass on the dashboard (P1.5). All 17 specifi
 
 **Changed files:** `gateway/dashboard.py` (topbar markup, bubbles, status row, modal, theme CSS/JS, nav `rates` persistence, `openRatesModal`), `gateway/app.py` (`_status_bubble_html`, `_session_html`, `_dashboard_html` slots), `tests/test_dashboard.py`, `tests/dashboard_harness.js`, `tests/test_auth.py`, `tests/test_public_monitoring.py`. Owner's `gateway.json` and `gateway.state.json` untouched.
 
+### P1.5 follow-up - Header banner and Gateway settings dialog (23 December 2026)
+
+Owner-directed layout revision: move the Color theme control and the gateway settings
+(Allow public monitoring) into a modal dialog and rearrange the header banner.
+
+- [ ] **Header banner order.** Render `[logo] [page title] [status bubble] [Fleet rates] [Gateway settings]`, with the Sign in/Sign out control docked at the far right. Preserve responsive wrapping with no horizontal page overflow.
+- [ ] **Gateway settings dialog.** Move Color theme and Allow public monitoring into one native modal dialog opened from the header button. Color theme is a segmented toggle `[System] [Light] [Dark]` instead of a dropdown; it defaults to System, follows the system appearance live, and keeps the existing browser-local preference and cross-tab synchronization.
+- [ ] **Allow public monitoring.** Render it as a checkbox labelled "Allow public monitoring", with the description directly below the label: "Allow anyone to view read-only performance metrics, worker availability and approved model and worker names. Applies gateway-wide to every visitor and survives restarts." Preserve owner-only visibility, enable-persists-first, immediate-disable, sign-out independence and `gateway.json` immutability (`gateway.state.json` only).
+- [ ] **Modal behavior and coverage.** Match the Fleet rates dialog accessibility pattern (native `<dialog>`, Esc/X/backdrop close, focus restoration, body scroll lock, no extra polls). Cover the revised markup, segmented toggle, checkbox POST, modal open/close/persistence, public-mode hiding and disabled-while-open behavior in the dashboard, auth and public-monitoring tests; verify in a browser and update `docs/installation.md`.
+
 ### Independent review - 20 December 2026
 
 Release remains blocked. Full suite reported 323 passed in 71.19 s with deprecation warnings promoted to errors. Live read-only checks found three workers. Anonymous admin metrics returned 401. Chrome public monitoring refreshed without observed console errors and the fleet table stopped growing on wide screens. Signed-in browser acceptance remains pending.

@@ -217,10 +217,20 @@ even when their worker is offline: avoid `m_` followed by 16 lowercase base32 ch
 hyphenated label. Rename matching aliases before upgrading. A rejected reload keeps
 the previous configuration active.
 
-**Appearance and rates.** The theme follows the system by default. Light and Dark
-choices synchronize across same-origin tabs when browser storage is available.
-Fleet rates opens a fixed-width table with horizontal scrolling on small screens.
-The dashboard waits one second after each poll and allows ten seconds per request.
+**Appearance and rates.** The dashboard header presents the SVG logo, configured
+`pageTitle`, the configuration or public status bubble, **Fleet rates**, **Gateway
+settings**, and the right-docked Sign in/Sign out control. **Gateway settings** opens a
+modal dialog. Color theme is a segmented toggle (`System` / `Light` / `Dark`) instead of
+a dropdown: System follows the system appearance by default, and Light and Dark
+synchronize across same-origin tabs when browser storage is available. On the
+authenticated dashboard the dialog also contains the owner-only **Allow public
+monitoring** checkbox, with the description below the label: "Allow anyone to view
+read-only performance metrics, worker availability and approved model and worker names.
+Applies gateway-wide to every visitor and survives restarts." Enabling persists the
+preference before public access opens; disabling revokes access immediately, and signing
+out never changes it. Fleet rates opens a fixed-width table with horizontal scrolling on
+small screens. The dashboard waits one second after each poll and allows ten seconds per
+request.
 
 **Public model IDs.** The catalog advertises human-readable IDs by default:
 `{model-name}-{server-display-name}-{computed-id}` (for example
