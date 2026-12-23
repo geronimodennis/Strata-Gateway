@@ -79,7 +79,23 @@ closed the dialog and the following successful poll restored the controls.
 The local wheel contained the original SVG bytes.
 
 **Scope.** No production traffic or deployment changes during verification.
-Linux and macOS await CI. No release or version change. P0.5 remains blocked.
+P0.5 remains blocked.
+
+**Release verification — published; visual check open.** [v0.2.4](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.4)
+at `e34138b` passed [manual CI](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51245542978)
+on Linux, Windows and macOS (496 passed, one unnamed skip per OS). Strict
+local pytest passed all 497; build, strict Twine and `tools/check_release.py`
+passed. [Release CI](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51246120300)
+had two macOS runner allocation cancellations before any test steps. Both
+retries targeted only that job and dependents after confirming 0.2.4 absent
+from [PyPI](https://pypi.org/project/strata-gateway/). Strata-ally was
+unavailable at dispatch; the release was handled locally and its review
+was assigned to Ally once ready, idle and queued=0.
+Attempt 3 passed all three OS jobs (496 passed, one unnamed skip each),
+build, Trusted Publishing and `tools/check_release.py --published` including
+README, distribution hashes and clean CLI install. Both files are live on
+[PyPI 0.2.4](https://pypi.org/project/strata-gateway/0.2.4/). Metadata links
+confirmed via API; visual inspection blocked by PyPI's Client Challenge.
 
 ## Independent review of unresolved items - 20 December 2026
 

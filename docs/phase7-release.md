@@ -1,12 +1,35 @@
 # Phase 7 release report — Strata Gateway
 
-## 0.2.4 release candidate — 23 December 2026
+## 0.2.4 — 23 December 2026
 
 See [R1–R8](review/REVIEW-TRACKER.md#independent-code-review--22-december-2026)
 for local validation. Check existing aliases against the reserved formats in
 [installation](installation.md) before deployment. The gateway wheel now bundles
-the dashboard SVG. Cross-platform CI and the native
-P0.5 atomic-admission dependency remain outstanding.
+the dashboard SVG. Native P0.5 atomic admission remains outstanding.
+
+Published [GitHub release v0.2.4](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.4)
+at `e34138b16d5c3ff17639fe30e4478f9a63c4b697`. Local strict pytest: 497 passed
+in 87.40 s. `python -m build`, `python -m twine check --strict` on both files
+and `python tools/check_release.py --dist <fresh-dir>` passed. Installed wheel
+rendered the bundled logo. [Manual validation](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51245542978)
+passed on Ubuntu, macOS and Windows (496 passed, one skip each; hosted skip
+reason unreported) and built both distributions.
+
+The [release workflow](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51246120300)
+passed Windows and Ubuntu. GitHub cancelled macOS before allocating a runner.
+Confirmed no v0.2.4 on PyPI and retried job `158294007164` with its dependents.
+The second macOS job `158301879852` also received no runner. PyPI still
+listed 0.2.3 as latest before the second targeted retry. The visible-title
+and Home icon follow-ups `9ca1b47` and `23958c3` are outside this tag.
+
+**Published and verified.** Attempt 3 succeeded. Each OS reported 496 passes
+and one skip. Tag/version consistency, strict build checks, Trusted Publishing
+and `tools/check_release.py --published` passed (README, both SHA-256 hashes,
+clean PyPI install, `pip check`, CLI and module help). The
+[PyPI release](https://pypi.org/project/strata-gateway/0.2.4/) API confirmed
+both files are available and the description includes the logo, badges,
+installation command and guide link. PyPI served a Client Challenge in Chrome,
+so visual rendering remains unverified.
 
 ## 0.2.3 — 22 December 2026
 
