@@ -321,6 +321,15 @@ def test_pages_reconnect_by_polling():
     assert "tickPublic" in DASHBOARD_HTML                   # public branch polls
     assert "/public/overview" in DASHBOARD_HTML
     assert "reconnecting" in DASHBOARD_HTML
+    # Opaque-origin compatibility (23 December 2026): every fetch attaches
+    # the gateway cookie with credentials "include" — "same-origin" never
+    # matches an opaque document origin (embedded browsers submit forms with
+    # Origin: null), which made the admin polls 401 and bounced a successful
+    # unlock straight back to /admin/unlock. SameSite=Lax still carries the
+    # CSRF protection for cross-site callers.
+    assert 'credentials: "same-origin"' not in DASHBOARD_HTML
+    # 5 fetch sites + the explanatory comment above fetchJson.
+    assert DASHBOARD_HTML.count('credentials: "include"') == 6
 
 
 # ---------------------------------------------------------------------------

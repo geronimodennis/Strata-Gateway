@@ -671,6 +671,30 @@ intentional plain-HTTP owner-credential policy, the legacy dual-mode credential
 precedence difference, optional CSP, iframe compatibility with `DENY`, and
 owner-key minimum-strength policy.
 
+### Unlock flow hardening - opaque browser origins (24 December 2026)
+
+The OpenCode embedded browser reproduced an unlock loop even at
+`http://127.0.0.1:8081`: the form POST carried `Origin: null` with
+`Sec-Fetch-Site: same-origin`, so the strict unlock check returned
+`origin_mismatch`. After a successful redirect, dashboard polling used
+`credentials: "same-origin"`; the opaque document origin did not attach the
+HttpOnly session cookie, so the first admin poll returned 401 and redirected
+back to `/admin/unlock`.
+
+- [x] The unauthenticated unlock form accepts `Origin: null` only with the
+  browser-reported `Sec-Fetch-Site: same-origin` signal. Authenticated state
+  changes remain strict and reject null origins.
+- [x] Dashboard fetches use `credentials: "include"` for same-host relative
+  URLs, preserving the session cookie in opaque browser contexts. SameSite=Lax,
+  server-side Origin checks and bearer requirements remain unchanged.
+- [x] Added end-to-end tests for null-origin unlock, loopback aliases,
+  single-port `/dashboard` redirect, legacy `/admin` redirect, cookie flags,
+  admin-mode rendering and authenticated polling.
+
+Strict full suite: **508 passed, 0 failed** with
+`-W error::DeprecationWarning`. Production configuration, runtime state and
+identifier secret were untouched.
+
 ### Independent review - 20 December 2026
 
 Release remains blocked. Full suite reported 323 passed in 71.19 s with deprecation warnings promoted to errors. Live read-only checks found three workers. Anonymous admin metrics returned 401. Chrome public monitoring refreshed without observed console errors and the fleet table stopped growing on wide screens. Signed-in browser acceptance remains pending.

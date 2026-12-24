@@ -288,6 +288,34 @@ def _no_store(response):
     return response
 
 
+def _host_port(value: str) -> tuple[str, int | None]:
+    """Normalize a Host header or an Origin netloc for same-origin checks.
+
+    Returns ``(host, port)``: the host lowercased with any trailing dot
+    removed, and the port exactly as written (``None`` when the value carries
+    none).  No scheme-based default port is filled in: a TLS-terminating
+    ingress makes the arrival scheme uninformative, and browsers omit default
+    ports in BOTH the Host header and the Origin, so a portless value matches
+    only another portless value.  This preserves the original netloc-
+    comparison semantics (scheme-agnostic) while gaining tolerance of case,
+    trailing dots and userinfo.  The caller's loopback-alias exception handles
+    local development switching between ``localhost``/``127.0.0.1``/``::1``.
+    """
+    text = str(value or "").strip()
+    if "://" not in text:
+        text = "//" + text
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").rstrip(".").casefold()
+    try:
+        return host, parsed.port
+    except ValueError:            # malformed or out-of-range port
+        return host, None
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
 def _security_headers(headers) -> None:
     """Standard hardening headers on every response (security review,
     23 December 2026). ``setdefault`` never overwrites an explicit handler
@@ -326,25 +354,58 @@ def _security_headers_middleware():
     return middleware
 
 
-def _origin_matches_host(request: web.Request) -> bool:
+def _origin_matches_host(request: web.Request,
+                         allow_null_origin: bool = False) -> bool:
     """Validate Origin on browser state changes (DESIGN). Non-browser clients
     (curl, API tools) send no Origin header and are unaffected. A TLS-
     terminating ingress may rewrite Host, so ``X-Forwarded-Host`` is accepted
     too — but only from a trusted (loopback) ingress: a direct peer cannot
     self-assert a forwarded host to widen the accepted origins (P0.4/P1.7
-    centralization)."""
+    centralization). As a narrow local-development compatibility exception,
+    ``localhost``/``127.0.0.1``/``::1`` are accepted as aliases of each other
+    on an identical port when the socket peer is loopback; remote and
+    forwarded mismatches stay rejected.
+
+    ``Origin: null`` (an opaque origin — an embedded/sandboxed browser
+    context submitting a same-origin form) is NOT accepted globally. Only the
+    unauthenticated unlock form may opt in via ``allow_null_origin``, and
+    only when the browser's own ``Sec-Fetch-Site`` — a forbidden header name
+    that page script cannot override — reports ``same-origin``. Authenticated
+    state changes keep the strict rule, so an opaque origin never weakens the
+    session cookie's CSRF protection."""
     origin = request.headers.get("Origin")
     if not origin:
         return True
+    if origin.strip().casefold() == "null":
+        # Opaque origin: trust only the browser's own same-origin verdict,
+        # plus a syntactically valid Host (the same-origin verdict already
+        # derives the Host from the request target, so no loopback restriction
+        # is imposed — a tailnet or machine-name Host stays valid).
+        if not allow_null_origin:
+            return False
+        site = request.headers.get("Sec-Fetch-Site", "").strip().casefold()
+        return (site == "same-origin"
+                and bool(_host_port(request.headers.get("Host", ""))[0]))
     parsed = urlparse(origin)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
-    hosts = {request.headers.get("Host", "")}
+    origin_host, origin_port = _host_port(origin)
+    hosts = {_host_port(request.headers.get("Host", ""))}
     if _trusted_ingress(request):
         forwarded = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
         if forwarded:
-            hosts.add(forwarded)
-    return parsed.netloc in hosts
+            hosts.add(_host_port(forwarded))
+    if (origin_host, origin_port) in hosts:
+        return True
+    # Narrow local-development compatibility: localhost/127.0.0.1/::1 are
+    # accepted as aliases only when both sides are loopback and the port is
+    # identical. This does not widen a remote or forwarded origin.
+    if (_trusted_ingress(request) and _is_loopback_host(origin_host)
+            and origin_port is not None
+            and any(_is_loopback_host(host) and port == origin_port
+                    for host, port in hosts)):
+        return True
+    return False
 
 
 def _wants_html(request: web.Request) -> bool:
@@ -725,7 +786,12 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
         plain-HTTP unlock requires HTTPS in both listener modes (P1.7 + P0.4
         centralization: the same credential-transport rule the middleware
         enforces); loopback peers and trusted TLS ingress pass."""
-        if not _origin_matches_host(request):
+        # The unauthenticated unlock form is the one state change that may
+        # carry an opaque ``Origin: null`` (an embedded browser submitting a
+        # same-origin form): the CSRF secret here is the owner key in the
+        # body, not the session cookie, and the browser's own Sec-Fetch-Site
+        # verdict must report same-origin (see _origin_matches_host).
+        if not _origin_matches_host(request, allow_null_origin=True):
             return _no_store(error_response(GatewayError(
                 403, "origin_mismatch",
                 "the request Origin does not match the gateway host")))

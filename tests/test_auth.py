@@ -26,7 +26,9 @@ the deployment's responsibility, not a gateway precondition. No provider-
 specific address range is trusted either — an IP range is not evidence of
 encryption or authenticated network membership. The session cookie's Secure
 flag and the proxy's image-file URL scheme still mirror the real transport.
-Origin validation accepts a forwarded host only from a trusted ingress.
+Origin validation accepts a forwarded host only from a trusted ingress, and
+same-port loopback aliases (localhost/127.0.0.1/::1) only from a loopback
+socket peer.
 
 P1.7 single-port mode (default): one listener serves public monitoring
 (anonymous, rate-limited) and the authenticated admin + inference surface.
@@ -201,6 +203,44 @@ async def test_unlock_sets_httponly_cookie_and_grants_access(make_config):
                 "model": pid("alpha", "qwen4-iq3-s"),
                 "messages": [{"role": "user", "content": "hi"}]}) as resp:
                 assert resp.status == 200
+    finally:
+        await h.close()
+
+
+async def test_unlock_dual_mode_redirects_to_admin_with_strict_cookie(make_config):
+    """The legacy dual-mode unlock flow end to end: POST /admin/unlock on the
+    private listener answers 302 to /admin (the intended legacy target) with
+    the HttpOnly session cookie — SameSite=Lax, Path=/ and NO Secure flag
+    over local plain HTTP, so the browser accepts it on the redirect — and
+    the cookie alone authenticates /admin, which renders the ADMIN dashboard,
+    never the public one."""
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with browser_session() as s:
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              allow_redirects=False) as resp:
+                assert resp.status == 302
+                assert resp.headers["Location"] == "/admin"
+                cookie = resp.headers.get("Set-Cookie", "")
+                assert SESSION_COOKIE in cookie
+                assert "HttpOnly" in cookie
+                assert "SameSite=Lax" in cookie
+                assert "Path=/" in cookie
+                assert "Secure" not in cookie          # local plain HTTP
+            # The cookie is accepted on the redirect target (the browser
+            # replays it automatically; the aiohttp jar does the same).
+            async with s.get(h.priv_origin + "/admin") as resp:
+                assert resp.status == 200
+                text = await resp.text()
+                assert "var PUBLIC_MODE = false" in text   # admin, not public
+                assert 'class="btn btn-signout"' in text   # Sign out present
+                assert 'class="btn btn-signin"' not in text
+                assert 'id="gateway-settings"' in text     # owner-only section
+                assert 'class="bubble bubble-public"' not in text
+                assert 'class="bubble bubble-config' in text
+            async with s.get(h.priv_origin + "/admin/servers") as resp:
+                assert resp.status == 200               # polls authenticate
     finally:
         await h.close()
 
@@ -616,6 +656,58 @@ async def test_single_port_unlock_session_logout_and_public_return(make_config):
         await h.close()
 
 
+async def test_unlock_single_port_redirects_to_dashboard_admin_mode(make_config):
+    """The single-port unlock flow end to end (the reported scenario): POST
+    /admin/unlock — submitted the way an opaque-origin embedded browser does
+    it (``Origin: null`` + ``Sec-Fetch-Site: same-origin``) — answers 302 to
+    /dashboard with the HttpOnly session cookie (SameSite=Lax, Path=/, no
+    Secure over local plain HTTP). The cookie is accepted on the redirect
+    target, which renders the ADMIN dashboard — never silently the public
+    page — and the polls authenticate with it, so a successful unlock no
+    longer bounces back to /admin/unlock (the dashboard fetches attach the
+    cookie with credentials "include"; pinned in the dashboard tests)."""
+    h = await single_harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with browser_session() as s:
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "null",
+                                       "Sec-Fetch-Site": "same-origin"},
+                              allow_redirects=False) as resp:
+                assert resp.status == 302
+                assert resp.headers["Location"] == "/dashboard"
+                cookie = resp.headers.get("Set-Cookie", "")
+                assert SESSION_COOKIE in cookie
+                assert "HttpOnly" in cookie
+                assert "SameSite=Lax" in cookie
+                assert "Path=/" in cookie
+                assert "Secure" not in cookie          # local plain HTTP
+            # The redirect target authenticates with the cookie alone and
+            # renders the admin dashboard, not the public page.
+            async with s.get(h.priv_origin + "/dashboard") as resp:
+                assert resp.status == 200
+                text = await resp.text()
+                assert "var PUBLIC_MODE = false" in text
+                assert 'class="btn btn-signout"' in text
+                assert 'class="btn btn-signin"' not in text
+                assert 'id="gateway-settings"' in text
+                assert 'class="bubble bubble-public"' not in text
+                assert 'class="bubble bubble-config' in text
+            # The admin surface and the polls authenticate with the session.
+            async with s.get(h.priv_origin + "/admin") as resp:
+                assert resp.status == 200
+                assert "var PUBLIC_MODE = false" in await resp.text()
+            async with s.get(h.priv_origin + "/admin/servers") as resp:
+                assert resp.status == 200
+            # An already-authenticated visit to the unlock page goes to /admin.
+            async with s.get(h.priv_origin + "/admin/unlock",
+                             allow_redirects=False) as resp:
+                assert resp.status == 302
+                assert resp.headers["Location"] == "/admin"
+    finally:
+        await h.close()
+
+
 async def test_single_port_invalid_bearer_never_downgraded(make_config):
     """An explicit but invalid Authorization header answers 401 even when
     the session cookie is valid — never silently downgraded to the cookie
@@ -835,7 +927,7 @@ class _FakeRequest:
 
     def __init__(self, remote="1.2.3.4", xff=None, xfp=None, xfh=None,
                  scheme="http", cookies=None, origin=None, host=None,
-                 auth=None):
+                 auth=None, sec_fetch_site=None):
         self.remote = remote
         headers = {}
         if xff is not None:
@@ -850,6 +942,8 @@ class _FakeRequest:
             headers["Origin"] = origin
         if auth is not None:
             headers["Authorization"] = auth
+        if sec_fetch_site is not None:
+            headers["Sec-Fetch-Site"] = sec_fetch_site
         self.headers = headers
         self.url = _FakeURL(scheme)
         self.cookies = cookies if cookies is not None else {}
@@ -1025,6 +1119,40 @@ def test_origin_validation_trusts_forwarded_host_only_from_ingress():
     assert app_module._origin_matches_host(
         _FakeRequest(remote="10.0.0.5", host="gw.example",
                      origin="https://gw.example"))
+    # Local development may switch between loopback spellings; accept only
+    # same-port aliases from a loopback socket peer.
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="http://localhost:8081"))
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="::1", host="[::1]:8081",
+                     origin="http://localhost:8081"))
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="http://[::1]:8081"))
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="::1", host="[::1]:8081",
+                     origin="http://[::1]:8081"))         # strict IPv6 match
+    assert not app_module._origin_matches_host(
+        _FakeRequest(remote="10.0.0.5", host="127.0.0.1:8081",
+                     origin="http://localhost:8081"))     # remote peer: no alias
+    assert not app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="http://localhost:8082"))     # different port
+    assert not app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="http://evil.example:8081"))  # non-loopback Origin
+    # Host-name case and trailing dot are spelling variants, not origins.
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="10.0.0.5", host="GW.Example.",
+                     origin="https://gw.example"))
+    # A trusted ingress forwarding a loopback host widens only that ingress.
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     xfh="localhost:8081", origin="http://localhost:8081"))
+    assert not app_module._origin_matches_host(
+        _FakeRequest(remote="10.0.0.5", host="127.0.0.1:8081",
+                     xfh="localhost:8081", origin="http://localhost:8081"))
     # Trusted ingress rewriting Host: forwarded host accepted.
     assert app_module._origin_matches_host(
         _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8080",
@@ -1037,6 +1165,40 @@ def test_origin_validation_trusts_forwarded_host_only_from_ingress():
     assert not app_module._origin_matches_host(
         _FakeRequest(remote="10.0.0.5", host="gw.example",
                      origin="https://other.example"))
+
+
+def test_null_origin_is_unlock_only_and_requires_same_origin_fetch_site():
+    """``Origin: null`` (an opaque origin — an embedded browser submitting a
+    same-origin form) is never accepted on the authenticated state changes,
+    and on the unlock form only when the browser's own Sec-Fetch-Site (a
+    forbidden header name — page script cannot override it) reports
+    same-origin."""
+    # Strict (authenticated) endpoints: a null Origin is rejected outright,
+    # even with the same browser signal.
+    assert not app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="null", sec_fetch_site="same-origin"))
+    # Unlock form: null Origin + browser-reported same-origin -> accepted.
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="null", sec_fetch_site="same-origin"),
+        allow_null_origin=True)
+    # Any other Sec-Fetch-Site verdict, or none at all, stays rejected.
+    for site in ("cross-site", "same-site", "none", None):
+        assert not app_module._origin_matches_host(
+            _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                         origin="null", sec_fetch_site=site),
+            allow_null_origin=True)
+    # Case variants of the opaque marker behave identically.
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="NULL", sec_fetch_site="same-origin"),
+        allow_null_origin=True)
+    # A normal (non-null) Origin is unaffected by the flag.
+    assert app_module._origin_matches_host(
+        _FakeRequest(remote="127.0.0.1", host="127.0.0.1:8081",
+                     origin="http://127.0.0.1:8081"),
+        allow_null_origin=True)
 
 
 def _lan_ip():
@@ -1417,6 +1579,112 @@ async def test_unlock_origin_mismatch_end_to_end(make_config):
                               headers={"Origin": h.priv_origin},
                               allow_redirects=False) as r:
                 assert r.status == 302
+    finally:
+        await h.close()
+
+
+async def test_unlock_local_loopback_alias_origin(make_config):
+    """The owner-reported local unlock error ("the request Origin does not
+    match the gateway host") arises when the browser reaches the gateway over
+    one loopback spelling while the page Origin carries another. Over a
+    loopback socket peer, same-port aliases of localhost/127.0.0.1/::1 are
+    admitted end to end; a different port and a non-loopback Origin stay
+    rejected."""
+    h = await single_harness(make_config,
+                             [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        port = h.priv_origin.rsplit(":", 1)[1]        # the harness port
+        async with browser_session() as s:
+            # Connecting via 127.0.0.1 (Host 127.0.0.1:port) with a
+            # localhost Origin on the SAME port: admitted.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "http://localhost:" + port},
+                              allow_redirects=False) as r:
+                assert r.status == 302
+            # An explicit 127.0.0.1 Origin matches the Host directly.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "http://127.0.0.1:" + port},
+                              allow_redirects=False) as r:
+                assert r.status == 302
+            # A different port is NOT an alias.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "http://localhost:"
+                                               + str(int(port) + 1)},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            # A non-loopback Origin never aliases onto the loopback Host.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "http://evil.example:" + port},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+    finally:
+        await h.close()
+
+
+async def test_unlock_null_origin_end_to_end(make_config):
+    """The OpenCode Browser reproduction: a same-origin form submission
+    carries ``Origin: null`` with ``Sec-Fetch-Site: same-origin`` (an opaque
+    origin in an embedded browser context). The unauthenticated unlock form
+    accepts it; a cross-site verdict or a missing signal stays 403; the wrong
+    key still fails closed; and the authenticated state changes keep rejecting
+    a null Origin even with the same browser signal."""
+    h = await single_harness(make_config,
+                             [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with browser_session() as s:
+            # The reproduced unlock: Origin null + same-origin verdict.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "null",
+                                       "Sec-Fetch-Site": "same-origin"},
+                              allow_redirects=False) as r:
+                assert r.status == 302
+            # A cross-site verdict does not rescue a null Origin.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "null",
+                                       "Sec-Fetch-Site": "cross-site"},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            # No browser signal at all: rejected.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              headers={"Origin": "null"},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            # The exception does not bypass the key check: a wrong key with
+            # the same signals still fails closed (401 wrong owner key).
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "wrong"},
+                              headers={"Origin": "null",
+                                       "Sec-Fetch-Site": "same-origin"},
+                              allow_redirects=False) as r:
+                assert r.status == 401
+            # Authenticated state changes keep the strict rule: even with the
+            # same browser signal, a null Origin is rejected.
+            async with s.post(h.priv_origin + "/admin/state",
+                              json={"allow_public_monitoring": True},
+                              headers={**AUTH,
+                                       "Origin": "null",
+                                       "Sec-Fetch-Site": "same-origin"}) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            # Logout (authenticated) likewise stays strict.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={**AUTH,
+                                       "Origin": "null",
+                                       "Sec-Fetch-Site": "same-origin"},
+                              data=None) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
     finally:
         await h.close()
 

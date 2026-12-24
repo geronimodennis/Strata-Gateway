@@ -1001,11 +1001,18 @@ DASHBOARD_HTML = """<!doctype html>
   // No credentials in browser storage: the HttpOnly session cookie rides
   // along automatically. A 401 means the session expired (or the owner key
   // was rotated, revoking this session) — go back to the unlock page.
+  // ``credentials: "include"`` attaches the gateway's own cookie on every
+  // request: every URL fetched here is same-host, and "same-origin" never
+  // matches an opaque document origin (an embedded browser context whose
+  // form submissions carry ``Origin: null``) — there the polls 401'd and a
+  // successful unlock bounced straight back to /admin/unlock. SameSite=Lax
+  // and the server-side Origin checks still carry the CSRF protection, so
+  // a cross-site caller rides nothing either way.
   // R3: an optional ``init`` carries the cycle's AbortSignal (hung-request
   // bound / page-exit cleanup), and a non-2xx response attaches the server's
   // Retry-After to the error so the poll loop can back off as asked.
   function fetchJson(url, init) {
-    var opts = { credentials: "same-origin" };
+    var opts = { credentials: "include" };
     if (init && init.signal) { opts.signal = init.signal; }
     return fetch(url, opts)
       .then(function (resp) {
@@ -1026,7 +1033,7 @@ DASHBOARD_HTML = """<!doctype html>
 
   function postJson(url, body) {
     return fetch(url, {
-      method: "POST", credentials: "same-origin",
+      method: "POST", credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }).then(function (resp) {
@@ -3222,7 +3229,7 @@ DASHBOARD_HTML = """<!doctype html>
   function settingsPost(cache, scope, body) {
     return fetch(
       "/admin/worker/" + scope + "?server=" + encodeURIComponent(cache.name), {
-        method: "POST", credentials: "same-origin",
+        method: "POST", credentials: "include",
         headers: { "Content-Type": "application/json",
                    "X-Strata-Confirm": "worker-settings" },
         body: JSON.stringify(body),
@@ -3682,7 +3689,7 @@ DASHBOARD_HTML = """<!doctype html>
     var seq = ++tickSeq;
     var c = (typeof AbortController === "function") ? new AbortController() : null;
     if (c) { tickCtrls.push(c); }
-    var init = { credentials: "same-origin" };
+    var init = { credentials: "include" };
     if (c) { init.signal = c.signal; }
     var response = fetch("/public/overview", init).then(function (resp) {
       // A response can stall after headers. Bound the body read as well.
@@ -3795,7 +3802,7 @@ DASHBOARD_HTML = """<!doctype html>
       toggleBusy = true;
       gatewayMsg("", false);
       fetch("/admin/state", {
-        method: "POST", credentials: "same-origin",
+        method: "POST", credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ allow_public_monitoring: want }),
       }).then(function (resp) {
