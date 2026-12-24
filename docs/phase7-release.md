@@ -1,5 +1,26 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.6 — 24 December 2026
+
+Release candidate following the v0.2.5 dashboard release. This release fixes
+opaque-browser unlock loops: `Origin: null` is accepted only for the
+unauthenticated unlock form when the browser reports
+`Sec-Fetch-Site: same-origin`, while authenticated state changes remain
+strict. Dashboard fetches now explicitly include the same-host session
+cookie, so a successful unlock remains authenticated during admin polling.
+Loopback host aliases are normalized narrowly and same-port only.
+
+The candidate also carries the 24 December security review batch: finite
+64 MiB request-body bounds with 64 KiB unlock/admin-form limits and read
+deadlines, POST-based Origin-validated sign-out, a precomputed
+Content-Security-Policy, Host validation before the image-file URL echo,
+ingest-bounded monitoring memory (series, request rows, history ring, strings,
+ids) with version-cached views, and the unreachable-worker OFFLINE verdict
+(red status dot + exact uppercase label, aria-labelled).
+
+Validation and publication evidence will be recorded here after the release
+workflow completes.
+
 ## 0.2.5 — 23 December 2026
 
 Published [GitHub release v0.2.5](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.5)

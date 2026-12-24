@@ -57,6 +57,13 @@
 //                      never persists
 //   public-disabled-modal owner disables monitoring while the public modal
 //                      is open: close, clear, remove controls, say so
+//   admin-offline      unreachable worker over stale telemetry: the exact red
+//                      "OFFLINE" label (decorative dot before the text,
+//                      aria-label naming the status), no frozen rate
+//                      (security review, 24 December 2026)
+//   admin-offline-recovery the worker becomes reachable again: the live phase
+//                      and rate return and the aria-label is dropped
+//   public-offline     the same OFFLINE verdict on the anonymous snapshot
 //
 // P1.5 nav scenarios read SG_NAV_SEED (the raw sessionStorage value for the
 // nav key — seed a refresh) and SG_NAV_NO_STORAGE=1 (unavailable storage).
@@ -428,16 +435,23 @@ el("cfg-details").hidden = true;
 el("meta").className = "bubble bubble-meta";
 el("streams").className = "bubble bubble-streams";
 // P1.5 nav persistence: mirror the docked action group with the Sign out
-// control so the harness can click it and prove logout clears the persisted
-// navigation state (P1.5 layout: the anchor is button-styled and carries no
-// verbose session description).
+// control so the harness can drive it and prove logout clears the persisted
+// navigation state. Sign out is a POST form (security review, 24 December
+// 2026): the page clears on the form's submit event before the native form
+// navigation, so the harness dispatches "submit" on the form exactly like a
+// browser click on the submit button.
 const sessionBar = new Element("span");
 sessionBar.setAttribute("class", "topbar-actions");
-const signOutLink = new Element("a");
-signOutLink.setAttribute("href", "/admin/logout");
-signOutLink.setAttribute("class", "btn btn-signout");
-signOutLink.appendChild(new TextNode("Sign out"));
-sessionBar.appendChild(signOutLink);
+const signOutForm = new Element("form");
+signOutForm.setAttribute("method", "post");
+signOutForm.setAttribute("action", "/admin/logout");
+signOutForm.setAttribute("class", "signout-form");
+const signOutButton = new Element("button");
+signOutButton.setAttribute("type", "submit");
+signOutButton.setAttribute("class", "btn btn-signout");
+signOutButton.appendChild(new TextNode("Sign out"));
+signOutForm.appendChild(signOutButton);
+sessionBar.appendChild(signOutForm);
 elements["session"] = sessionBar;
 
 // Owner directive (23 December 2026): mirror the Gateway Settings dialog's
@@ -769,6 +783,31 @@ const PUB_OVERVIEW = {
   }],
   uptime_s: 120, active_streams: 0,
 };
+
+// Security review (24 December 2026): an unreachable worker with retained
+// stale telemetry. The registry state ("unreachable" on the fleet payload)
+// is the source of truth for the red "OFFLINE" label (a decorative CSS dot
+// precedes the exact uppercase text); the stale generating telemetry must
+// NOT read as live (no frozen rate, marked stale beside it).
+function offlineMetrics(name) {
+  return {
+    servers: [{
+      server: name, state: "generating",
+      live_decode_tok_s: 25.0, live_prefill_tok_s: null,
+      engine_version: "mock-0.1", metrics_missing: false, restarts: 0,
+      live: { phase: "generating", queued: 0, prompt_tokens: 100,
+              generated: 500, max_tokens: 1024, elapsed_s: 12.0 },
+      last_request: null, history: [],
+      last_updated: Math.floor(Date.now() / 1000) - 45,   // > 10 s: stale
+    }],
+  };
+}
+
+function unreachableServers(name, models) {
+  const payload = serversWith(name, models);
+  payload.servers[0].state = "unreachable";
+  return payload;
+}
 
 function adminPlan(cfg, servers, metrics) {
   return {
@@ -1247,6 +1286,7 @@ let themeOut = null;
 let settingsOut = null;     // owner directive: the Gateway Settings dialog
 let toggleOut = null;       // owner directive: the monitoring checkbox save
 let pubSettings = null;     // owner directive: public-mode settings dialog
+let offlineOut = null;      // security review: the unreachable-worker label
 let paceOut = null;         // R3: self-paced slow-cycle rendering
 let retryOut = null;        // R3: Retry-After backoff and recovery
 let hungOut = null;         // R3: hung-request bound and recovery
@@ -1386,6 +1426,20 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
     ];
   } else if (scenario === "public-settings") {
     plan = { "/public/overview": [ok(PUB_OVERVIEW)] };
+  } else if (scenario === "admin-offline" || scenario === "admin-offline-recovery") {
+    // Security review (24 December 2026): an unreachable worker with stale
+    // retained telemetry — the registry state is the source of truth for the
+    // red "OFFLINE" label (decorative dot before the exact uppercase text).
+    // The recovery scenario swaps the plan back to a reachable worker
+    // mid-run and re-polls.
+    plan = adminPlan(CFG_OK, unreachableServers("alpha", MODELS),
+                     offlineMetrics("alpha"));
+  } else if (scenario === "public-offline") {
+    // The same verdict on the anonymous snapshot: "health" carries the
+    // registry state, so the public card shows the exact "OFFLINE" too.
+    const overview = JSON.parse(JSON.stringify(PUB_OVERVIEW));
+    overview.servers[0].health = "unreachable";
+    plan = { "/public/overview": [ok(overview)] };
   } else if (scenario === "public-happy" || scenario === "public-fail"
       || scenario === "public-disabled-modal") {
     plan = { "/public/overview": scenario === "public-happy"
@@ -1952,6 +2006,54 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
     fireTick(); await drain();
     kindsOut.recovered_meta = elements["meta"].textContent;
     kindsOut.recovered_banner_class = elements["banner"].className;
+  } else if (scenario === "admin-offline" || scenario === "admin-offline-recovery") {
+    // Security review (24 December 2026): the unreachable worker carries the
+    // exact red "OFFLINE" label over its card (a decorative CSS ::before dot
+    // precedes the text — never in the accessibility tree — and the card
+    // carries an explicit aria-label naming the status); the stale generating
+    // telemetry never reads as live (en-dash rate, stale marker beside the
+    // OFFLINE label); the fleet rates row agrees. Recovery restores the live
+    // phase, the frozen rate and drops the aria-label.
+    const cardText = function () {
+      const card = elements["servers"].querySelector(".worker-card");
+      if (!card) { return null; }
+      const phase = card.querySelector(".wc-phase");
+      return {
+        phase: phase.textContent,
+        phase_class: phase.className,
+        phase_aria: phase.getAttribute("aria-label"),
+        rate: card.querySelector(".wc-rate").textContent,
+        rate_class: card.querySelector(".wc-rate").className,
+        health: card.querySelector(".wc-health").textContent,
+      };
+    };
+    const ratesCell = elements["rates-body"].querySelector("td.wc-offline");
+    offlineOut = {
+      offline: cardText(),
+      rates: elements["rates-body"].innerHTML,
+      rates_offline_cell: ratesCell ? ratesCell.textContent : null,
+      console_errors: consoleErrors.slice(),
+    };
+    if (scenario === "admin-offline-recovery") {
+      plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
+                       metricsWith("alpha"));
+      fireTick(); await drain();
+      offlineOut.recovered = cardText();
+      offlineOut.recovered_rates = elements["rates-body"].innerHTML;
+      const gone = elements["rates-body"].querySelector("td.wc-offline");
+      offlineOut.recovered_rates_offline_cell = gone ? gone.textContent : null;
+    }
+  } else if (scenario === "public-offline") {
+    // The anonymous card carries the same exact "OFFLINE" verdict from the
+    // snapshot's health field, with the same red styling and aria-label.
+    const card = elements["servers"].querySelector(".worker-card");
+    const phase = card ? card.querySelector(".wc-phase") : null;
+    offlineOut = {
+      phase: phase ? phase.textContent : null,
+      phase_class: phase ? phase.className : null,
+      phase_aria: phase ? phase.getAttribute("aria-label") : null,
+      console_errors: consoleErrors.slice(),
+    };
   } else if (scenario === "admin-nav-restore" || scenario === "admin-nav-removed"
              || scenario === "admin-nav-replaced" || scenario === "admin-nav-offline") {
     // The page's own first tick already rendered (and restored) during the
@@ -2016,10 +2118,11 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
     clickOverview();
     await drain();
     steps.after_overview = sessionStorageStub.dump();
-    // Sign out clears the tab's navigation state (P1.5 layout: the Sign out
-    // control is a button-styled anchor in the docked action group).
-    const signOut = documentStub.querySelector('a[href="/admin/logout"]');
-    if (signOut) { signOut.dispatch("click", { target: signOut }); }
+    // Sign out clears the tab's navigation state (P1.5 layout: Sign out is
+    // a POST form — security review, 24 December 2026 — and the page clears
+    // on the form's submit event before the native navigation).
+    const signOut = documentStub.querySelector('form[action="/admin/logout"]');
+    if (signOut) { signOut.dispatch("submit", {}); }
     steps.after_signout = sessionStorageStub.dump();
     navOut = { steps: steps, console_errors: consoleErrors.slice() };
   } else if (scenario === "admin-self-paced" || scenario === "public-self-paced") {
@@ -2102,6 +2205,7 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
   if (settingsOut !== null) { out.settings_modal = settingsOut; }
   if (toggleOut !== null) { out.toggle = toggleOut; }
   if (pubSettings !== null) { out.pub_settings = pubSettings; }
+  if (offlineOut !== null) { out.offline = offlineOut; }
   if (paceOut !== null) { out.pace = paceOut; }
   if (retryOut !== null) { out.retry = retryOut; }
   if (hungOut !== null) { out.hung = hungOut; }

@@ -173,6 +173,18 @@ class RuntimeState:
         """``update`` off the event loop (the write is one small file)."""
         return await asyncio.to_thread(self.update, value)
 
+    def public_warning(self, warning: str | None) -> str | None:
+        """The write warning with the filesystem path replaced by the state
+        file name (security review, 24 December 2026).
+
+        The HTTP surface never carries a path: the detailed warning with the
+        full path stays in the server-side log (the caller logs it) and is
+        available to the local CLI. In-memory states (no path) pass through
+        unchanged."""
+        if not warning or not self._path:
+            return warning
+        return warning.replace(self._path, STATE_FILENAME)
+
     # -- persistence ----------------------------------------------------------
 
     def _persist(self, value: bool) -> None:

@@ -1544,3 +1544,67 @@ def test_config_bubble_restart_required_state(tmp_path):
     assert "[INFO] Restart required for: listen, port." in text
     assert "alpha" in out["servers"]
     assert out["console_errors"] == []
+
+
+# ---------------------------------------------------------------------------
+# Security review (24 December 2026): the unreachable worker's OFFLINE
+# verdict. The server-side health state is the source of truth; the label is
+# the exact uppercase "OFFLINE" preceded by a decorative red status dot (a
+# CSS ::before — never in the accessibility tree) and named explicitly by
+# aria-label. Stale telemetry never reads as live, and recovery restores the
+# live phase.
+# ---------------------------------------------------------------------------
+
+@requires_node
+def test_unreachable_worker_offline_label(tmp_path):
+    """An unreachable worker over stale generating telemetry shows the exact
+    red "OFFLINE" label on its card and in the fleet rates row — no literal
+    asterisk, no frozen rate, the stale marker beside the verdict."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-offline",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    off = out["offline"]["offline"]
+    assert off["phase"] == "OFFLINE"             # exact label, no "*" prefix
+    assert "*" not in off["phase"]
+    assert "wc-offline" in off["phase_class"]    # the red dot + red text
+    assert off["phase_aria"] == "Status: OFFLINE"
+    assert off["rate"] == "\u2013"               # en dash, never frozen
+    assert off["rate_class"] == "wc-rate none"
+    assert "telemetry stale" in off["health"]
+    # The fleet rates row agrees: the phase cell carries the same styling.
+    assert out["offline"]["rates_offline_cell"] == "OFFLINE"
+    assert 'class="wc-offline"' in out["offline"]["rates"]
+    assert out["offline"]["console_errors"] == []
+
+
+@requires_node
+def test_offline_worker_recovery_restores_live_phase(tmp_path):
+    """When the worker becomes reachable again the live phase and rate
+    return, the OFFLINE styling and the aria-label are dropped."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-offline-recovery",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    off = out["offline"]["offline"]
+    assert off["phase"] == "OFFLINE"             # the offline verdict first
+    rec = out["offline"]["recovered"]
+    assert rec["phase"] == "idle"                # live phase restored
+    assert "wc-offline" not in rec["phase_class"]
+    assert rec["phase_aria"] is None             # aria-label dropped
+    assert rec["rate"] == "idle \u2014 no generation"
+    assert out["offline"]["recovered_rates_offline_cell"] is None
+
+
+@requires_node
+def test_public_offline_label(tmp_path):
+    """The anonymous snapshot carries the same exact "OFFLINE" verdict,
+    styling and aria-label (the Monitor components are shared)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("public-offline",
+                       _extract_script(_dashboard_html(True, public_mode=True)),
+                       tmp_path)
+    off = out["offline"]
+    assert off["phase"] == "OFFLINE"
+    assert "*" not in off["phase"]
+    assert "wc-offline" in off["phase_class"]
+    assert off["phase_aria"] == "Status: OFFLINE"
+    assert off["console_errors"] == []

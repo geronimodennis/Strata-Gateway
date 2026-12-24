@@ -523,3 +523,139 @@ async def test_poll_once_auth_failure_leaves_no_metrics(make_config):
     finally:
         await session.close()
         await runner.cleanup()
+
+
+# --- Memory hardening caps (security review, 24 December 2026) --------------
+# Every worker-controlled quantity is hard-capped at ingest, so a hostile or
+# broken worker can never grow the retained buffers, the views or the
+# responses beyond these bounds. The defaults (900 s history at a 1 s
+# interval, the last-12 request rows) are unchanged; the caps only bite past
+# them.
+
+def test_worker_strings_are_truncated_at_ingest():
+    """A worker answering with enormous strings is truncated at ingest: the
+    engine identity, the live phase and every served view carry at most
+    TEXT_MAX characters."""
+    from gateway.metrics import TEXT_MAX
+    c = make_collector()
+    c.apply("a", {"engine": {"version": "v" * 5000, "model": "m" * 5000,
+                             "kv": "k" * 5000},
+                  "live": {"state": "idle", "generated": 0,
+                           "phase": "p" * 5000},
+                  "requests": []}, 1000.0)
+    m = c.metrics_of("a")
+    assert m.engine["version"] == "v" * TEXT_MAX
+    assert m.engine["model"] == "m" * TEXT_MAX
+    assert m.engine["kv"] == "k" * TEXT_MAX
+    assert m.live["phase"] == "p" * TEXT_MAX
+    assert m.engine_version == "v" * TEXT_MAX
+    assert c.admin_view()[0]["engine_version"] == "v" * TEXT_MAX
+
+
+def test_request_rows_are_capped_at_ingest_and_view():
+    """An absurd request list is cut at the inbound cap before normalization;
+    the default sample serves the last rows and the expanded (requests-all)
+    sample never serves more than the retained cap."""
+    from gateway.metrics import (DEFAULT_REQUEST_ROWS, MAX_INBOUND_REQUEST_ROWS,
+                                 REQUESTS_CAP)
+    records = [{"id": f"r{i}", "time": 2000.0 - i, "finish": "stop",
+                "prompt_read": 10, "reused": 0, "output_tokens": 5,
+                "prompt_ms": 100.0, "decode_ms": 50.0,
+                "first_engine_token_s": 0.1}
+               for i in range(MAX_INBOUND_REQUEST_ROWS + 500)]
+    c = make_collector()
+    c.apply("a", {"engine": {"version": "v"},
+                  "live": {"state": "idle", "generated": 0},
+                  "requests": records}, 1000.0)
+    assert len(c.metrics_of("a").requests) == DEFAULT_REQUEST_ROWS
+    c.set_requests_all(True)
+    c.apply("a", {"engine": {"version": "v"},
+                  "live": {"state": "idle", "generated": 0},
+                  "requests": records}, 1001.0)
+    assert len(c.metrics_of("a").requests) == REQUESTS_CAP
+
+
+def test_request_id_set_and_row_ids_are_bounded():
+    """The duplicate-detection id set never grows past its cap (cleared
+    wholesale) and every served row carries a bounded id."""
+    from gateway.metrics import REQUEST_IDS_CAP, REQUEST_ID_MAX
+    c = make_collector()
+    for i in range(REQUEST_IDS_CAP + 5):
+        record = {"id": "x" * 300 + str(i), "time": 900.0 + i,
+                  "finish": "stop", "prompt_read": 10, "reused": 0,
+                  "output_tokens": 5, "prompt_ms": 100.0, "decode_ms": 50.0}
+        c.apply("a", {"engine": {"version": "v"},
+                      "live": {"state": "idle", "generated": 0},
+                      "requests": [record]}, 1000.0 + i)
+    m = c.metrics_of("a")
+    assert len(m._request_ids) <= REQUEST_IDS_CAP
+    for row in m.requests:
+        assert len(row["id"]) <= REQUEST_ID_MAX
+
+
+def test_history_ring_is_hard_capped():
+    """Even an absurd history window cannot retain more than the hard cap."""
+    from gateway.metrics import HISTORY_SAMPLES_CAP
+    c = make_collector(metrics_interval_seconds=1.0, history_seconds=1e6)
+    for i in range(HISTORY_SAMPLES_CAP + 50):
+        c.apply("a", live(), 1000.0 + i)
+    assert len(c.metrics_of("a").history) == HISTORY_SAMPLES_CAP
+
+
+def test_series_values_are_capped_newest_last():
+    """A trend series larger than the cap keeps its newest values only."""
+    from gateway.metrics import SERIES_CAP
+    c = make_collector()
+    c.apply("a", {"engine": {"version": "v"},
+                  "live": {"state": "idle", "generated": 0},
+                  "requests": [],
+                  "history": {"gpu_util": list(range(SERIES_CAP + 200)),
+                              "tok_s": [float(i) for i in range(SERIES_CAP + 200)]}},
+            1000.0)
+    m = c.metrics_of("a")
+    assert len(m.series["gpu_util"]) == SERIES_CAP
+    assert m.series["gpu_util"][-1] == SERIES_CAP + 199   # newest kept
+    assert len(m.series["tok_s"]) == SERIES_CAP
+
+
+async def test_oversized_metrics_response_is_skipped():
+    """The /metrics read is bounded BEFORE parsing: an absurd response is
+    skipped whole (never buffered), an at-or-under-bound one is read."""
+    from gateway.metrics import MAX_METRICS_RESPONSE_BYTES, _read_capped
+
+    class FakeStream:
+        def __init__(self, data):
+            self._data = data
+
+        async def read(self, n):
+            chunk, self._data = self._data[:n], self._data[n:]
+            return chunk
+
+    over = await _read_capped(
+        FakeStream(b"x" * (MAX_METRICS_RESPONSE_BYTES + 1)),
+        MAX_METRICS_RESPONSE_BYTES)
+    assert over is None
+    exact = await _read_capped(
+        FakeStream(b"y" * MAX_METRICS_RESPONSE_BYTES),
+        MAX_METRICS_RESPONSE_BYTES)
+    assert exact == b"y" * MAX_METRICS_RESPONSE_BYTES
+
+
+def test_views_are_version_cached_and_invalidated():
+    """The admin and public views are rebuilt once per sample/config change
+    and shared read-only between callers; a new sample or the requests-all
+    toggle invalidates the cache exactly."""
+    c = make_collector()
+    c.apply("a", live(), 1000.0)
+    v1 = c.admin_view()
+    assert c.admin_view() is v1                  # same cached object
+    p1 = c.public_view()
+    assert c.public_view() is p1
+    c.apply("a", live(generated=1), 1001.0)
+    v2 = c.admin_view()
+    p2 = c.public_view()
+    assert v2 is not v1                          # new sample invalidates
+    assert p2 is not p1
+    c.set_requests_all(True)
+    v3 = c.admin_view()
+    assert v3 is not v2                          # the toggle invalidates too

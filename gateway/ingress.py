@@ -45,6 +45,28 @@ def trusted_ingress(peer: str) -> bool:
     return is_loopback_peer(peer)
 
 
+def client_identity(peer: str, forwarded_for: str | None) -> str:
+    """Per-client identity for bucketing (P0.4/P1.7 centralization, security
+    review 24 December 2026): ONE identity rule shared by the public rate
+    limiter and the proxy's stream slots.
+
+    A trusted (loopback) ingress dials the listener locally and sets
+    ``X-Forwarded-For`` to the real visitor, so its FIRST entry selects the
+    bucket and distinguishes visitors. A direct remote client cannot move
+    its bucket by sending forwarding headers: its untrusted chain is ignored
+    and the socket peer decides. A trusted ingress with no usable chain falls
+    back to its peer, exactly like the rate limiter always did.
+    """
+    peer = (peer or "").strip() or "unknown"
+    if not trusted_ingress(peer):
+        return peer
+    if forwarded_for:
+        first = forwarded_for.split(",")[0].strip()
+        if first:
+            return first
+    return peer
+
+
 def request_is_secure(request) -> bool:
     """True when the request's transport is HTTPS — directly or behind a TLS
     terminating ingress, with explicit peer verification (P0.4/P1.7).

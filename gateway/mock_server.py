@@ -53,6 +53,8 @@ from typing import Any
 
 from aiohttp import web
 
+from .bodylimits import APP_MAX_BODY_BYTES
+
 KEEPALIVE = ": keep-alive\n\n"
 
 
@@ -239,7 +241,12 @@ async def _wait_for_client_or_cancel(request: web.Request, state: MockState) -> 
 
 
 def _make_app(state: MockState) -> web.Application:
-    app = web.Application()
+    # Security review (24 December 2026): the mock stands in for a real
+    # Strata server that accepts the bodies the gateway forwards, so its
+    # body bound matches the gateway's app-wide bound instead of the
+    # 1 MiB aiohttp default — a large-but-valid inference request must
+    # reach the handler, not be refused by the test double.
+    app = web.Application(client_max_size=APP_MAX_BODY_BYTES)
 
     # P0.5: the mock's model-change lock. Model-mutating control actions hold
     # it; identity-critical reads (/health, /v1/models) and the completions'

@@ -79,9 +79,11 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
+from .bodylimits import (APP_MAX_BODY_BYTES, BodyTimeout, BodyTooLarge,
+                         read_bounded_form, read_bounded_json)
 from .config import DEFAULT_PAGE_TITLE, GatewayConfig
-from .dashboard import (DASHBOARD_HTML, DISABLED_HTML, UNLOCK_HTML,
-                        GATEWAY_SETTINGS_SECTION)
+from .dashboard import (CSP_POLICY, DASHBOARD_HTML, DISABLED_HTML,
+                        LOGOUT_HTML, UNLOCK_HTML, GATEWAY_SETTINGS_SECTION)
 from .metrics import MetricsCollector, _asdict, public_live
 from .proxy import GatewayError, Proxy, error_response, new_session
 from .registry import Registry, public_label
@@ -200,15 +202,13 @@ class PublicRateLimiter:
         self._buckets: dict[str, list] = {}    # ip -> [window_start, count]
 
     def client_key(self, request: web.Request) -> str:
-        peer = request.remote or "unknown"
-        if not _trusted_ingress(request):
-            return peer                        # direct remote client: socket peer
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            first = forwarded.split(",")[0].strip()
-            if first:
-                return first                   # trusted local ingress: visitor
-        return peer
+        # ONE identity rule shared with the proxy's stream slots
+        # (gateway.ingress.client_identity, security review 24 December
+        # 2026): a trusted local ingress distinguishes visitors by its
+        # first X-Forwarded-For entry; a direct remote client is keyed on
+        # its socket peer and a self-asserted chain never moves it.
+        return _client_identity(request.remote or "",
+                                request.headers.get("X-Forwarded-For"))
 
     def allow(self, request: web.Request, limit: int) -> tuple[bool, float]:
         """True when within the limit; otherwise (False, seconds to reset)."""
@@ -318,8 +318,8 @@ def _is_loopback_host(host: str) -> bool:
 
 def _security_headers(headers) -> None:
     """Standard hardening headers on every response (security review,
-    23 December 2026). ``setdefault`` never overwrites an explicit handler
-    value.
+    23 December 2026; CSP 24 December 2026). ``setdefault`` never
+    overwrites an explicit handler value.
 
     - ``X-Content-Type-Options: nosniff`` — the browser must trust the
       declared Content-Type and never sniff a different one.
@@ -329,10 +329,18 @@ def _security_headers(headers) -> None:
       keeps a cross-site frame anonymous; DENY removes the surface entirely.)
     - ``Referrer-Policy: no-referrer`` — no external resource is loaded, so
       the gateway URL never leaks as a referrer.
+    - ``Content-Security-Policy`` — a STATIC, PRECOMPUTED policy (the
+      gateway.dashboard module builds it once at import from the pages'
+      inline script hashes): same-origin plus the exact hashed script
+      blocks, no eval, no external scripts, no inline handlers. One
+      ``setdefault`` on a module constant — no per-request work. Styles
+      keep ``unsafe-inline``: the dashboard paints progress bars with
+      inline style attributes, and a style value is never a script vector.
     """
     headers.setdefault("X-Content-Type-Options", "nosniff")
     headers.setdefault("X-Frame-Options", "DENY")
     headers.setdefault("Referrer-Policy", "no-referrer")
+    headers.setdefault("Content-Security-Policy", CSP_POLICY)
 
 
 def _security_headers_middleware():
@@ -424,20 +432,32 @@ def _unlock_html(error: str = "", page_title: str = DEFAULT_PAGE_TITLE) -> str:
             .replace("{{PAGE_TITLE}}", _html_escape(page_title)))
 
 
+def _logout_html(page_title: str = DEFAULT_PAGE_TITLE) -> str:
+    """The GET sign-out confirmation page (security review, 24 December
+    2026): a cross-site GET can no longer drop the session; this page posts
+    the same-origin logout form instead. The title is substituted last so a
+    configured title containing another placeholder is never rescanned."""
+    return LOGOUT_HTML.replace("{{PAGE_TITLE}}", _html_escape(page_title))
+
+
 # P1.5 layout (22 December 2026): the header carries no verbose session
 # descriptions. The status bubble conveys the viewer's mode; the far-right
 # action group holds only the authentication control (the Fleet rates and
-# Gateway Settings buttons are static template parts). Sign out keeps
-# the GET /admin/logout route; Sign in keeps /admin/unlock and appears only
-# where sign-in is supported — single-port mode; the legacy public-only
-# listener intentionally has no authentication.
+# Gateway Settings buttons are static template parts). Sign out is a POST
+# form (security review, 24 December 2026): the browser's Origin validates
+# the state change server-side and a cross-site GET can no longer sign the
+# owner out; the native form submission needs no script. Sign in keeps
+# /admin/unlock and appears only where sign-in is supported — single-port
+# mode; the legacy public-only listener intentionally has no authentication.
 def _session_html(single_port: bool, public_mode: bool) -> str:
     """The header's far-right authentication control, button-styled."""
     if public_mode:
         if not single_port:
             return ""            # legacy public listener: no unlock offered
         return '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>'
-    return '<a href="/admin/logout" class="btn btn-signout">Sign out</a>'
+    return ('<form method="post" action="/admin/logout" class="signout-form">'
+            '<button type="submit" class="btn btn-signout">Sign out</button>'
+            '</form>')
 
 
 def _status_bubble_html(public_mode: bool) -> str:
@@ -507,6 +527,7 @@ def _monitoring_disabled_html(page_title: str = DEFAULT_PAGE_TITLE,
 # the gateway accepts the protocol that actually arrives and does NOT gate
 # credentials on transport; request_is_secure still mirrors the real
 # transport for the cookie Secure flag and the proxy URL scheme.
+from .ingress import client_identity as _client_identity
 from .ingress import request_is_secure as _request_is_secure
 from .ingress import trusted_ingress as _trusted_ingress_of_peer
 
@@ -660,22 +681,34 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
     async def admin_metrics(request: web.Request) -> web.Response:
         # The row key is the safe display name — it joins the /admin/servers
         # names in the dashboard, so both surfaces carry the same identity.
+        # The cached view rows are shared read-only (metrics.py view cache):
+        # the relabel is a per-request shallow copy, never a mutation of the
+        # cached structure, so /gateway/status keeps reading raw names.
         rows = metrics.admin_view()
-        for row in rows:
-            row["server"] = registry.safe_display_name(row["server"])
-        return web.json_response({"servers": rows})
+        return web.json_response({"servers": [
+            dict(row, server=registry.safe_display_name(row["server"]))
+            for row in rows]})
 
     async def admin_requests_all(request: web.Request) -> web.Response:
         """POST /admin/requests-all — toggle the shared monitoring sample
         between the default last-12 request rows and the worker's retained
         window (L06/M09). One shared flag applies to every viewer: the next
-        poll cycle switches the upstream fetch, never a per-viewer refetch."""
+        poll cycle switches the upstream fetch, never a per-viewer refetch.
+
+        The body is read against a hard bound before parsing (DoS
+        hardening, security review 24 December 2026)."""
         if not _origin_matches_host(request):
             return _no_store(error_response(GatewayError(
                 403, "origin_mismatch",
                 "the request Origin does not match the gateway host")))
         try:
-            body = await request.json()
+            body = await read_bounded_json(request)
+        except BodyTooLarge as exc:
+            return _no_store(error_response(GatewayError(
+                413, "body_too_large", str(exc))))
+        except BodyTimeout as exc:
+            return _no_store(error_response(GatewayError(
+                408, "body_read_timeout", str(exc))))
         except Exception:  # noqa: BLE001 - a non-JSON body toggles off
             body = {}
         on = bool(body.get("all")) if isinstance(body, dict) else False
@@ -703,7 +736,13 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
                     403, "origin_mismatch",
                     "the request Origin does not match the gateway host")))
             try:
-                body = await request.json()
+                body = await read_bounded_json(request)
+            except BodyTooLarge as exc:
+                return _no_store(error_response(GatewayError(
+                    413, "body_too_large", str(exc))))
+            except BodyTimeout as exc:
+                return _no_store(error_response(GatewayError(
+                    408, "body_read_timeout", str(exc))))
             except Exception:  # noqa: BLE001 - a non-JSON body is invalid
                 return _no_store(error_response(GatewayError(
                     400, "invalid_body",
@@ -720,10 +759,15 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
                     400, "invalid_body",
                     "'allow_public_monitoring' must be true or false")))
             saved, warning = await state.update_async(value)
+            if warning:
+                # The detailed warning (with the filesystem path) stays in
+                # the server-side log; the HTTP payload carries the path-free
+                # form only (security review, 24 December 2026).
+                log.warning("runtime state: %s", warning)
             return _no_store(web.json_response({
                 "allow_public_monitoring": state.allow_public_monitoring,
                 "saved": saved,
-                "warning": warning,
+                "warning": state.public_warning(warning),
             }))
         return _no_store(web.json_response({
             "allow_public_monitoring": state.allow_public_monitoring,
@@ -795,7 +839,20 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
             return _no_store(error_response(GatewayError(
                 403, "origin_mismatch",
                 "the request Origin does not match the gateway host")))
-        data = await request.post()
+        # DoS hardening (security review, 24 December 2026): the unauthenticated
+        # form is read against a hard bound BEFORE the body is buffered —
+        # URL-encoded, multipart and chunked bodies alike — with a clean read
+        # deadline so a slow-drip client cannot hold the handler open. The
+        # bound is far below the app-wide bound because the form carries one
+        # short password field.
+        try:
+            data = await read_bounded_form(request)
+        except BodyTooLarge as exc:
+            return _no_store(error_response(GatewayError(
+                413, "body_too_large", str(exc))))
+        except BodyTimeout as exc:
+            return _no_store(error_response(GatewayError(
+                408, "body_read_timeout", str(exc))))
         key = str(data.get("api_key", "")).strip()
         cfg = request.app[CONFIG_KEY].config
         if not key or not hmac.compare_digest(key, cfg.api_key):
@@ -819,19 +876,34 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
         raise response        # aiohttp 3.14: raise HTTPException, don't return
 
     async def logout(request: web.Request) -> web.Response:
-        """GET/POST /admin/logout — drop the session and clear the cookie.
-        Single-port mode returns to public monitoring (P1.7)."""
-        if request.method == "POST" and not _origin_matches_host(request):
-            return _no_store(error_response(GatewayError(
-                403, "origin_mismatch",
-                "the request Origin does not match the gateway host")))
-        token = request.cookies.get(SESSION_COOKIE)
-        if token:
-            request.app[SESSIONS_KEY].drop(token)
-        target = "/dashboard" if single_port else "/admin/unlock"
-        response = web.HTTPFound(target)
-        response.del_cookie(SESSION_COOKIE, path="/")
-        raise response        # aiohttp 3.14: raise HTTPException, don't return
+        """GET/POST /admin/logout — sign out (security review, 24 December
+        2026).
+
+        POST drops the session and clears the cookie, Origin-validated like
+        every other browser state change — this is what the dashboard's Sign
+        out control posts. GET no longer drops the session: a cross-site GET
+        (an ``<img>`` prefetch, a lured link, a warm cache) cannot sign the
+        owner out. It serves a small confirmation page whose form posts the
+        same-origin logout instead, so the GET entry point stays usable
+        without the CSRF logout. Single-port mode returns to public
+        monitoring (P1.7)."""
+        if request.method == "POST":
+            if not _origin_matches_host(request):
+                return _no_store(error_response(GatewayError(
+                    403, "origin_mismatch",
+                    "the request Origin does not match the gateway host")))
+            token = request.cookies.get(SESSION_COOKIE)
+            if token:
+                request.app[SESSIONS_KEY].drop(token)
+            target = "/dashboard" if single_port else "/admin/unlock"
+            response = web.HTTPFound(target)
+            response.del_cookie(SESSION_COOKIE, path="/")
+            raise response        # aiohttp 3.14: raise HTTPException, don't return
+        cfg = request.app[CONFIG_KEY].config
+        return _no_store(web.Response(
+            text=_logout_html(page_title=cfg.page_title),
+            content_type="text/html",
+            headers={"Cache-Control": "no-store"}))
 
     async def gateway_status(request: web.Request) -> web.Response:
         """GET /gateway/status (plan route table): administrator-only
@@ -966,7 +1038,7 @@ def build_private_app(config: GatewayConfig, registry: Registry,
     state = state if state is not None else RuntimeState()
     app = web.Application(middlewares=[_security_headers_middleware(),
                                        _owner_auth_middleware()],
-                          client_max_size=0)  # the proxy enforces its own bound
+                          client_max_size=APP_MAX_BODY_BYTES)
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[SESSIONS_KEY] = SessionStore()
     app[STATE_KEY] = state                # the shared runtime state instance
@@ -1390,7 +1462,7 @@ def build_single_port_app(config: GatewayConfig, registry: Registry,
     state = state if state is not None else RuntimeState()
     app = web.Application(middlewares=[_security_headers_middleware(),
                                        _single_port_middleware()],
-                          client_max_size=0)  # the proxy enforces its own bound
+                          client_max_size=APP_MAX_BODY_BYTES)
     app[CONFIG_KEY] = LiveConfig(config)  # field swapped atomically on reload
     app[SESSIONS_KEY] = SessionStore()
     app[RATE_LIMITER_KEY] = PublicRateLimiter()

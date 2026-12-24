@@ -78,7 +78,7 @@ import aiohttp
 from aiohttp import web
 
 from .config import GatewayConfig
-from .ingress import request_is_secure
+from .ingress import client_identity, request_is_secure
 from .redact import mask_infrastructure, mask_infrastructure_obj
 from .registry import (Registry, Route, ServerUnavailable, StaleIdentity,
                        UnknownModel, WORKER_IDENTITY_OK, WORKER_IDENTITY_STALE,
@@ -334,15 +334,55 @@ def catalog_entry(route: Route) -> dict:
     return entry
 
 
+#: A conservative authority token for the image-file URL echo (security
+#: review, 24 December 2026): host labels of letters, digits, hyphens,
+#: underscores and dots, optional bracketed IPv6, optional port. A malformed
+#: or hostile Host is refused rather than echoed verbatim into the generated
+#: URL; legitimate LAN, tailnet, machine-name and reverse-proxy hosts pass.
+_HOST_TOKEN_RE = re.compile(
+    r"^(?:[a-z0-9_-](?:[a-z0-9_.-]*[a-z0-9_.-])?"
+    r"|\[[0-9a-f:.]+])"
+    r"(?::[0-9]{1,5})?$", re.IGNORECASE)
+
+
+def _safe_host(value: str) -> str:
+    """Validate a Host header (or netloc) for URL echo.
+
+    Returns the normalized ``host[:port]`` (case-folded) when it is a
+    legitimate authority, and an empty string when it is malformed: no
+    value, stray characters, userinfo, an out-of-range or empty port. The
+    port bound (1-65535) is checked separately because a five-digit port can
+    still be invalid."""
+    text = (value or "").strip()
+    if not text or not _HOST_TOKEN_RE.match(text):
+        return ""
+    if ":" in text:
+        # A bracketed IPv6 literal carries its port after the closing
+        # bracket; everything after that is the port.
+        probe = text[text.index("]") + 1:] if "]" in text else text
+        port = probe.rpartition(":")[2]
+        if not port.isdigit() or int(port) > 65535:
+            return ""
+    return text.casefold()
+
+
 def _external_origin(request: web.Request) -> str:
     """The origin clients should use to reach the gateway back (P1.18 image
     file URLs). The scheme is HTTPS only when the request is secure through a
     trusted ingress (P0.4/P1.7: a direct peer's self-asserted
     ``X-Forwarded-Proto`` does not count — gateway.ingress); the host is the
     one the client addressed the gateway with — the same echo the native
-    worker makes from the request Host."""
+    worker makes from the request Host.
+
+    Security review (24 December 2026): the host is VALIDATED before it is
+    echoed (:func:`_safe_host`) — a malformed Host cannot inject structure
+    into the generated URL. When the Host header fails validation the echo
+    falls back to the netloc aiohttp itself derived; when both fail the
+    authority stays empty rather than carrying the malformed value."""
     scheme = "https" if request_is_secure(request) else "http"
-    host = request.headers.get("Host") or request.url.netloc
+    host = _safe_host(request.headers.get("Host") or "")
+    if not host:
+        host = _safe_host(request.url.netloc or "")
     return f"{scheme}://{host}"
 
 
@@ -452,7 +492,15 @@ class Proxy:
     # -- helpers ----------------------------------------------------------
 
     def client_ip(self, request: web.Request) -> str:
-        return request.remote or "unknown"
+        # ONE identity rule shared with the public rate limiter
+        # (gateway.ingress.client_identity, security review 24 December
+        # 2026): a trusted local ingress (loopback peer — a TLS-terminating
+        # proxy or a same-machine reverse proxy) distinguishes visitors by
+        # its first X-Forwarded-For entry, so stream slots are per real
+        # visitor behind an ingress. A direct remote client keeps its socket
+        # peer: a self-asserted forwarding chain never moves its bucket.
+        return client_identity(request.remote or "",
+                               request.headers.get("X-Forwarded-For"))
 
     def _acquire_stream_slot(self, ip: str) -> None:
         count = self._streams_per_ip.get(ip, 0)

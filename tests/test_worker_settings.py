@@ -6,6 +6,7 @@ GET/POST /config serves runconfig keys where POST applies ``{"set": {...}}``
 for the named keys only. Every write goes to the stub; no live worker, live
 settings or inference is touched.
 """
+import json
 from types import SimpleNamespace
 
 import aiohttp
@@ -75,18 +76,35 @@ def stub_app(state):
 
 
 class FakeRequest:
-    """Minimal request surface for WorkerSettings.handle (query/headers/json)."""
+    """Minimal request surface for WorkerSettings.handle (query/headers/json).
+
+    Security review (24 December 2026): the adapter reads bodies through
+    ``gateway.bodylimits.read_bounded_json``, which needs the aiohttp
+    request surface (``content_length`` and a byte ``read()``) — the fake
+    carries both so the bounded path is exercised exactly as in production.
+    """
 
     def __init__(self, method="GET", server=None, headers=None, body=None):
         self.method = method
         self.query = {} if server is None else {"server": server}
         self.headers = headers or {}
         self._body = body
+        if body is None:
+            self._raw = None
+            self.content_length = None
+        else:
+            self._raw = json.dumps(body).encode("utf-8")
+            self.content_length = len(self._raw)
 
     async def json(self):
         if self._body is None:
             raise ValueError("no body")
         return self._body
+
+    async def read(self):
+        if self._raw is None:
+            raise ValueError("no body")
+        return self._raw
 
 
 async def make_settings(make_config):

@@ -43,6 +43,9 @@ from collections import OrderedDict
 
 import aiohttp
 
+from .bodylimits import (ADMIN_JSON_MAX_BYTES, BodyTimeout, BodyTooLarge,
+                         read_bounded_json)
+
 log = logging.getLogger("gateway.worker_settings")
 
 #: Shared client defaults (native GET/POST /settings). The worker replaces the
@@ -220,9 +223,16 @@ class WorkerSettings:
         if request.headers.get("X-Strata-Confirm") != "worker-settings":
             raise Problem(400, "confirm_header_required",
                           "send X-Strata-Confirm: worker-settings to confirm a write")
+        # Bounded body read (DoS hardening, security review 24 December 2026):
+        # the settings payload is a small option object; it is refused against
+        # a hard bound before buffering and parsed under a read deadline.
         try:
-            body = await request.json()
-        except (json.JSONDecodeError, Exception):
+            body = await read_bounded_json(request, ADMIN_JSON_MAX_BYTES)
+        except BodyTooLarge as exc:
+            raise Problem(413, "body_too_large", str(exc))
+        except BodyTimeout as exc:
+            raise Problem(408, "body_read_timeout", str(exc))
+        except (json.JSONDecodeError, ValueError):
             raise Problem(400, "invalid_json", "the request body must be JSON")
         if not isinstance(body, dict):
             raise Problem(400, "invalid_body", "the request body must be a JSON object")

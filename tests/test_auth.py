@@ -293,7 +293,9 @@ async def test_session_expiry_and_sign_out(make_config):
                 assert resp.status == 200                  # unlock page
             assert len(store) == 0 or token not in store._sessions
 
-            # Sign-out: fresh session, then logout drops it.
+            # Sign-out: fresh session, then logout drops it (security review,
+            # 24 December 2026: sign-out is POST-based — a cross-site GET no
+            # longer signs the owner out; GET serves a confirmation page).
             async with s.post(h.priv_origin + "/admin/unlock",
                               data={"api_key": "test-owner-key"},
                               allow_redirects=False) as resp:
@@ -301,9 +303,20 @@ async def test_session_expiry_and_sign_out(make_config):
                 token = cookie.split("=", 1)[1].split(";")[0]
             async with s.get(h.priv_origin + "/admin/servers") as resp:
                 assert resp.status == 200
-            async with s.get(h.priv_origin + "/admin/logout",
-                             allow_redirects=False) as resp:
-                assert resp.status in (200, 302, 303)
+            # GET /admin/logout no longer drops the session: it serves the
+            # confirmation page whose form posts the same-origin logout, and
+            # the session stays valid.
+            async with s.get(h.priv_origin + "/admin/logout") as resp:
+                assert resp.status == 200
+                text = await resp.text()
+                assert '<form method="post" action="/admin/logout">' in text
+                assert SESSION_COOKIE not in resp.headers.get("Set-Cookie", "")
+            async with s.get(h.priv_origin + "/admin/servers") as resp:
+                assert resp.status == 200                  # GET kept the session
+            # POST drops the session and redirects.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              allow_redirects=False) as resp:
+                assert resp.status in (302, 303)
                 assert SESSION_COOKIE in resp.headers.get("Set-Cookie", "")
             async with s.get(h.priv_origin + "/admin/servers") as resp:
                 assert resp.status == 401                  # session dropped
@@ -1778,3 +1791,262 @@ async def test_security_headers_single_port_listener(make_config):
                     _assert_sec_headers(r.headers)
     finally:
         await h.close()
+
+
+# ---------------------------------------------------------------------------
+# Security review (24 December 2026): request-body DoS hardening, POST-based
+# sign-out and the precomputed Content-Security-Policy.
+# ---------------------------------------------------------------------------
+
+from gateway.bodylimits import (ADMIN_JSON_MAX_BYTES, APP_MAX_BODY_BYTES,
+                                UNLOCK_MAX_BODY_BYTES)
+
+
+def _multipart_body(value: str, boundary: str = "gateway-test") -> bytes:
+    """One form-data part with the field value, as a browser sends it."""
+    return (f"--{boundary}\r\n"
+            "Content-Disposition: form-data; name=\"api_key\"\r\n\r\n"
+            f"{value}\r\n"
+            f"--{boundary}--\r\n").encode("utf-8")
+
+
+def _post_chunked(s, url, content_type, chunks, headers=None):
+    """POST a chunked body (no Content-Length) from an async generator; the
+    aiohttp request object is both awaitable and an async context manager."""
+    async def body():
+        for chunk in chunks:
+            yield chunk
+    return s.post(url, data=body(),
+                  headers={"Content-Type": content_type, **(headers or {})},
+                  allow_redirects=False)
+
+
+async def test_oversized_unlock_bodies_rejected(make_config):
+    """The unauthenticated unlock form is bounded well below the app bound:
+    URL-encoded, multipart AND chunked bodies over 64 KiB are refused with a
+    structured 413 before the body is buffered past the bound, and a valid
+    (small) unlock still works afterwards."""
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        big = "k" * (UNLOCK_MAX_BODY_BYTES + 4096)
+        async with aiohttp.ClientSession() as s:
+            # URL-encoded with Content-Length: refused before any buffering.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": big},
+                              allow_redirects=False) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            # Multipart with Content-Length.
+            boundary = "gateway-test"
+            async with s.post(
+                    h.priv_origin + "/admin/unlock",
+                    data=_multipart_body(big, boundary),
+                    headers={"Content-Type":
+                             f"multipart/form-data; boundary={boundary}"},
+                    allow_redirects=False) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            # Chunked URL-encoded (no Content-Length): bounded by the stream.
+            async with _post_chunked(s, h.priv_origin + "/admin/unlock",
+                                     "application/x-www-form-urlencoded",
+                                     [b"api_key=", big.encode()]) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            # Chunked multipart (no Content-Length).
+            async with _post_chunked(
+                    s, h.priv_origin + "/admin/unlock",
+                    f"multipart/form-data; boundary={boundary}",
+                    [_multipart_body(big, boundary)[:4096],
+                     _multipart_body(big, boundary)[4096:]]) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            # A valid small unlock still works (the bound is generous).
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              allow_redirects=False) as r:
+                assert r.status in (200, 302, 303)
+                assert SESSION_COOKIE in r.headers.get("Set-Cookie", "")
+    finally:
+        await h.close()
+
+
+async def test_oversized_admin_json_rejected(make_config):
+    """The admin JSON routes (/admin/state, /admin/requests-all, the worker
+    settings/config adapters) parse bodies against a hard bound: oversized
+    bodies are refused with a structured 413, and valid small bodies still
+    apply."""
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        padding = "x" * (ADMIN_JSON_MAX_BYTES + 4096)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.priv_origin + "/admin/state",
+                              headers=AUTH,
+                              json={"allow_public_monitoring": True,
+                                    "pad": padding}) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            async with s.post(h.priv_origin + "/admin/requests-all",
+                              headers=AUTH,
+                              json={"all": True, "pad": padding}) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            async with s.post(
+                    h.priv_origin + "/admin/worker/settings?server=alpha",
+                    headers={**AUTH, "X-Strata-Confirm": "worker-settings"},
+                    json={"confirm": True, "revision": 0,
+                          "changes": {"temperature": 0.7, "pad": padding}}) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            # Chunked JSON (no Content-Length) is bounded by the stream too.
+            async with _post_chunked(s, h.priv_origin + "/admin/state",
+                                     "application/json",
+                                     [b'{"allow_public_monitoring": true,',
+                                      b'"pad":"' + padding.encode() + b'"}'],
+                                     headers=AUTH) as r:
+                assert r.status == 413
+                assert (await r.json())["error"]["code"] == "body_too_large"
+            # Valid small bodies still apply.
+            async with s.post(h.priv_origin + "/admin/state", headers=AUTH,
+                              json={"allow_public_monitoring": True}) as r:
+                assert r.status == 200
+                assert (await r.json())["allow_public_monitoring"] is True
+            async with s.post(h.priv_origin + "/admin/requests-all",
+                              headers=AUTH, json={"all": True}) as r:
+                assert r.status == 200
+                assert (await r.json())["requests_all"] is True
+    finally:
+        await h.close()
+
+
+async def test_app_bound_matches_inference_bound(make_config):
+    """The private and single-port listeners carry a FINITE app-wide body
+    bound equal to the inference bound (64 MiB) — valid inference semantics
+    are unchanged: a large-but-valid body is still served, and the proxy
+    keeps enforcing its own structured bound."""
+    from gateway.proxy import MAX_REQUEST_BYTES
+    assert APP_MAX_BODY_BYTES == MAX_REQUEST_BYTES == 64 * 1024 * 1024
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        # A 1 MiB body (well under both bounds) is served normally.
+        body = {"model": pid("alpha", "qwen4-iq3-s"),
+                "messages": [{"role": "user",
+                              "content": "x" * (1024 * 1024)}]}
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.priv_origin + "/v1/chat/completions",
+                              headers=AUTH, json=body) as r:
+                assert r.status == 200
+    finally:
+        await h.close()
+
+
+async def test_invalid_key_never_reaches_inference(make_config):
+    """A fake or wrong owner key is refused with 401 BEFORE any backend
+    call: the mock's request log stays empty (DoS/auth invariant pinned)."""
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        h.state.request_log.clear()
+        body = {"model": pid("alpha", "qwen4-iq3-s"),
+                "messages": [{"role": "user", "content": "hi"}]}
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.priv_origin + "/v1/chat/completions",
+                              headers={"Authorization": "Bearer wrong"},
+                              json=body) as r:
+                assert r.status == 401
+                assert (await r.json())["error"]["code"] == "unauthorized"
+            async with s.post(h.priv_origin + "/v1/chat/completions",
+                              headers={"x-api-key": "wrong"},
+                              json=body) as r:
+                assert r.status == 401
+            async with s.post(h.priv_origin + "/v1/chat/completions",
+                              json=body) as r:
+                assert r.status == 401
+        posts = [e for e in h.state.request_log if e["method"] == "POST"]
+        assert posts == []                     # the backend never saw a request
+    finally:
+        await h.close()
+
+
+async def test_logout_is_post_based_with_origin_validation(make_config):
+    """Sign-out is POST-based (security review, 24 December 2026): the GET
+    entry point serves a confirmation page and never drops the session (a
+    cross-site GET cannot sign the owner out); the POST drops it, is
+    Origin-validated, and the dashboard's sign-out control is that POST
+    form."""
+    h = await single_harness(make_config,
+                             [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with browser_session() as s:
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              allow_redirects=False) as r:
+                assert r.status in (200, 302, 303)
+            # The dashboard carries the sign-out POST form (no GET link).
+            async with s.get(h.priv_origin + "/dashboard") as r:
+                text = await r.text()
+            assert '<form method="post" action="/admin/logout"' in text
+            assert '<a href="/admin/logout"' not in text
+            # A cross-site GET (no Origin, as a link/img carries) confirms
+            # without dropping the session.
+            async with s.get(h.priv_origin + "/admin/logout") as r:
+                assert r.status == 200
+                assert '<form method="post" action="/admin/logout">' in \
+                    await r.text()
+            async with s.get(h.priv_origin + "/admin/servers") as r:
+                assert r.status == 200                  # session survives GET
+            # The POST is Origin-validated like every other state change.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={"Origin": "https://evil.example"},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            async with s.get(h.priv_origin + "/admin/servers") as r:
+                assert r.status == 200                  # still signed in
+            # Same-origin POST (what the dashboard form sends) drops it.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={"Origin": h.priv_origin},
+                              allow_redirects=False) as r:
+                assert r.status in (302, 303)
+                assert r.headers["Location"] == "/dashboard"
+            async with s.get(h.priv_origin + "/admin/servers") as r:
+                assert r.status == 401                  # session dropped
+    finally:
+        await h.close()
+
+
+async def test_content_security_policy_on_every_listener(make_config):
+    """Every response carries the precomputed CSP: same-origin default,
+    strict script-src with the exact hashed inline blocks (no
+    'unsafe-inline' for scripts), and no per-request policy work."""
+    from gateway.dashboard import CSP_POLICY
+    assert CSP_POLICY.startswith("default-src 'self'; script-src 'self' 'sha256-")
+    assert "'unsafe-inline'" not in CSP_POLICY.split("style-src")[0]
+    assert "frame-ancestors 'none'" in CSP_POLICY
+    assert "object-src 'none'" in CSP_POLICY
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with aiohttp.ClientSession() as s:
+            for origin in (h.priv_origin, h.pub_origin):
+                async with s.get(origin + "/health") as r:
+                    assert r.status == 200
+                    assert r.headers.get("Content-Security-Policy") == CSP_POLICY
+    finally:
+        await h.close()
+
+
+async def test_state_warning_has_no_filesystem_path(make_config):
+    """The HTTP /admin/state warning never carries a filesystem path
+    (security review, 24 December 2026): the path-free form goes to the
+    client and the detailed warning stays server-side only."""
+    import tempfile
+    from pathlib import Path
+
+    from gateway.state import RuntimeState
+    with tempfile.TemporaryDirectory() as tmp:
+        state = RuntimeState(path=str(Path(tmp) / "gateway.state.json"))
+        # A directory as the target makes the atomic write fail.
+        state.update(True)                       # memory-only path first
+        warning = state.public_warning(
+            f"could not save {state._path}: disk full - public monitoring stays disabled")
+        assert str(Path(tmp)) not in warning
+        assert "gateway.state.json" in warning
+        assert state.public_warning(None) is None

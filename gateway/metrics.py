@@ -18,6 +18,7 @@ Plan Phase 4 rules implemented here:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import time
@@ -148,6 +149,60 @@ SERIES_KEYS = ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "cpu",
                "ram_used", "disk_read_mb", "gpu_pcie_rx_mb", "tok_s",
                "prefill_tok_s_mean")
 
+# --- Memory/performance bounds (security review, 24 December 2026) ----------
+# Every worker-controlled quantity is hard-capped at ingest so a hostile or
+# broken worker can never grow the retained buffers, the views or the
+# responses beyond these bounds. The defaults (900 s history at a 1 s
+# interval) are unchanged; the caps only bite past them.
+
+#: Hard cap on any single trend series handed to the browser, independent of
+#: the configured history window (bounded shared history, M09).
+SERIES_CAP = 900
+
+#: Cap on retained request rows served from an expanded (``?requests=all``)
+#: sample. The native keeps up to 500; the gateway never serves more.
+REQUESTS_CAP = 500
+
+#: The native default ``GET /metrics`` sample carries the last 12 request rows;
+#: the gateway bounds its shared copy to the same window unless the owner
+#: requests the expanded retained sample (M09, bounded shared history).
+DEFAULT_REQUEST_ROWS = 12
+
+#: Hard cap on the history ring, independent of the configured window: even
+#: an absurd ``history_seconds`` cannot retain more than this many samples.
+HISTORY_SAMPLES_CAP = 3600
+
+#: Cap on any worker-controlled string (engine model/version, hardware names,
+#: cache events, finish reasons, live values): truncated at ingest so a huge
+#: string never reaches a view or the dashboard.
+TEXT_MAX = 256
+
+#: Cap on a request id kept for duplicate detection and published per row.
+REQUEST_ID_MAX = 128
+
+#: Cap on the number of distinct request ids tracked per worker (the set is
+#: cleared wholesale past the cap — bounded, never growing).
+REQUEST_IDS_CAP = 64
+
+#: Cap on the request rows read from ONE worker sample before normalization.
+#: The native sends newest first and retains at most 500, so the cap never
+#: drops a newer row in practice; an absurd list is cut at ingest instead of
+#: normalized row by row.
+MAX_INBOUND_REQUEST_ROWS = 1000
+
+#: Hard bound on the ``/metrics`` response read BEFORE JSON parsing: a worker
+#: that answers with something absurd is skipped, never buffered whole, and
+#: the raw bytes are never retained (only allowlisted fields are normalized).
+MAX_METRICS_RESPONSE_BYTES = 2 * 1024 * 1024
+
+#: The live fields copied from the worker's ``live`` block (normalized views
+#: type them again on publish; strings are capped at ingest).
+_LIVE_FIELDS = ("phase", "prompt_tokens", "prompt_read",
+                "prompt_total", "generated", "max_tokens",
+                "elapsed_s", "tok_s", "tok_s_mean",
+                "prefill_tok_s_mean", "reused",
+                "tok_s_window_s", "queued", "state")
+
 
 def _num(value):
     """Keep a real number; bools, strings, NaN and infinities become None."""
@@ -166,8 +221,13 @@ def _object(value):
     return value if isinstance(value, dict) else {}
 
 
-def _text(value):
-    return value if isinstance(value, str) else None
+def _text(value, max_len: int = TEXT_MAX):
+    """A worker-controlled string, bounded: None unless it is a str, and
+    truncated to ``max_len`` so a huge string never reaches a view (memory
+    hardening, security review 24 December 2026)."""
+    if not isinstance(value, str):
+        return None
+    return value[:max_len]
 
 
 def _bool(value):
@@ -258,7 +318,8 @@ def _normalize_request(record) -> dict | None:
     if not isinstance(record, dict):
         return None
     out = {
-        "id": str(record["id"]) if record.get("id") is not None else None,
+        "id": str(record["id"])[:REQUEST_ID_MAX]
+        if record.get("id") is not None else None,
         "time": _num(record.get("time")),
         "finish": _text(record.get("finish")),
         "prompt_tokens": _int(record.get("prompt_tokens")),
@@ -298,18 +359,25 @@ def _normalize_series(history) -> dict:
     return out
 
 
-#: Hard cap on any single trend series handed to the browser, independent of
-#: the configured history window (bounded shared history, M09).
-SERIES_CAP = 900
+async def _read_capped(stream, limit: int):
+    """Read a response body up to ``limit`` bytes; None when it exceeds.
 
-#: Cap on retained request rows served from an expanded (``?requests=all``)
-#: sample. The native keeps up to 500; the gateway never serves more.
-REQUESTS_CAP = 500
-
-#: The native default ``GET /metrics`` sample carries the last 12 request rows;
-#: the gateway bounds its shared copy to the same window unless the owner
-#: requests the expanded retained sample (M09, bounded shared history).
-DEFAULT_REQUEST_ROWS = 12
+    The bound is enforced BEFORE parsing (memory hardening, security review
+    24 December 2026): the reader stops at the bound instead of buffering the
+    whole body, so a worker that answers with an absurd payload is skipped
+    and the raw bytes are never retained.
+    """
+    chunks: list = []
+    total = 0
+    while total <= limit:
+        chunk = await stream.read(limit + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > limit:
+        return None
+    return b"".join(chunks)
 
 
 class MetricsCollector:
@@ -333,11 +401,28 @@ class MetricsCollector:
         #: the dashboard's retained-request checkbox sets this, never a per-viewer
         #: full-history fetch.
         self._requests_all = False
+        # Memory/performance (security review, 24 December 2026): version-cached
+        # views. The dashboard polls the admin and public surfaces every cycle;
+        # rebuilding the rows per call duplicated the copy work on every poll.
+        # ``_views_seq`` bumps on every applied sample, config reload, worker
+        # removal and the requests-all toggle — the caches invalidate exactly
+        # when the data or the serving configuration changes, never per request.
+        # The cached rows are shared READ-ONLY between callers; a caller that
+        # relabels or extends a row copies it first (the admin metrics handler
+        # does), so the cache never exposes a mutable object it must keep
+        # consistent.
+        self._views_seq = 0
+        self._admin_cache: tuple[int, list[dict]] | None = None
+        #: (views_seq, registry generation, rows) — the public rows carry the
+        #: registry-supplied opaque label and safe display name, so the
+        #: registry generation is part of their identity.
+        self._public_cache: tuple[int, int, list[dict]] | None = None
 
     def set_requests_all(self, on: bool) -> None:
         """Toggle the shared sample between the default last-12 rows and the
         worker's retained window (bounded, M09)."""
         self._requests_all = bool(on)
+        self._views_seq += 1
 
     # -- lifecycle --------------------------------------------------------
 
@@ -372,6 +457,7 @@ class MetricsCollector:
         names = {s.name for s in config.servers}
         for name in [n for n in self._metrics if n not in names]:
             del self._metrics[name]
+        self._views_seq += 1
 
     async def _run(self) -> None:
         """Converge one self-pacing sampler task per monitored worker (M09).
@@ -474,7 +560,18 @@ class MetricsCollector:
                                          allow_redirects=False) as resp:
                 if resp.status != 200:
                     return
-                payload = await resp.json(content_type=None)
+                # Bounded read BEFORE JSON parsing (memory hardening,
+                # security review 24 December 2026): a worker that answers
+                # with something absurd is skipped, never buffered whole.
+                # The raw bytes are never retained — only the allowlisted
+                # fields normalized below reach a view.
+                data = await _read_capped(resp.content,
+                                          MAX_METRICS_RESPONSE_BYTES)
+                if data is None:
+                    log.debug("metrics of %s: response over %d bytes, skipped",
+                              info.name, MAX_METRICS_RESPONSE_BYTES)
+                    return
+                payload = json.loads(data)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             log.debug("metrics of %s failed: %r", info.name, exc)
             return
@@ -500,6 +597,12 @@ class MetricsCollector:
         live = _object(payload.get("live"))
         requests = payload.get("requests")
         requests = requests if isinstance(requests, list) else []
+        # Bounded ingest (memory hardening, security review 24 December 2026):
+        # an absurd request list is cut at the cap before normalization, so
+        # ingest work is bounded regardless of what the worker answers. The
+        # native sends newest first and retains at most 500 rows, so in
+        # practice the cap never drops a newer row.
+        requests = requests[:MAX_INBOUND_REQUEST_ROWS]
 
         version = _text(engine.get("version"))
         restarted = version and m._last_engine_version and version != m._last_engine_version
@@ -560,12 +663,13 @@ class MetricsCollector:
                     and generated < m._last_generated)):
             m._prev_prompt_read = None
         m.state = state
-        m.live = {k: live.get(k) for k in ("phase", "prompt_tokens", "prompt_read",
-                                           "prompt_total", "generated", "max_tokens",
-                                           "elapsed_s", "tok_s", "tok_s_mean",
-                                           "prefill_tok_s_mean", "reused",
-                                           "tok_s_window_s", "queued", "state")
-                  if k in live}
+
+        def _bounded(value):
+            # Worker-controlled strings are capped at ingest (security review,
+            # 24 December 2026); numbers and booleans pass through typed.
+            return value[:TEXT_MAX] if isinstance(value, str) else value
+
+        m.live = {k: _bounded(live[k]) for k in _LIVE_FIELDS if k in live}
         previous_updated = m.last_updated
         m.last_updated = now
 
@@ -624,20 +728,26 @@ class MetricsCollector:
             m.live_prefill_tok_s = None
         m._prev_prompt_read = prompt_read if state in ("reading", "generating") else None
 
-        # Final per-request phase averages.
-        if newest is not None and str(newest.get("id")) not in m._request_ids:
-            m._request_ids.add(str(newest.get("id")))
-            if len(m._request_ids) > 64:
-                m._request_ids.clear()
-            timing = _request_timing(newest)
-            m.last_request = timing
-            m.metrics_missing = (state == "generating"
-                                 and timing.prompt_ms is None
-                                 and timing.decode_ms is None)
+        # Final per-request phase averages. The id set is bounded (a capped
+        # id, cleared wholesale past REQUEST_IDS_CAP) so a worker cycling ids
+        # can never grow it (memory hardening, 24 December 2026).
+        if newest is not None:
+            rid = str(newest.get("id"))[:REQUEST_ID_MAX]
+            if rid not in m._request_ids:
+                m._request_ids.add(rid)
+                if len(m._request_ids) > REQUEST_IDS_CAP:
+                    m._request_ids.clear()
+                timing = _request_timing(newest)
+                m.last_request = timing
+                m.metrics_missing = (state == "generating"
+                                     and timing.prompt_ms is None
+                                     and timing.decode_ms is None)
 
-        # Bounded history ring.
-        maxlen = max(1, int(self._config.history_seconds
-                            / max(self._config.metrics_interval_seconds, 1e-6)))
+        # Bounded history ring: the configured window, hard-capped so an
+        # absurd history_seconds cannot grow the retained samples.
+        maxlen = min(HISTORY_SAMPLES_CAP,
+                     max(1, int(self._config.history_seconds
+                                 / max(self._config.metrics_interval_seconds, 1e-6))))
         m.history.append(Sample(wall=now, state=state, generated=generated,
                                 prompt_tokens=_int(live.get("prompt_tokens"))))
         while len(m.history) > maxlen:
@@ -748,6 +858,8 @@ class MetricsCollector:
             m.revision = revision
         if seq is not None:
             m._applied_seq = seq
+        # A new sample invalidates the cached views (version bump).
+        self._views_seq += 1
 
     def metrics_of(self, name: str) -> ServerMetrics | None:
         return self._metrics.get(name)
@@ -758,7 +870,18 @@ class MetricsCollector:
     # -- views --------------------------------------------------------------
 
     def admin_view(self) -> list[dict]:
-        """Detailed rows for the private dashboard (versions, ids allowed)."""
+        """Detailed rows for the private dashboard (versions, ids allowed).
+
+        Version-cached (memory/performance, security review 24 December 2026):
+        one build per sample / config / toggle change, shared read-only
+        between every admin caller (``/admin/metrics``, ``/gateway/status``
+        and the dashboard poll). The rows are NOT mutated by the view: a
+        caller that relabels or extends one copies it first, so the cached
+        structure stays consistent for every concurrent reader.
+        """
+        cached = self._admin_cache
+        if cached is not None and cached[0] == self._views_seq:
+            return cached[1]
         out = []
         for m in self._metrics.values():
             out.append({
@@ -784,6 +907,7 @@ class MetricsCollector:
                 "requests_kept": m.requests_kept,
                 "series": {k: list(v) for k, v in m.series.items()},
             })
+        self._admin_cache = (self._views_seq, out)
         return out
 
     def public_view(self) -> list[dict]:
@@ -792,7 +916,17 @@ class MetricsCollector:
         the routing identity; the configured display name is published for
         presentation (owner directive, 19 December 2026), so the raw name is
         no longer strictly internal (plan Phase 5, P0.6 amended).
+
+        Version-cached like :meth:`admin_view`; the registry generation is
+        part of the cache identity because the rows carry the registry-
+        supplied label and display name. Shared read-only (see above).
         """
+        generation = (self._registry.generation()
+                      if self._registry is not None else 0)
+        cached = self._public_cache
+        if (cached is not None and cached[0] == self._views_seq
+                and cached[1] == generation):
+            return cached[2]
         out = []
         for m in self._metrics.values():
             last = m.last_request
@@ -812,6 +946,7 @@ class MetricsCollector:
                 "first_token_latency_s": last.first_token_s if last else None,
                 "updated": m.last_updated,
             })
+        self._public_cache = (self._views_seq, generation, out)
         return out
 
 

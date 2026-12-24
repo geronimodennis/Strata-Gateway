@@ -695,6 +695,78 @@ Strict full suite: **508 passed, 0 failed** with
 `-W error::DeprecationWarning`. Production configuration, runtime state and
 identifier secret were untouched.
 
+### Security review - request-body DoS hardening, monitoring memory and CSP (24 December 2026)
+
+Handoff batch from Dev Ally (unreachable Ally models); completed locally. No
+live Strata probes, no production restarts; the owner's `gateway.json`,
+`gateway.state.json` and identifier secret were untouched.
+
+- [x] `client_max_size=0` replaced with a finite **64 MiB** `APP_MAX_BODY_BYTES`
+  on the private and single-port listeners (`gateway/bodylimits.py`), equal to
+  the proxy's own inference bound. The inference path keeps its streaming
+  `MAX_REQUEST_BYTES` bound untouched, so valid inference semantics are
+  unchanged (`test_app_bound_matches_inference_bound`).
+- [x] Unlock form bounded to **64 KiB** (`UNLOCK_MAX_BODY_BYTES`) — URL-encoded,
+  multipart and chunked bodies refused with a structured 413 before buffering,
+  under a 30 s read deadline (`gateway/bodylimits.py`, `gateway/app.py`).
+- [x] Admin JSON routes (`/admin/state`, `/admin/requests-all`, the worker
+  settings/config adapters) bounded to **64 KiB** (`ADMIN_JSON_MAX_BYTES`);
+  oversized bodies 413, valid small bodies unchanged.
+- [x] Sign-out is POST-based with Origin validation; GET serves a confirmation
+  page whose form posts the same-origin logout — a cross-site GET can no longer
+  sign the owner out (`gateway/app.py`, `LOGOUT_HTML`).
+- [x] Compatible CSP built once from precomputed script hashes at module
+  import (`gateway.dashboard.CSP_POLICY`) — same-origin default, strict
+  `script-src` with the exact hashed inline blocks, no `unsafe-inline` for
+  scripts, `frame-ancestors 'none'`, `object-src 'none'`. One `setdefault` per
+  response; every rendered block on all six page variants matches the policy.
+- [x] Host header validated before the image-file URL echo
+  (`gateway/proxy._safe_host`): malformed userinfo, stray characters and
+  out-of-range ports are refused instead of echoed.
+- [x] One shared client-identity rule (`gateway/ingress.client_identity`) for
+  the public rate limiter and the proxy stream slots.
+- [x] Monitoring memory/performance bounds (`gateway/metrics.py`), all enforced
+  at ingest: `SERIES_CAP=900`, `REQUESTS_CAP=500`, `DEFAULT_REQUEST_ROWS=12`,
+  `HISTORY_SAMPLES_CAP=3600`, `TEXT_MAX=256`, `REQUEST_ID_MAX=128`,
+  `REQUEST_IDS_CAP=64`, `MAX_INBOUND_REQUEST_ROWS=1000`,
+  `MAX_METRICS_RESPONSE_BYTES=2 MiB` (bounded read before parsing; an absurd
+  response is skipped, never buffered). Version-cached admin/public views: one
+  build per sample/config/toggle change, shared read-only — 0.1 µs cached vs
+  13 µs rebuild per call (~89×).
+- [x] `/admin/state` warning carries no filesystem path (path replaced with
+  `gateway.state.json`; the detailed warning stays in the server log).
+- [x] Owner UI correction (25 December 2026): the unreachable-worker label is
+  the exact uppercase **OFFLINE** — no literal `*`; a small circular red status
+  dot (CSS `::before`, decorative) precedes it, matching the status-bubble
+  indicator style, and the card carries `aria-label="Status: OFFLINE"`. The
+  fleet rates row carries the same styling; recovery restores the live phase
+  and drops the label.
+- [x] Mock backend body bound aligned with the gateway's app bound so large
+  valid inference requests reach the handler in tests.
+
+Memory benchmark (hostile worker sample: 100 KB identity strings, 1500 request
+rows with 100 KB text fields, 2000-point series, 10^6 s history window):
+retained ~84.5 KiB versus the normal sample's ~53.7 KiB, admin view 30 KiB;
+sustained 4000 hostile samples retain ~140.7 KiB (ring, rows, strings and ids
+all capped; raw payload bytes never retained). Tests: `tests/test_auth.py`
+(+7), `tests/test_metrics.py` (+7), `tests/test_dashboard.py` (+3, harness
+scenarios `admin-offline`, `admin-offline-recovery`, `public-offline`),
+`tests/test_worker_settings.py` (fake request bounded-read surface),
+`tests/test_public_monitoring.py` (form-tag assertions).
+
+Strict full suite: **518 passed, 0 failed** with
+`-W error::DeprecationWarning`.
+
+### Release candidate 0.2.6 (24 December 2026)
+
+The unlock-flow hardening is packaged as the v0.2.6 release candidate, and the
+24 December security review batch (request-body DoS hardening, monitoring
+memory bounds, CSP, POST sign-out, Host validation) joins the same candidate
+before publication. The version bump is limited to `pyproject.toml`; the
+production gateway configuration, runtime state and identifier secret remain
+untouched. Release publication and PyPI verification remain pending until the
+cross-platform workflow completes.
+
 ### Independent review - 20 December 2026
 
 Release remains blocked. Full suite reported 323 passed in 71.19 s with deprecation warnings promoted to errors. Live read-only checks found three workers. Anonymous admin metrics returned 401. Chrome public monitoring refreshed without observed console errors and the fleet table stopped growing on wide screens. Signed-in browser acceptance remains pending.

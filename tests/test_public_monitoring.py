@@ -283,9 +283,12 @@ async def test_owner_toggle_gates_monitoring_and_persists(make_config,
             assert "var PUBLIC_MODE = true;" in text
             assert "Public monitoring" in text
             # P1.5 layout: the far-right action group carries the Sign in
-            # control (single-port mode) and no sign-out control.
+            # control (single-port mode) and no sign-out control (the sign-out
+            # POST form, security review 24 December 2026, is admin-only —
+            # the JS selector below mentions the route in every mode, so the
+            # rendered form tag is what the assertion must key on).
             assert '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>' in text
-            assert '<a href="/admin/logout" class="btn btn-signout">Sign out</a>' not in text
+            assert '<form method="post" action="/admin/logout"' not in text
             # The owner's own dashboard still renders (admin mode).
             async with s.get(h["priv_origin"] + "/admin",
                              headers=AUTH) as resp:
@@ -401,7 +404,7 @@ async def test_dual_mode_shared_state_gates_public_listener(make_config,
             # action group renders no authentication control at all.
             assert "Public monitoring" in text
             assert '<a href="/admin/unlock" class="btn btn-signin">Sign in</a>' not in text
-            assert '<a href="/admin/logout" class="btn btn-signout">Sign out</a>' not in text
+            assert '<form method="post" action="/admin/logout"' not in text
             async with s.get(h["pub_origin"] + "/public/overview") as resp:
                 assert resp.status == 200
             # And the private listener keeps reporting the shared value.

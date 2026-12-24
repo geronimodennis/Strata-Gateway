@@ -103,6 +103,9 @@ bearer header. Public listeners never expose an unlock or admin route, and
 the pages never show API keys or the raw configuration.
 """
 
+import base64
+import hashlib
+import re
 from pathlib import Path
 
 _logo = Path(__file__).with_name("strata-gateway-logo.svg")
@@ -218,6 +221,48 @@ UNLOCK_HTML = """<!doctype html>
 <footer class="muted">The key is validated once and kept in an HttpOnly session
 cookie &mdash; never in browser storage. API clients keep using the bearer
 header. Sessions expire after 12 hours.</footer>
+</body>
+</html>
+"""
+
+# Security review (24 December 2026): sign-out is POST-based. GET /admin/logout
+# no longer drops the session (a cross-site GET cannot sign the owner out); it
+# serves this confirmation page whose form posts the same-origin logout. The
+# theme script block is byte-identical to the unlock page's, so the CSP
+# script-hash set gains no extra entry.
+LOGOUT_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{PAGE_TITLE}} &mdash; sign out</title>
+<script>\n(function () {\n""" + _THEME_JS + """  wireTheme();\n})();\n</script>
+<style>
+  :root { --bg: #14161a; --surface: #1d2026; --line: #2a2e36;
+          --ink: #d7dae0; --muted: #8a919e; --red: #ff5a6e; }
+  [data-theme="light"] { --bg: #eef0f4; --surface: #ffffff; --line: #c3c9d4;
+          --ink: #171a20; --muted: #4c5566; --red: #c2263a; }
+  body { font-family: Consolas, Cascadia Mono, monospace; background: var(--bg);
+         color: var(--ink); margin: 4rem auto; max-width: 26rem; padding: 0 1rem; }
+  h1 { font-size: 1.15rem; margin-bottom: 0.2rem; }
+  .muted { color: var(--muted); font-size: 0.85rem; }
+  form { margin-top: 1.4rem; }
+  button { padding: 0.5rem 1.4rem; background: var(--surface); color: var(--ink);
+           border: 1px solid #8a3b45; border-radius: 4px; cursor: pointer;
+           font-family: inherit; }
+  button:hover { background: #2d1517; border-color: var(--red); }
+  [data-theme="light"] button:hover { background: #fbeaec; }
+  footer { margin-top: 1.4rem; }
+</style>
+</head>
+<body>
+<h1>{{PAGE_TITLE}}</h1>
+<div class="muted">Sign out of the gateway session on this browser.</div>
+<form method="post" action="/admin/logout">
+  <button type="submit">Sign out</button>
+</form>
+<footer class="muted">Signing out drops the session cookie; the owner key is
+never stored in the browser. Public monitoring is unaffected.</footer>
 </body>
 </html>
 """
@@ -402,15 +447,30 @@ DASHBOARD_HTML = """<!doctype html>
   .wc-rate { font-size: 1.35rem; font-weight: 700; color: var(--ink); }
   .wc-rate.none { color: var(--muted); font-size: 1rem; }
   .wc-meta { color: var(--muted); font-size: 0.8rem; }
+  /* Security review (24 December 2026): an unreachable worker shows the
+     exact uppercase OFFLINE label in red over its card — the server-side
+     health state is the source of truth. A small circular red status dot
+     sits before the label, matching the status bubbles' indicator style
+     (empty-content ::before circle in a palette colour); the dot is
+     decorative, so the accessible name stays the exact label text.
+     var(--red) keeps WCAG AA contrast in both the dark and light palettes. */
+  .wc-offline { color: var(--red); font-weight: 700; }
+  .wc-offline::before { content: ""; display: inline-block; width: 7px;
+                        height: 7px; border-radius: 50%; background: var(--red);
+                        margin-right: 0.35rem; vertical-align: middle; }
   /* Header action controls (P1.5 layout): the Fleet rates button matches
      the Monitor/About/Settings/Overview tab styling; Sign out and Sign in
-     are button-styled anchors with subtle red / blue outlines and hover
-     tints — never bright or destructive-looking. Same height as .tab. */
-  a.btn { display: inline-flex; align-items: center; height: 1.9rem;
+     are button-styled controls with subtle red / blue outlines and hover
+     tints — never bright or destructive-looking. Same height as .tab.
+     Sign out is a POST form (security review, 24 December 2026): the form
+     is layout-invisible and the button carries the styling. */
+  .signout-form { display: inline; margin: 0; }
+  a.btn, button.btn { display: inline-flex; align-items: center; height: 1.9rem;
           padding: 0 0.9rem; border-radius: 6px; border: 1px solid var(--line);
           background: var(--surface-2); color: var(--ink); font-size: 0.85rem;
-          font-family: inherit; text-decoration: none; cursor: pointer; }
-  a.btn:hover { border-color: var(--muted); }
+          font-family: inherit; text-decoration: none; cursor: pointer;
+          appearance: none; }
+  a.btn:hover, button.btn:hover { border-color: var(--muted); }
   .btn-signout { border-color: #8a3b45; color: #ff9aa6; }
   .btn-signout:hover { background: #2d1517; border-color: var(--red); }
   .btn-signin { border-color: #2b5c8f; color: #9cd0ff; }
@@ -814,6 +874,13 @@ DASHBOARD_HTML = """<!doctype html>
   // unit. Units are hidden whenever their value is missing. fnum is the
   // native formatter: locale thousands grouping at the requested precision.
   var DASH = "\u2013";
+
+  // Security review (24 December 2026): the exact uppercase label for an
+  // unreachable worker. The small circular red status dot before it is a
+  // decorative CSS ::before (never in the accessibility tree), so the
+  // accessible name is this text; the card also carries an explicit
+  // aria-label naming the status.
+  var OFFLINE_LABEL = "OFFLINE";
 
   function num(value, digits) {
     return (value === null || value === undefined)
@@ -1345,9 +1412,24 @@ DASHBOARD_HTML = """<!doctype html>
   // generation rate. Fleet rates open from the header button in a modal
   // dialog; the active-stream count lives in the status-row bubble.
   function phaseOf(srv, met) {
+    // Security review (24 December 2026): the server-side health/admission
+    // state is the source of truth for OFFLINE. An unreachable worker shows
+    // the exact uppercase "OFFLINE" label — preceded by its decorative red
+    // status dot — regardless of what stale telemetry claims; reachable
+    // workers keep their live phase. Missing or stale telemetry alone NEVER
+    // makes a worker offline.
+    if (isOffline(srv)) { return OFFLINE_LABEL; }
     if (met && met.live && met.live.phase) { return met.live.phase; }
     if (met && met.state) { return met.state; }
     return (srv && srv.state) || "unknown";
+  }
+
+  function isOffline(srv) {
+    // The fleet payload carries the registry state as "state" in BOTH modes:
+    // the admin /admin/servers payload and the public snapshot's "health"
+    // (mapPublicSnapshot maps it onto "state"). Only "unreachable" — the
+    // server-side admission verdict — counts; the label text is exact.
+    return !!srv && srv.state === "unreachable";
   }
 
   // P1.5 silent updates: each card is built once per worker and patched in
@@ -1402,6 +1484,7 @@ DASHBOARD_HTML = """<!doctype html>
   function updateWorkerCard(refs, srv, met) {
     var name = srv.name || "";
     var phase = phaseOf(srv, met);
+    var offline = isOffline(srv);
     var models = srv.models || [];
     // L02: the model name sits below the header; the opaque public id is
     // published in the About pane's connection details instead. When the
@@ -1412,12 +1495,28 @@ DASHBOARD_HTML = """<!doctype html>
                         : "no models published");
     setText(refs.name, name);
     setText(refs.phase, phase);
+    // Security review (24 December 2026): the unreachable worker carries the
+    // red OFFLINE label over its phase label — the exact uppercase text,
+    // preceded by a decorative red status dot (a CSS ::before, never in the
+    // accessibility tree), with an explicit aria-label naming the status.
+    // Reachable workers keep the neutral phase styling and no aria-label.
+    // The class is written in full every update, so a stale colour can never
+    // survive (silent-update rule).
+    setCls(refs.phase, "wc-meta wc-phase" + (offline ? " wc-offline" : ""));
+    setAttr(refs.phase, "aria-label",
+            offline ? "Status: " + OFFLINE_LABEL : null);
     setText(refs.model, modelText);
     var decode = met ? met.live_decode_tok_s : null;
     var generating = phase === "generating" || phase === "decode"
       || phase === "prefill" || phase === "reading";
     var idleLike = phase === "idle" || phase === "unloaded";
-    if (decode !== null && decode !== undefined && generating) {
+    if (offline) {
+      // No live rate to report: the worker is unreachable and any telemetry
+      // is at best stale. The red OFFLINE label carries the state; the rate
+      // slot stays the en dash, never a frozen last reading.
+      setText(refs.rate, DASH);
+      setCls(refs.rate, "wc-rate none");
+    } else if (decode !== null && decode !== undefined && generating) {
       setText(refs.rate, fnum(decode, 1) + " tok/s");
       setCls(refs.rate, "wc-rate");
     } else if (idleLike) {
@@ -1429,8 +1528,13 @@ DASHBOARD_HTML = """<!doctype html>
       setText(refs.rate, "no current rate");
       setCls(refs.rate, "wc-rate none");
     }
+    // The health row keeps the server-side state as the source of truth; an
+    // unreachable worker with retained telemetry also marks the sample stale
+    // (security review, 24 December 2026) — OFFLINE overrides the activity
+    // label above, and the stale marker sits beside it here.
     var health = (srv.state || "unknown")
-      + (met && met.metrics_missing ? " \u00b7 metrics unavailable" : "");
+      + (met && met.metrics_missing ? " \u00b7 metrics unavailable" : "")
+      + (offline && isStale(met) ? " \u00b7 telemetry stale" : "");
     setText(refs.health, health + " \u00b7 " + models.length
       + " model" + (models.length === 1 ? "" : "s"));
     var isSelected = selected === name;
@@ -1470,16 +1574,27 @@ DASHBOARD_HTML = """<!doctype html>
       }
       var row = fleetRateRows[name];
       if (!row) { row = fleetRateRows[name] = buildRateRow(); }
-      var dec = met && met.live_decode_tok_s !== null
-        && met.live_decode_tok_s !== undefined
-        ? fnum(met.live_decode_tok_s, 1) + " tok/s" : DASH;
-      var pre = met && met.live_prefill_tok_s !== null
-        && met.live_prefill_tok_s !== undefined
-        ? fnum(met.live_prefill_tok_s, 1) + " tok/s" : DASH;
+      // Security review (24 December 2026): an unreachable worker shows the
+      // exact uppercase OFFLINE phase (with its red status dot) and no
+      // frozen rates — the server-side health state is the source of truth,
+      // stale telemetry never reads as live.
+      var offline = isOffline(srv);
+      var dec = offline ? DASH
+        : (met && met.live_decode_tok_s !== null
+          && met.live_decode_tok_s !== undefined
+          ? fnum(met.live_decode_tok_s, 1) + " tok/s" : DASH);
+      var pre = offline ? DASH
+        : (met && met.live_prefill_tok_s !== null
+          && met.live_prefill_tok_s !== undefined
+          ? fnum(met.live_prefill_tok_s, 1) + " tok/s" : DASH);
       var age = sampleAge(met);
       var stale = isStale(met) ? " (telemetry stale)" : "";
       setText(row.cells[0], name);
       setText(row.cells[1], phaseOf(srv, met));
+      // The unreachable row's phase cell carries the same red OFFLINE
+      // styling and status dot as the worker card (the dot is a CSS
+      // ::before; the cell's accessible text is the exact label).
+      setCls(row.cells[1], offline ? "wc-offline" : "");
       setText(row.cells[2], dec);
       setText(row.cells[3], pre);
       setText(row.cells[4], age === null ? DASH : ago(met.last_updated) + stale);
@@ -3871,9 +3986,13 @@ DASHBOARD_HTML = """<!doctype html>
       draftFor(selected, scope)[key] = t.value;
     });
     // P1.5 nav persistence: signing out forgets this tab's navigation state.
-    var signOut = document.querySelector('a[href="/admin/logout"]');
+    // Sign out is a POST form (security review, 24 December 2026): the
+    // browser's Origin validates it server-side and a cross-site GET can no
+    // longer sign the owner out; the submit event fires before the native
+    // form navigation, so clearing here is race-free.
+    var signOut = document.querySelector('form[action="/admin/logout"]');
     if (signOut) {
-      signOut.addEventListener("click", function () { navClear(); });
+      signOut.addEventListener("submit", function () { navClear(); });
     }
   }
 
@@ -4075,3 +4194,57 @@ DISABLED_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+# ------------------------------------------------------------------------------------------------
+# Security review (24 December 2026): a compatible Content-Security-Policy
+# built from PRECOMPUTED script hashes — no per-request work, no nonce
+# bookkeeping, no 'unsafe-inline' for scripts.
+#
+# The pages' inline scripts are static templates; the ONLY server-side
+# substitution inside a script block is the dashboard's PUBLIC_MODE flag,
+# whose two rendered forms ("true" / "false") are both hashed. The unlock,
+# sign-out and disabled pages carry the identical theme snippet (one hash).
+# Styles keep 'unsafe-inline': the dashboard paints progress bars with
+# inline style attributes and inline <style> blocks, and a style value is
+# never a script vector. Script sources stay strict — same-origin plus the
+# exact hashed blocks: no eval, no external scripts, no inline handlers.
+# The policy is one module constant; the app middleware setdefaults it on
+# every response (gateway.app._security_headers).
+# ------------------------------------------------------------------------------------------------
+
+_SCRIPT_BLOCK_RE = re.compile(r"<script>(.*?)</script>", re.S)
+
+
+def _script_hashes() -> list:
+    """The SHA-256 hashes of every inline script block the pages can serve.
+
+    Each template's blocks are extracted as the browser receives them (the
+    raw template minus the server-side substitutions, which for script blocks
+    is only PUBLIC_MODE — both of its rendered forms are hashed). Identical
+    script text is listed once."""
+    hashes = []
+    for template in (UNLOCK_HTML, LOGOUT_HTML, DASHBOARD_HTML, DISABLED_HTML):
+        for script in _SCRIPT_BLOCK_RE.findall(template):
+            if "{{PUBLIC_MODE}}" in script:
+                rendered = (script.replace("{{PUBLIC_MODE}}", "true"),
+                            script.replace("{{PUBLIC_MODE}}", "false"))
+            else:
+                rendered = (script,)
+            for text in rendered:
+                token = "'sha256-" + base64.b64encode(
+                    hashlib.sha256(text.encode("utf-8")).digest()).decode() + "'"
+                if token not in hashes:
+                    hashes.append(token)
+    return hashes
+
+
+CSP_POLICY = ("default-src 'self'; "
+              "script-src 'self' " + " ".join(_script_hashes()) + "; "
+              "style-src 'self' 'unsafe-inline'; "
+              "img-src 'self'; "
+              "font-src 'self'; "
+              "connect-src 'self'; "
+              "form-action 'self'; "
+              "base-uri 'self'; "
+              "frame-ancestors 'none'; "
+              "object-src 'none';")
