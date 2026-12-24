@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 import aiohttp
 
 from .config import GatewayConfig
-from .registry import Registry, ServerState
+from .registry import Registry, ServerState, public_label
 
 log = logging.getLogger("gateway.metrics")
 
@@ -312,6 +312,55 @@ def public_live(live: dict) -> dict:
     return out
 
 
+# --- Public-snapshot sanitisation (moved from gateway.app, 25 December 2026) --
+# These helpers build the per-server public entries consumed by
+# ``MetricsCollector.public_overview``; they live beside the other public
+# allowlists so every public payload is sanitised in one place.
+
+#: P1.7 follow-up: the trend-series cap for the public snapshot — smaller than
+#: the private ``SERIES_CAP`` so the public payload stays light while the
+#: charts still draw (bounded shared history).
+PUBLIC_SERIES_CAP = 120
+
+#: Engine fields withheld from the public snapshot — the raw backend model id
+#: (the approved display label is published via the catalog instead) and the
+#: internal engine version.
+_PUBLIC_ENGINE_FIELDS = ("max_context", "kv_resident", "expert_slots",
+                        "expert_cache_mib", "mtp_max", "lookup", "images", "gen")
+_PUBLIC_ENGINE_LABELS = {
+    "kv": ("int4", "int8", "fp16", "f16", "bf16", "q8_0", "q4_0", "auto"),
+    "spec": ("on", "off", "auto", "mtp", "lookup", "none"),
+    "drafting": ("on", "off", "auto", "mtp", "lookup", "none", "draft", "ngram"),
+    "cvec": ("on", "off", "none"),
+}
+
+
+def _public_engine(engine: dict) -> dict:
+    """The public ``engine`` group: approved fields only, label values matched
+    against the approved vocabulary; anything else becomes ``None``."""
+    result = {key: engine.get(key) for key in _PUBLIC_ENGINE_FIELDS}
+    for key, allowed in _PUBLIC_ENGINE_LABELS.items():
+        value = engine.get(key)
+        numeric = key in ("spec", "cvec") and type(value) is int
+        result[key] = value if numeric or value in allowed else None
+    return result
+
+
+def _public_request_row(timing) -> dict | None:
+    """The last-request timing row without its identifier: request ids and
+    client identifiers stay private; counts, times and rates are anonymized
+    aggregates."""
+    if timing is None:
+        return None
+    row = _asdict(timing)
+    row.pop("id", None)
+    if row["finish"] not in ("stop", "length", "max_tokens", "cancel",
+                             "cancelled", "disconnect", "error", "timeout",
+                             "tool_calls", "done", "eos", "aborted"):
+        row["finish"] = None
+    return row
+
+
 def _normalize_request(record) -> dict | None:
     """One recent-request row with typed, allowlisted fields and a derived
     prefill rate. Returns None for a non-dict record."""
@@ -417,6 +466,14 @@ class MetricsCollector:
         #: registry-supplied opaque label and safe display name, so the
         #: registry generation is part of their identity.
         self._public_cache: tuple[int, int, list[dict]] | None = None
+        #: (views_seq, registry generation, snapshot published_at, rows) — the
+        #: FULL public snapshot entries served by ``/public/overview``. The
+        #: registry ``published_at`` is part of the identity because the
+        #: admission state (health), monitoring flag and routes come from the
+        #: published registry snapshot, which is republished (new timestamp,
+        #: SAME generation) on every discovery cycle — a state transition
+        #: without a config change must invalidate the cache.
+        self._public_overview_cache: tuple | None = None
 
     def set_requests_all(self, on: bool) -> None:
         """Toggle the shared sample between the default last-12 rows and the
@@ -949,6 +1006,96 @@ class MetricsCollector:
         self._public_cache = (self._views_seq, generation, out)
         return out
 
+    def public_overview(self) -> list[dict]:
+        """The FULL sanitized per-server entries for the anonymous
+        ``/public/overview`` snapshot (P1.7), version-cached.
+
+        This is the payload the public dashboard polls every cycle; caching it
+        here means one build per change instead of one rebuild per HTTP request.
+        The allowlist is exactly the server-side public surface: registry
+        labels/revision/admission state/monitoring/routes plus the sanitized
+        monitoring groups — no keys, addresses, raw backend ids, internal
+        versions, prompts, outputs, reasoning, tool content, client ids or raw
+        request rows (see :func:`_public_engine`, :func:`public_live`,
+        :func:`_public_request_row`).
+
+        Cache identity is ``(views_seq, registry generation, snapshot
+        published_at)`` so it invalidates on every metrics sample, config
+        reload / server add-remove (generation + views_seq), AND every registry
+        republished admission-state change (published_at — the generation alone
+        does not move on a state transition without a config change). The rows
+        are shared READ-ONLY between callers; the handler only serializes them.
+        ``uptime_s`` and ``active_streams`` stay per-request in the caller.
+        """
+        snapshot = self._registry.snapshot() if self._registry is not None else None
+        generation = self._registry.generation() if self._registry is not None else 0
+        published_at = snapshot.published_at if snapshot is not None else 0.0
+        cached = self._public_overview_cache
+        if (cached is not None and cached[0] == self._views_seq
+                and cached[1] == generation and cached[2] == published_at):
+            return cached[3]
+        out = []
+        for info in (snapshot.servers if snapshot is not None else ()):
+            m = self._metrics.get(info.name)
+            entry = {
+                # Safe display name: a configured name that carries
+                # infrastructure itself is replaced with the opaque worker
+                # label (owner directive, 20 December 2026).
+                "name": (self._registry.safe_display_name(info.name)
+                         if self._registry is not None else info.name),
+                "server": (self._registry.public_server_label(info.name)
+                           if self._registry is not None else info.name),
+                # P1.5: the opaque worker-revision token — the public page
+                # persists worker identity without the raw origin.
+                "rev": (self._registry.public_server_revision(info.name)
+                        if self._registry is not None else None),
+                "health": info.state.value,
+                "monitoring": info.monitoring,
+                "models": [{"id": r.readable_id or r.public_id,
+                            # Owner decision (21 December 2026): advertise the
+                            # readable public ID by default; the opaque m_ token
+                            # stays a valid routing key. P1.13 revision: the
+                            # client display label with the worker appended.
+                            "name": public_label(r),
+                            "context": r.context,
+                            "output": r.output_limit} for r in info.routes],
+                "decode_tok_s": (round(m.live_decode_tok_s, 1)
+                                 if m and m.live_decode_tok_s is not None else None),
+                "prefill_tok_s": (round(m.live_prefill_tok_s, 1)
+                                  if m and m.live_prefill_tok_s is not None else None),
+            }
+            if m is None:
+                entry["metrics_missing"] = True
+            else:
+                # R2 (P0): every public group is an explicit allowlist with
+                # declared types over the shared sample.
+                entry.update({
+                    "state": m.state,
+                    "metrics_missing": m.metrics_missing,
+                    "last_updated": m.last_updated,
+                    "live_decode_tok_s": m.live_decode_tok_s,
+                    "live_prefill_tok_s": m.live_prefill_tok_s,
+                    "live": public_live(m.live),
+                    "last_request": _public_request_row(m.last_request),
+                    "engine": _public_engine(m.engine),
+                    "hardware": dict(m.hardware),
+                    "totals": dict(m.totals),
+                    "conversation_cache": {
+                        **m.conversation_cache,
+                        "last_event": (m.conversation_cache.get("last_event")
+                                       if m.conversation_cache.get("last_event") in
+                                       ("park", "restore", "evict", "hit", "miss",
+                                        "restored from disk", "parked", "restored",
+                                        "evicted") else None)},
+                    "restarts": m.restarts,
+                    "series": {k: list(v)[-PUBLIC_SERIES_CAP:]
+                               for k, v in m.series.items()},
+                })
+            out.append(entry)
+        self._public_overview_cache = (self._views_seq, generation,
+                                       published_at, out)
+        return out
+
 
 def _asdict(timing: RequestTiming | None):
     if timing is None:
@@ -972,10 +1119,15 @@ def _request_timing(record: dict) -> RequestTiming:
     prompt_ms = _num(record.get("prompt_ms"))
     decode_ms = _num(record.get("decode_ms"))
     first = _num(record.get("first_engine_token_s"))
+    # Ingest caps (security review follow-up, 25 December 2026): the retained
+    # last-request timing carries the SAME bounded id/finish strings as every
+    # other ingest path — ``REQUEST_ID_MAX`` on the id and ``TEXT_MAX`` on the
+    # finish reason — so a worker cannot retain or serve an oversized pair here
+    # while ``_normalize_request`` caps the request rows.
     return RequestTiming(
-        id=str(record.get("id") or ""),
+        id=str(record.get("id") or "")[:REQUEST_ID_MAX],
         time=float(record.get("time") or 0.0),
-        finish=record.get("finish") if isinstance(record.get("finish"), str) else None,
+        finish=_text(record.get("finish")),
         prompt_read=prompt_read,
         reused=reused,
         output_tokens=output,

@@ -695,6 +695,26 @@ Strict full suite: **508 passed, 0 failed** with
 `-W error::DeprecationWarning`. Production configuration, runtime state and
 identifier secret were untouched.
 
+### Release candidate 0.2.7 - post-release security follow-up (25 December 2026)
+
+- [x] Wired the version-cached `MetricsCollector.public_overview()` into
+  `/public/overview`; cache identity includes metrics version, registry
+  generation and registry `published_at`, so normal samples, config changes,
+  server changes and admission-state republishing invalidate correctly.
+- [x] Capped retained `last_request.id` and `last_request.finish` values with
+  the same `REQUEST_ID_MAX` and `TEXT_MAX` limits used by normalized request
+  rows.
+- [x] Replaced the per-route body-limit mutation of aiohttp's private
+  `_client_max_size` with bounded reads through the public request stream API.
+  URL-encoded, multipart, chunked and timeout behavior remain covered.
+- [x] Added 14 regression tests. Focused tests: **128 passed**. Full strict
+  suite: **539 passed, 0 failed** with `-W error::DeprecationWarning`.
+  Compile and `git diff --check` validation also passed. The only warning is
+  the existing local pytest cache permission warning.
+
+The worktree is ready for release packaging; production configuration, runtime
+state and identifier secret remain untouched.
+
 ### Security review - request-body DoS hardening, monitoring memory and CSP (24 December 2026)
 
 Handoff batch from Dev Ally (unreachable Ally models); completed locally. No

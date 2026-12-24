@@ -519,6 +519,45 @@ async def test_public_overview_strictly_validates_worker_payload(make_config,
             await teardown(h)
 
 
+async def test_public_overview_route_reflects_new_samples(make_config,
+                                                          tmp_path):
+    """The public route serves the CACHED snapshot (``public_overview``): a new
+    metrics sample invalidates it and the next poll reflects the new data — no
+    stale payload, and no per-request full rebuild (security review follow-up,
+    25 December 2026)."""
+    h = await stack(make_config, tmp_path)
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h["priv_origin"] + "/admin/state",
+                              json={"allow_public_monitoring": True},
+                              headers=AUTH) as resp:
+                assert (await resp.json())["saved"] is True
+        # Sample A: idle.
+        h["metrics"].apply("alpha", {
+            "engine": {"version": "mock-0.1"},
+            "live": {"state": "idle", "generated": 0, "prompt_tokens": 0},
+            "requests": []}, time.time())
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h["priv_origin"] + "/public/overview") as resp:
+                data = await resp.json()
+        assert data["servers"][0]["state"] == "idle"
+        assert data["servers"][0]["health"] == "ready"
+        # Sample B: generating — the cached snapshot must invalidate.
+        h["metrics"].apply("alpha", {
+            "engine": {"version": "mock-0.1"},
+            "live": {"state": "generating", "generated": 42,
+                     "prompt_tokens": 10},
+            "requests": []}, time.time())
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h["priv_origin"] + "/public/overview") as resp:
+                data = await resp.json()
+        entry = data["servers"][0]
+        assert entry["state"] == "generating"
+        assert entry["live"]["generated"] == 42
+    finally:
+        await teardown(h)
+
+
 async def test_toggle_state_is_gateway_wide_not_per_session(make_config,
                                                              tmp_path):
     """Every browser session and listener sees the SAME state: a second

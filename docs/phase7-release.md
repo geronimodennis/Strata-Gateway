@@ -1,5 +1,14 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.7 — 25 December 2026
+
+Follow-up release for the post-v0.2.6 security review. Public monitoring now
+uses the version-cached public overview in production, retained request timing
+identifiers and finish reasons obey the telemetry string caps, and bounded
+unlock/admin body readers use the public aiohttp stream API rather than a
+private request attribute. Validation and publication evidence will be
+recorded here after the release workflow completes.
+
 ## 0.2.6 — 24 December 2026
 
 Release candidate following the v0.2.5 dashboard release. This release fixes

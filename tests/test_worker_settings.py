@@ -75,13 +75,38 @@ def stub_app(state):
     return app
 
 
+class _FakeStream:
+    """Minimal ``aiohttp.StreamReader`` stand-in: ``read(n)`` returns up to n
+    bytes and ``b""`` past the end, so the bounded reader's public-API drain
+    loop is exercised exactly as against a real request (security review
+    follow-up, 25 December 2026)."""
+
+    def __init__(self, raw: bytes | None):
+        self._raw = raw or b""
+        self._pos = 0
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._pos >= len(self._raw):
+            return b""
+        if n is None or n < 0:
+            chunk = self._raw[self._pos:]
+            self._pos = len(self._raw)
+            return chunk
+        chunk = self._raw[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+
 class FakeRequest:
     """Minimal request surface for WorkerSettings.handle (query/headers/json).
 
     Security review (24 December 2026): the adapter reads bodies through
     ``gateway.bodylimits.read_bounded_json``, which needs the aiohttp
-    request surface (``content_length`` and a byte ``read()``) — the fake
-    carries both so the bounded path is exercised exactly as in production.
+    request surface (``content_length`` and the ``content`` stream) — the
+    fake carries both so the bounded path is exercised exactly as in
+    production. The bounded reader reads ``request.content.read(n)`` (the
+    PUBLIC stream API), so the fake exposes a stream rather than a byte
+    ``read()``.
     """
 
     def __init__(self, method="GET", server=None, headers=None, body=None):
@@ -95,6 +120,7 @@ class FakeRequest:
         else:
             self._raw = json.dumps(body).encode("utf-8")
             self.content_length = len(self._raw)
+        self.content = _FakeStream(self._raw)
 
     async def json(self):
         if self._body is None:

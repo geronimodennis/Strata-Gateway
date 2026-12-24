@@ -84,7 +84,7 @@ from .bodylimits import (APP_MAX_BODY_BYTES, BodyTimeout, BodyTooLarge,
 from .config import DEFAULT_PAGE_TITLE, GatewayConfig
 from .dashboard import (CSP_POLICY, DASHBOARD_HTML, DISABLED_HTML,
                         LOGOUT_HTML, UNLOCK_HTML, GATEWAY_SETTINGS_SECTION)
-from .metrics import MetricsCollector, _asdict, public_live
+from .metrics import MetricsCollector
 from .proxy import GatewayError, Proxy, error_response, new_session
 from .registry import Registry, public_label
 from .reload import DEBOUNCE_SECONDS, ConfigReloader
@@ -1065,132 +1065,24 @@ def build_private_app(config: GatewayConfig, registry: Registry,
     return app
 
 
-#: P1.7 follow-up (21 December 2026): the trend-series cap for the public
-#: snapshot — smaller than the private ``SERIES_CAP`` so the public payload
-#: stays light while the charts still draw (bounded shared history).
-PUBLIC_SERIES_CAP = 120
-
-#: P1.7 follow-up: engine fields withheld from the public snapshot — the raw
-#: backend model id (the approved display label is published via the catalog
-#: instead) and the internal engine version.
-_PUBLIC_ENGINE_FIELDS = ("max_context", "kv_resident", "expert_slots",
-                         "expert_cache_mib", "mtp_max", "lookup", "images", "gen")
-_PUBLIC_ENGINE_LABELS = {
-    "kv": ("int4", "int8", "fp16", "f16", "bf16", "q8_0", "q4_0", "auto"),
-    "spec": ("on", "off", "auto", "mtp", "lookup", "none"),
-    "drafting": ("on", "off", "auto", "mtp", "lookup", "none", "draft", "ngram"),
-    "cvec": ("on", "off", "none"),
-}
-
-
-def _public_engine(engine):
-    result = {key: engine.get(key) for key in _PUBLIC_ENGINE_FIELDS}
-    for key, allowed in _PUBLIC_ENGINE_LABELS.items():
-        value = engine.get(key)
-        numeric = key in ("spec", "cvec") and type(value) is int
-        result[key] = value if numeric or value in allowed else None
-    return result
-
-
-def _public_request_row(timing) -> dict | None:
-    """The last-request timing row without its identifier: request ids and
-    client identifiers stay private; counts, times and rates are anonymized
-    aggregates."""
-    if timing is None:
-        return None
-    row = _asdict(timing)
-    row.pop("id", None)
-    if row["finish"] not in ("stop", "length", "max_tokens", "cancel",
-                             "cancelled", "disconnect", "error", "timeout",
-                             "tool_calls", "done", "eos", "aborted"):
-        row["finish"] = None
-    return row
-
-
-def _public_overview(registry: Registry, metrics: MetricsCollector,
-                     proxy: Proxy) -> dict:
+def _public_overview(metrics: MetricsCollector, proxy: Proxy) -> dict:
     """The allowlisted public snapshot (P1.7 follow-up, 21 December 2026).
 
-    Built from the SAME shared per-worker samples the private views read —
-    one upstream poll per worker feeds every viewer, so anonymous pages
-    never trigger extra worker requests. The pre-existing fields are kept
-    (compatibility); the monitoring fields mirror the admin payload shapes
-    the Monitor renderer already consumes, restricted to the approved
-    allowlist: no keys, addresses, raw backend ids, internal versions,
-    prompts, outputs, reasoning, tool content, client ids or raw request
-    rows. Missing telemetry stays explicit (``metrics_missing``), never
-    synthesized.
+    The per-server entries come from the version-cached
+    ``MetricsCollector.public_overview`` — one build per metrics sample,
+    registry republish or config change instead of one rebuild per HTTP
+    request (security review follow-up, 25 December 2026). ``uptime_s`` and
+    ``active_streams`` are live per-request values and stay computed here, so
+    the cached rows carry only the sampled/registry-derived surface. The
+    allowlist is unchanged: no keys, addresses, raw backend ids, internal
+    versions, prompts, outputs, reasoning, tool content, client ids or raw
+    request rows; missing telemetry stays explicit (``metrics_missing``),
+    never synthesized.
     """
-    snapshot = registry.snapshot()
-    servers = []
-    for info in snapshot.servers:
-        m = metrics.metrics_of(info.name)
-        entry = {
-            # Safe display name: a configured name that carries
-            # infrastructure itself is replaced with the opaque worker
-            # label (owner directive, 20 December 2026).
-            "name": registry.safe_display_name(info.name),
-            "server": registry.public_server_label(info.name),
-            # P1.5: the opaque worker-revision token — the public page
-            # persists worker identity without the raw origin.
-            "rev": registry.public_server_revision(info.name),
-            "health": info.state.value,
-            "monitoring": info.monitoring,
-            "models": [{"id": r.readable_id or r.public_id,
-                        # Owner decision (21 December 2026): advertise the
-                        # readable public ID by default; the opaque m_ token
-                        # stays a valid routing key.
-                        # P1.13 revision: the client display label — the
-                        # approved config label, the native name, or the
-                        # safe native id (registry.public_label), with the
-                        # worker display name appended.
-                        "name": public_label(r),
-                        "context": r.context,
-                        "output": r.output_limit} for r in info.routes],
-            "decode_tok_s": (round(m.live_decode_tok_s, 1)
-                             if m and m.live_decode_tok_s is not None else None),
-            "prefill_tok_s": (round(m.live_prefill_tok_s, 1)
-                              if m and m.live_prefill_tok_s is not None else None),
-        }
-        if m is None:
-            entry["metrics_missing"] = True
-        else:
-            # R2 (P0): every public group is an explicit allowlist with
-            # declared types over the shared sample. ``live`` carries only
-            # the approved fields with matching types (finite numbers, real
-            # strings, real ints — invalid or unexpected values are omitted,
-            # never passed through raw); ``engine``/``hardware``/``totals``/
-            # ``conversation_cache``/``series`` are normalized and typed at
-            # ingest (including the strictly validated PCIe bottleneck
-            # object), so no arbitrary dict, prompt, output, tool content,
-            # credential, address, version, request id or raw error can
-            # reach an anonymous client through any of them.
-            entry.update({
-                "state": m.state,
-                "metrics_missing": m.metrics_missing,
-                "last_updated": m.last_updated,
-                "live_decode_tok_s": m.live_decode_tok_s,
-                "live_prefill_tok_s": m.live_prefill_tok_s,
-                "live": public_live(m.live),
-                "last_request": _public_request_row(m.last_request),
-                "engine": _public_engine(m.engine),
-                "hardware": dict(m.hardware),
-                "totals": dict(m.totals),
-                "conversation_cache": {
-                    **m.conversation_cache,
-                    "last_event": (m.conversation_cache.get("last_event")
-                                   if m.conversation_cache.get("last_event") in
-                                   ("park", "restore", "evict", "hit", "miss", "restored from disk",
-                                    "parked", "restored", "evicted") else None)},
-                "restarts": m.restarts,
-                "series": {k: list(v)[-PUBLIC_SERIES_CAP:]
-                           for k, v in m.series.items()},
-            })
-        servers.append(entry)
     return {
         "uptime_s": round(time.time() - proxy.started_at, 1),
         "active_streams": proxy.active_streams(),
-        "servers": servers,
+        "servers": metrics.public_overview(),
     }
 
 
@@ -1259,7 +1151,7 @@ def build_public_app(config: GatewayConfig, registry: Registry,
         # Server-side allowlist over the shared samples: no keys, addresses,
         # versions, prompts or raw request rows; no-store keeps browsers from
         # serving a stale cached snapshot.
-        return web.json_response(_public_overview(registry, metrics, proxy),
+        return web.json_response(_public_overview(metrics, proxy),
                                  headers={"Cache-Control": "no-store"})
 
     async def public_dashboard(request: web.Request) -> web.Response:
@@ -1482,7 +1374,7 @@ def build_single_port_app(config: GatewayConfig, registry: Registry,
         # Server-side allowlist over the shared samples (no keys, addresses,
         # versions, prompts or raw request rows); no-store keeps browsers
         # from serving a stale cached snapshot.
-        return web.json_response(_public_overview(registry, metrics, proxy),
+        return web.json_response(_public_overview(metrics, proxy),
                                  headers={"Cache-Control": "no-store"})
 
     async def dashboard(request: web.Request) -> web.Response:

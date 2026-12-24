@@ -9,13 +9,23 @@ inference path keeps its own streaming bound in gateway.proxy
 (``MAX_REQUEST_BYTES``) and is deliberately untouched: the proxy reads the
 body with ``iter_chunked``, which the application-wide bound does not cap,
 so valid inference semantics are unchanged.
+
+The bounded read runs entirely on the PUBLIC aiohttp stream API
+(``request.content.read(n)`` — :class:`aiohttp.StreamReader`), so the
+per-route bound is enforced by this module and cannot be silently weakened
+by an aiohttp internal rename. The earlier implementation lowered the
+private ``request._client_max_size`` attribute for the request; when a
+future aiohttp dropped or renamed it the guard no-oped and the 64 KiB
+unlock/admin limits degraded to the app-wide bound. The manual reader
+consults no private attribute at all (security review follow-up,
+25 December 2026).
 """
 from __future__ import annotations
 
 import asyncio
 import json
-
-from aiohttp import web
+import re
+import urllib.parse
 
 #: Gateway-wide request-body bound for the private and single-port
 #: listeners. Equal to the inference bound in gateway.proxy (64 MiB): the
@@ -69,18 +79,110 @@ def _refuse_by_content_length(request, limit: int) -> None:
         raise BodyTooLarge(limit)
 
 
-def _bound_stream(request, limit: int) -> None:
-    """Cap aiohttp's own body readers for THIS request.
+#: Chunk size for the bounded stream reader. ``StreamReader.read(n)`` is the
+#: PUBLIC aiohttp API and honours the explicit ``n`` regardless of the
+#: application-wide ``client_max_size``, so this module is the sole
+#: enforcement of a route's bound (security review follow-up, 25 Dec 2026).
+_READ_CHUNK = 65536
 
-    ``client_max_size`` is an application-wide setting, but the readers
-    honour the per-request attribute at call time (``read``, ``post`` and
-    the multipart reader all read it when invoked), so the unlock and admin
-    helpers bound their own bodies without touching the app-wide bound the
-    inference path relies on. No-op if a future aiohttp renames the
-    attribute — the app-wide bound still applies, only weaker.
+
+async def _read_bounded_raw(request, limit: int) -> bytes:
+    """Read the request body against ``limit`` through the PUBLIC stream API.
+
+    Returns the raw bytes; raises :class:`BodyTooLarge` as soon as the body
+    passes ``limit`` — before buffering further, for Content-Length AND chunked
+    bodies alike — and :class:`BodyTimeout` when it does not arrive within
+    :data:`BODY_READ_TIMEOUT_S`. No private aiohttp attribute is consulted:
+    ``StreamReader.read(n)`` is unaffected by the application bound, so a
+    future aiohttp rename cannot silently weaken this route's limit.
     """
-    if hasattr(request, "_client_max_size"):
-        request._client_max_size = limit
+    chunks: list = []
+    total = 0
+
+    async def _drain():
+        nonlocal total
+        while True:
+            chunk = await request.content.read(_READ_CHUNK)
+            if not chunk:
+                return
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise BodyTooLarge(limit)
+
+    try:
+        await asyncio.wait_for(_drain(), BODY_READ_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise BodyTimeout(limit) from None
+    return b"".join(chunks)
+
+
+#: Content types ``request.post()`` treated as a urlencoded form (an absent
+#: content type is urlencoded too); anything else yields an empty mapping.
+_URLENCODED_TYPES = ("", "application/x-www-form-urlencoded")
+
+
+def _parse_urlencoded(raw: bytes, charset: str) -> dict:
+    """Parse a urlencoded body: the FIRST value per field name, matching the
+    previous ``request.post()`` contract."""
+    out: dict = {}
+    for key, values in urllib.parse.parse_qs(
+            raw.decode(charset, "replace"), keep_blank_values=True).items():
+        if key not in out:
+            out[key] = values[0]
+    return out
+
+
+_BOUNDARY_RE = re.compile(r'boundary="([^"]+)"|boundary=([^;]+)', re.I)
+
+
+def _multipart_boundary(content_type: str) -> str:
+    """The multipart boundary from a Content-Type header (quoted or bare)."""
+    match = _BOUNDARY_RE.search(content_type or "")
+    if not match:
+        return ""
+    return (match.group(1) or match.group(2)).strip()
+
+
+def _parse_multipart(raw: bytes, boundary: str) -> dict:
+    """Parse a buffered multipart/form-data body: the FIRST value per field
+    name. A text field decodes to ``str`` (utf-8); a file field (a
+    ``filename`` parameter) stays ``bytes`` — matching ``request.post()``.
+    An empty dict when the boundary is missing or the body is malformed.
+    """
+    out: dict = {}
+    if not boundary:
+        return out
+    delim = b"--" + boundary.encode("utf-8")
+    for segment in raw.split(delim)[1:]:
+        if segment.startswith(b"--"):
+            break                           # closing boundary marker
+        if segment[:2] == b"\r\n":
+            segment = segment[2:]
+        elif segment[:1] == b"\n":
+            segment = segment[1:]
+        head, sep, body = segment.partition(b"\r\n\r\n")
+        if not sep:
+            head, sep, body = segment.partition(b"\n\n")
+            if not sep:
+                continue
+        name = None
+        has_filename = False
+        for line in head.split(b"\r\n"):
+            low = line.lower()
+            if low.startswith(b"content-disposition:"):
+                match = re.search(rb'name="([^"]*)"', line, re.I)
+                if match:
+                    name = match.group(1).decode("utf-8", "replace")
+                if b"filename=" in low:
+                    has_filename = True
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        elif body.endswith(b"\n"):
+            body = body[:-1]
+        if name is not None and name not in out:
+            out[name] = body if has_filename else body.decode("utf-8", "replace")
+    return out
 
 
 async def read_bounded_form(request, limit: int = UNLOCK_MAX_BODY_BYTES) -> dict:
@@ -89,21 +191,19 @@ async def read_bounded_form(request, limit: int = UNLOCK_MAX_BODY_BYTES) -> dict
     Returns the FIRST value per field name. Raises :class:`BodyTooLarge`
     when the body exceeds the bound (refused before buffering past it, for
     Content-Length and chunked bodies alike) and :class:`BodyTimeout` when
-    it does not arrive within the read deadline.
+    it does not arrive within the read deadline. A content type that is
+    neither urlencoded nor multipart yields an empty dict (matching
+    ``request.post()``).
     """
     _refuse_by_content_length(request, limit)
-    _bound_stream(request, limit)
-    try:
-        data = await asyncio.wait_for(request.post(), BODY_READ_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        raise BodyTimeout(limit) from None
-    except web.HTTPRequestEntityTooLarge:
-        raise BodyTooLarge(limit) from None
-    out: dict = {}
-    for key, value in data.items():
-        if key not in out:
-            out[key] = value
-    return out
+    raw = await _read_bounded_raw(request, limit)
+    content_type = request.content_type or ""
+    if content_type.startswith("multipart/form-data"):
+        return _parse_multipart(
+            raw, _multipart_boundary(request.headers.get("Content-Type", "")))
+    if content_type in _URLENCODED_TYPES:
+        return _parse_urlencoded(raw, request.charset or "utf-8")
+    return {}
 
 
 async def read_bounded_json(request, limit: int = ADMIN_JSON_MAX_BYTES):
@@ -116,11 +216,5 @@ async def read_bounded_json(request, limit: int = ADMIN_JSON_MAX_BYTES):
     worker's or client's imagination.
     """
     _refuse_by_content_length(request, limit)
-    _bound_stream(request, limit)
-    try:
-        raw = await asyncio.wait_for(request.read(), BODY_READ_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        raise BodyTimeout(limit) from None
-    except web.HTTPRequestEntityTooLarge:
-        raise BodyTooLarge(limit) from None
+    raw = await _read_bounded_raw(request, limit)
     return json.loads(raw)

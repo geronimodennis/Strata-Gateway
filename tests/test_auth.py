@@ -1870,6 +1870,27 @@ async def test_oversized_unlock_bodies_rejected(make_config):
         await h.close()
 
 
+async def test_valid_multipart_unlock_works(make_config):
+    """A multipart unlock form (``enctype="multipart/form-data"``) parses
+    through the bounded reader and unlocks the session: the multipart path of
+    the public-API bounded reader is exercised end-to-end, not just at unit
+    level (security review follow-up, 25 December 2026)."""
+    h = await harness(make_config, [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        boundary = "gateway-test"
+        body = _multipart_body("test-owner-key", boundary)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data=body,
+                              headers={"Content-Type":
+                                       f"multipart/form-data; boundary={boundary}"},
+                              allow_redirects=False) as r:
+                assert r.status in (200, 302, 303)
+                assert SESSION_COOKIE in r.headers.get("Set-Cookie", "")
+    finally:
+        await h.close()
+
+
 async def test_oversized_admin_json_rejected(make_config):
     """The admin JSON routes (/admin/state, /admin/requests-all, the worker
     settings/config adapters) parse bodies against a hard bound: oversized

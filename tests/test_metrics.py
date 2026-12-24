@@ -593,6 +593,105 @@ def test_request_id_set_and_row_ids_are_bounded():
         assert len(row["id"]) <= REQUEST_ID_MAX
 
 
+def test_last_request_timing_id_and_finish_are_capped():
+    """The retained last-request timing carries the SAME bounded id/finish
+    strings as every other ingest path — ``REQUEST_ID_MAX`` on the id and
+    ``TEXT_MAX`` on the finish reason — so a worker cannot retain or serve an
+    oversized pair through ``last_request`` while the request rows are capped
+    (security review follow-up, 25 December 2026)."""
+    from gateway.metrics import REQUEST_ID_MAX, TEXT_MAX
+    c = make_collector()
+    c.apply("a", {"engine": {"version": "v"},
+                  "live": {"state": "idle", "generated": 0},
+                  "requests": [{"id": "x" * 5000, "time": 1000.0,
+                                "finish": "stop" * 2000,
+                                "prompt_read": 10, "reused": 0,
+                                "output_tokens": 5, "prompt_ms": 100.0,
+                                "decode_ms": 50.0}]}, 1000.0)
+    m = c.metrics_of("a")
+    assert m.last_request is not None
+    assert len(m.last_request.id) <= REQUEST_ID_MAX
+    assert m.last_request.finish is not None
+    assert len(m.last_request.finish) <= TEXT_MAX
+    # The admin view exposes the same bounded pair.
+    row = c.admin_view()[0]
+    assert len(row["last_request"]["id"]) <= REQUEST_ID_MAX
+    assert row["last_request"]["finish"] is not None
+    assert len(row["last_request"]["finish"]) <= TEXT_MAX
+
+
+def test_public_request_row_drops_id_and_allowlists_finish():
+    """The public last-request row carries no identifier and only allowlisted
+    finish reasons; the bounded id/finish from ``_request_timing`` are
+    anonymized for anonymous viewers."""
+    from gateway.metrics import RequestTiming, _public_request_row
+
+    def timing(finish):
+        return RequestTiming(id="x" * 200, time=1000.0, finish=finish,
+                             prompt_read=10, reused=0, output_tokens=5,
+                             prompt_ms=100.0, decode_ms=50.0,
+                             first_token_s=0.1, prefill_tok_s=100.0,
+                             decode_tok_s=100.0, drafts_offered=1,
+                             drafts_accepted=1)
+
+    row = _public_request_row(timing("stop"))
+    assert row is not None
+    assert "id" not in row                       # identifier never public
+    assert row["finish"] == "stop"               # allowlisted finish kept
+    assert _public_request_row(timing("leak"))["finish"] is None   # dropped
+    assert _public_request_row(None) is None
+
+
+def test_public_overview_is_version_cached():
+    """The full public snapshot is built once per change and shared read-only;
+    a new sample, the requests-all toggle or a config swap invalidates it
+    exactly — no per-request rebuild (security review follow-up)."""
+    c = make_collector()
+    c.apply("a", live(), 1000.0)
+    p1 = c.public_overview()
+    p2 = c.public_overview()
+    assert p1 is p2                              # same cached object
+    c.apply("a", live(state="generating", generated=5), 1001.0)
+    p3 = c.public_overview()
+    assert p3 is not p1                          # new sample invalidates
+    c.set_requests_all(True)
+    p4 = c.public_overview()
+    assert p4 is not p3                          # toggle invalidates
+    c.apply_config(validate_config(
+        {"api_key": "k",
+         "servers": [{"name": "a", "origin": "http://127.0.0.1:9"}]}, env={}))
+    p5 = c.public_overview()
+    assert p5 is not p4                          # config swap invalidates
+
+
+def test_public_overview_invalidates_on_registry_republish():
+    """A registry republished with a NEW timestamp but the SAME generation (an
+    admission-state transition without a config change) invalidates the cached
+    public snapshot — the generation alone does not move on a state transition,
+    so the published timestamp is part of the cache identity."""
+    from gateway.registry import RegistrySnapshot, ServerInfo, ServerState
+    cfg = validate_config({"api_key": "k",
+                           "servers": [{"name": "a",
+                                        "origin": "http://127.0.0.1:9"}]},
+                          env={})
+    registry = Registry(cfg, None, id_secret=ID_SECRET)
+    info = ServerInfo(name="a", origin="http://127.0.0.1:9",
+                      state=ServerState.READY, routes=(), monitoring="ok")
+    registry._publish(RegistrySnapshot(published_at=100.0, servers=(info,),
+                                       routes={}), cfg, registry.generation())
+    c = MetricsCollector(cfg, registry)
+    p1 = c.public_overview()
+    p2 = c.public_overview()
+    assert p1 is p2                              # cached: same gen + published_at
+    assert p1[0]["health"] == "ready"
+    assert p1[0]["server"]                       # opaque label present
+    # Republish with a new timestamp, SAME generation: a state transition.
+    registry._publish(RegistrySnapshot(published_at=200.0, servers=(info,),
+                                       routes={}), cfg, registry.generation())
+    p3 = c.public_overview()
+    assert p3 is not p1                          # published_at moved: rebuilt
+
+
 def test_history_ring_is_hard_capped():
     """Even an absurd history window cannot retain more than the hard cap."""
     from gateway.metrics import HISTORY_SAMPLES_CAP
