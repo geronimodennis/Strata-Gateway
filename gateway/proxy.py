@@ -504,9 +504,13 @@ class Proxy:
 
     def _acquire_stream_slot(self, ip: str) -> None:
         count = self._streams_per_ip.get(ip, 0)
-        if count >= self._config.max_streams_per_ip:
+        limit = self._config.max_streams_per_ip
+        # Inference concurrency is owned by Strata Serve. A zero gateway
+        # limit disables only this duplicate per-client rejection; counts are
+        # still tracked for the dashboard and active-stream telemetry.
+        if limit > 0 and count >= limit:
             raise GatewayError(429, "saturation",
-                              f"too many streams from this client (limit {self._config.max_streams_per_ip})",
+                              f"too many streams from this client (limit {limit})",
                               retry_after=1)
         self._streams_per_ip[ip] = count + 1
 

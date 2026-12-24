@@ -65,7 +65,7 @@ Proposed configuration. Only server origins and stable public labels are require
   "history_seconds": 900,
   "public_requests_per_minute_per_ip": 120,
   "max_public_streams": 32,
-  "max_streams_per_ip": 3,
+  "max_streams_per_ip": 0,
   "api_key": "",
   "discovery_interval_seconds": 10,
   "probe_timeout_seconds": 3,

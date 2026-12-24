@@ -626,6 +626,22 @@ async def test_saturation_per_ip(make_config):
         await h.close()
 
 
+async def test_zero_stream_limit_delegates_concurrency_to_worker(make_config):
+    """A zero gateway per-client limit keeps accounting but does not reject
+    concurrent inference streams; Strata Serve owns admission in this mode."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      max_streams_per_ip=0)
+    try:
+        for _ in range(32):
+            h.proxy._acquire_stream_slot("client")
+        assert h.proxy.active_streams() == 32
+        for _ in range(32):
+            h.proxy._release_stream_slot("client")
+        assert h.proxy.active_streams() == 0
+    finally:
+        await h.close()
+
+
 async def test_body_too_large(make_config, monkeypatch):
     import gateway.proxy as proxy_mod
     monkeypatch.setattr(proxy_mod, "MAX_REQUEST_BYTES", 256)

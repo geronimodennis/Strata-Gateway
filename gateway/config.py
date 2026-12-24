@@ -57,7 +57,10 @@ DEFAULTS = {
     "history_seconds": 900.0,
     "public_requests_per_minute_per_ip": 120,
     "max_public_streams": 32,
-    "max_streams_per_ip": 3,
+    # Inference concurrency is admitted by Strata Serve. Zero disables the
+    # gateway's duplicate per-client cap while retaining active-stream
+    # accounting for monitoring.
+    "max_streams_per_ip": 0,
     "api_key": "",
     # Presentation: the title rendered in the browser tab and the page header
     # of every page. Omitted -> DEFAULT_PAGE_TITLE. Read per request from the
@@ -112,6 +115,15 @@ def _check_positive_number(value, name, *, integer=False, maximum=None):
         raise ConfigError(f"{name} must be an integer, got {value!r}")
     if maximum is not None and value > maximum:
         raise ConfigError(f"{name} too large: {value}")
+    return value
+
+
+def _check_nonnegative_integer(value, name):
+    """Validate an integer setting where zero explicitly disables a cap."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{name} must be a non-negative integer, got {value!r}")
+    if value < 0:
+        raise ConfigError(f"{name} must not be negative, got {value!r}")
     return value
 
 
@@ -416,9 +428,8 @@ def validate_config(data, env=None):
         max_public_streams=int(
             _check_positive_number(merged["max_public_streams"], "max_public_streams", integer=True)
         ),
-        max_streams_per_ip=int(
-            _check_positive_number(merged["max_streams_per_ip"], "max_streams_per_ip", integer=True)
-        ),
+        max_streams_per_ip=_check_nonnegative_integer(
+            merged["max_streams_per_ip"], "max_streams_per_ip"),
         api_key=api_key,
         discovery_interval_seconds=float(
             _check_positive_number(merged["discovery_interval_seconds"], "discovery_interval_seconds")
@@ -578,7 +589,7 @@ def example_config() -> dict:
           "history_seconds": 900,
           "public_requests_per_minute_per_ip": 120,
           "max_public_streams": 32,
-          "max_streams_per_ip": 3,
+          "max_streams_per_ip": 0,
           "api_key": "owner-secret",
           "pageTitle": "Strata Gateway",
           "discovery_interval_seconds": 10,
