@@ -783,6 +783,18 @@ class Registry:
                     # discovery succeeded) must not discard the
                     # discovery-proven catalog.
                     info = ServerInfo(**{**info.__dict__, "consecutive_failures": 1})
+            elif info.state == ServerState.UNLOADED and old is not None and old.routes:
+                # Keep the last-known model identities published while a worker
+                # is temporarily unloaded.  The worker remains visibly
+                # ``unloaded`` and its routes stay pinned to this server, so a
+                # request reaches Strata and receives Strata's own response
+                # instead of becoming a gateway-side ``unknown_model``.
+                info = replace(
+                    info,
+                    routes=old.routes,
+                    last_success=old.last_success,
+                    consecutive_failures=old.consecutive_failures,
+                )
             merged.append(info)
         # Compute the readable IDs and resolved display names for every
         # merged route before publication (owner decision, 21 December
@@ -1166,14 +1178,24 @@ class Registry:
                 pid = public_id(self._id_secret, server_name, model_id)
                 route = self._snapshot.routes.get(pid)
                 if route is None:
-                    # The alias is pinned to this (server, model): a model that
-                    # is not currently served stays stale — never silently
-                    # rebound to a different one.
-                    raise StaleIdentity(
-                        Route(public_id=pid, server=server_name, model_id=model_id),
+                    # The alias is pinned to this (server, model): retain a
+                    # previously discovered route during an outage/unload so
+                    # the request can report the worker's real failure rather
+                    # than becoming an unrelated unknown-model error.
+                    known = next(
+                        (candidate for info in self._snapshot.servers
+                         for candidate in info.routes
+                         if candidate.public_id == pid),
                         None,
-                        message=f"alias {public!r} is pinned to {pid}, "
-                                f"which is not currently served")
+                    )
+                    if known is None:
+                        raise StaleIdentity(
+                            Route(public_id=pid, server=server_name,
+                                  model_id=model_id),
+                            None,
+                            message=f"alias {public!r} is pinned to {pid}, "
+                                    f"which is not currently served")
+                    route = known
             server = self._by_name.get(route.server)
             if (model_guard and server is not None and server.expected_model
                     and route.model_id != server.expected_model):
@@ -1312,11 +1334,23 @@ class Registry:
         route = self._snapshot.readable.get(public_or_alias)
         if route is not None:
             return route
+        # The private model catalog is last-known and stable: a worker outage
+        # or unload must not make an already discovered model disappear.  The
+        # admission path still checks the server state before dispatch.
+        route = next(
+            (candidate for info in self._snapshot.servers
+             for candidate in info.routes
+             if candidate.public_id == public_or_alias
+             or candidate.readable_id == public_or_alias),
+            None,
+        )
+        if route is not None:
+            return route
         pinned = self._alias_targets().get(public_or_alias)
         if pinned is None:
             return None
         pid = public_id(self._id_secret, pinned[0], pinned[1])
-        return self._snapshot.routes.get(pid)
+        return self.catalog_route(pid)
 
     def public_server_label(self, name: str) -> str:
         """The opaque public label for a server (P0.6): public monitoring rows

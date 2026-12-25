@@ -641,7 +641,16 @@ class Proxy:
         switches and worker restarts republish it automatically.
         """
         snapshot = self._registry.snapshot()
-        data = [catalog_entry(route) for route in snapshot.routes.values()]
+        # Keep the last-known catalog stable while a worker is unloaded or
+        # temporarily unreachable. Admission still rejects an unavailable
+        # worker with 503, but clients do not lose their selected model and
+        # turn a real backend failure into a gateway-side 404.
+        routes = {
+            route.public_id: route
+            for info in snapshot.servers
+            for route in info.routes
+        }
+        data = [catalog_entry(route) for route in routes.values()]
         return web.json_response({"object": "list", "data": data})
 
     async def model_detail(self, request: web.Request) -> web.Response:

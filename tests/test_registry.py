@@ -235,7 +235,7 @@ async def test_busy_worker_stays_visible_and_routable(two_servers, make_config):
         await reg.stop()
 
 
-async def test_unloaded_server_loses_routes(two_servers, make_config):
+async def test_unloaded_server_keeps_last_known_routes(two_servers, make_config):
     (origin_a, st_a), (origin_b, _st_b) = two_servers
     cfg = make_config([{"name": "alpha", "origin": origin_a},
                        {"name": "beta", "origin": origin_b}])
@@ -245,9 +245,10 @@ async def test_unloaded_server_loses_routes(two_servers, make_config):
         st_a.loaded = False
         snap = await reg.probe_all()
         assert snap.server("alpha").state == ServerState.UNLOADED
-        assert pid("alpha", "qwen4-iq3-s") not in snap.routes
-        with pytest.raises(UnknownModel):
-            await reg.admit(pid("alpha", "qwen4-iq3-s"))
+        assert pid("alpha", "qwen4-iq3-s") in snap.routes
+        route, server = await reg.admit(pid("alpha", "qwen4-iq3-s"))
+        assert route.model_id == "qwen4-iq3-s"
+        assert server.name == "alpha"
     finally:
         await reg.stop()
 
@@ -685,11 +686,13 @@ async def test_alias_resolves_to_pinned_server_and_model(two_servers, make_confi
         assert route.public_id == pid("alpha", "qwen4-iq3-s")
         assert server.name == "alpha" and server.origin == origin_a
 
-        # Pinned: the backend stops serving the model -> stale, never rebound.
+        # Pinned: the backend stops serving the model -> retain the last-known
+        # route so the request can reach Strata and report its real failure.
         st_a.models = []
         await reg.probe_all()
-        with pytest.raises(StaleIdentity):
-            await reg.admit("fast")
+        route, server = await reg.admit("fast")
+        assert route.model_id == "qwen4-iq3-s"
+        assert server.name == "alpha"
     finally:
         await reg.stop()
 
