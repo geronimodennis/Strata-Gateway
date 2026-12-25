@@ -1,5 +1,24 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.9 — 25 December 2026
+
+This release keeps previously discovered models visible and routable during
+transient discovery timeouts or worker unloads. A known worker is no longer
+marked `OFFLINE` solely because its `/v1/models` probe briefly failed when the
+configured origin is unchanged and the prior route was healthy.
+
+Inference remains a transparent, single-dispatch proxy: backend HTTP statuses,
+error bodies and `Retry-After` headers are preserved, and no automatic retries
+or request replay are introduced. Gateway `503`/`504` responses are reserved
+for cases where no upstream HTTP response exists.
+
+Validation:
+
+- Full strict suite: **551 passed, 0 failed**
+- `-W error::DeprecationWarning`
+- `git diff --check`
+- No production `gateway.json`, runtime state, or identifier secret changes
+
 ## 0.2.8 — 25 December 2026
 
 This release adds the canonical `max_streams_per_client_per_server` setup and

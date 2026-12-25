@@ -1,6 +1,6 @@
 [project]
 name = "strata-gateway"
-version = "0.2.8"
+version = "0.2.9"
 description = "Unify multiple Strata servers into one OpenAI-compatible endpoint with a monitoring dashboard"
 readme = "README.md"
 requires-python = ">=3.12"
