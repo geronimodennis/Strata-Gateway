@@ -200,6 +200,45 @@ def test_bad_numbers_and_ports(overrides):
         validate_config(data, env=ENV)
 
 
+def test_stream_limit_canonical_key_and_zero_default():
+    """Owner decision (25 December 2026): the canonical config name is
+    ``max_streams_per_client_per_server``. Omitted -> 0: unlimited at the
+    gateway, Strata Serve owns admission."""
+    cfg = validate_config(example_config(), env=ENV)
+    assert cfg.max_streams_per_client_per_server == 0
+    data = example_config()
+    data["max_streams_per_client_per_server"] = 3
+    cfg = validate_config(data, env=ENV)
+    assert cfg.max_streams_per_client_per_server == 3
+
+
+def test_stream_limit_legacy_alias_accepted():
+    """The legacy ``max_streams_per_ip`` is accepted as an alias when the
+    canonical key is absent (backward compatibility for existing configs)."""
+    data = example_config()
+    del data["max_streams_per_client_per_server"]
+    data["max_streams_per_ip"] = 5
+    cfg = validate_config(data, env=ENV)
+    assert cfg.max_streams_per_client_per_server == 5
+
+
+def test_stream_limit_both_keys_rejected():
+    """Specifying the canonical key AND the legacy alias is a clear error."""
+    data = example_config()                    # canonical key present (0)
+    data["max_streams_per_ip"] = 1
+    with pytest.raises(ConfigError, match="cannot both be set"):
+        validate_config(data, env=ENV)
+
+
+def test_stream_limit_bad_values_rejected():
+    for value in (-1, 1.5, True, "3"):
+        data = example_config()
+        data["max_streams_per_client_per_server"] = value
+        with pytest.raises(ConfigError,
+                           match="max_streams_per_client_per_server"):
+            validate_config(data, env=ENV)
+
+
 def test_expected_model_rules():
     data = example_config()
     data["servers"] = [{"name": "s", "origin": "http://a:1", "expected_model": "  m  "}]

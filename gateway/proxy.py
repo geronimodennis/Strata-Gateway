@@ -477,7 +477,13 @@ class Proxy:
         self._config = config
         self._registry = registry
         self._session = session
-        self._streams_per_ip: dict[str, int] = {}
+        # Stream counts keyed by (client identity, PINNED server name): the
+        # cap applies per client PER resolved backend server (owner decision,
+        # 25 December 2026). All models on one server share that server's
+        # bucket; the same model on a different server has an independent
+        # bucket. In-flight streams release with the name they were admitted
+        # with — never re-resolved after a reload or removal.
+        self._streams: dict[tuple[str, str], int] = {}
         #: owner key each in-flight stream was admitted with, so a rotation can
         #: revoke exactly the privileged streams that used the old key (P1.3).
         self._stream_keys: dict[asyncio.Task, str] = {}
@@ -497,32 +503,48 @@ class Proxy:
         # 2026): a trusted local ingress (loopback peer — a TLS-terminating
         # proxy or a same-machine reverse proxy) distinguishes visitors by
         # its first X-Forwarded-For entry, so stream slots are per real
-        # visitor behind an ingress. A direct remote client keeps its socket
-        # peer: a self-asserted forwarding chain never moves its bucket.
+        # visitor behind an ingress, counted PER resolved backend server. A
+        # direct remote client keeps its socket peer: a self-asserted
+        # forwarding chain never moves its bucket.
         return client_identity(request.remote or "",
                                request.headers.get("X-Forwarded-For"))
 
-    def _acquire_stream_slot(self, ip: str) -> None:
-        count = self._streams_per_ip.get(ip, 0)
-        limit = self._config.max_streams_per_ip
-        # Inference concurrency is owned by Strata Serve. A zero gateway
-        # limit disables only this duplicate per-client rejection; counts are
-        # still tracked for the dashboard and active-stream telemetry.
+    def _acquire_stream_slot(self, ip: str, server_name: str) -> None:
+        """Admit one stream against the client's PER-SERVER bucket.
+
+        ``server_name`` is the pinned server's config name (``ServerConfig.name``
+        — identical to ``route.server``), resolved at admission under the
+        registry lock. The cap is ONE global scalar
+        (``max_streams_per_client_per_server``, legacy alias
+        ``max_streams_per_ip``) read per admission, so a hot reload applies to
+        the next request while in-flight streams keep their admitted slot.
+        Inference concurrency is owned by Strata Serve; a zero limit disables
+        only this duplicate per-client/per-server rejection — counts are still
+        tracked for the dashboard and active-stream telemetry.
+        """
+        key = (ip, server_name)
+        count = self._streams.get(key, 0)
+        limit = self._config.max_streams_per_client_per_server
         if limit > 0 and count >= limit:
             raise GatewayError(429, "saturation",
                               f"too many streams from this client (limit {limit})",
                               retry_after=1)
-        self._streams_per_ip[ip] = count + 1
+        self._streams[key] = count + 1
 
-    def _release_stream_slot(self, ip: str) -> None:
-        count = self._streams_per_ip.get(ip, 0)
+    def _release_stream_slot(self, ip: str, server_name: str) -> None:
+        """Release one stream. ``server_name`` MUST be the name the stream was
+        admitted with (the pinned server), never a re-resolved one: a reload
+        that renames or removes the server mid-stream must not move the release
+        into another bucket."""
+        key = (ip, server_name)
+        count = self._streams.get(key, 0)
         if count <= 1:
-            self._streams_per_ip.pop(ip, None)
+            self._streams.pop(key, None)
         else:
-            self._streams_per_ip[ip] = count - 1
+            self._streams[key] = count - 1
 
     def active_streams(self) -> int:
-        return sum(self._streams_per_ip.values())
+        return sum(self._streams.values())
 
     def apply_config(self, config: GatewayConfig) -> None:
         """Hot reload: swap the config reference (stream limits apply to the
@@ -741,7 +763,7 @@ class Proxy:
             headers = _upstream_headers(request, server)
             query = request.query_string
 
-            self._acquire_stream_slot(ip)
+            self._acquire_stream_slot(ip, server.name)
             task = asyncio.current_task()
             self._stream_keys[task] = self._config.api_key
             try:
@@ -752,7 +774,7 @@ class Proxy:
                                                  headers, dialect, query)
             finally:
                 self._stream_keys.pop(task, None)
-                self._release_stream_slot(ip)
+                self._release_stream_slot(ip, server.name)
         except GatewayError as exc:
             return error_response(exc)
         except (ConnectionResetError, OSError) as exc:
@@ -1203,7 +1225,7 @@ class Proxy:
             headers = _upstream_headers(request, server)
             query = request.query_string
 
-            self._acquire_stream_slot(ip)
+            self._acquire_stream_slot(ip, server.name)
             task = asyncio.current_task()
             self._stream_keys[task] = self._config.api_key
             try:
@@ -1211,7 +1233,7 @@ class Proxy:
                                                   headers, query)
             finally:
                 self._stream_keys.pop(task, None)
-                self._release_stream_slot(ip)
+                self._release_stream_slot(ip, server.name)
         except GatewayError as exc:
             return error_response(exc)
         except (ConnectionResetError, OSError) as exc:

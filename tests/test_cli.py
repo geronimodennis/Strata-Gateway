@@ -281,8 +281,9 @@ def test_config_path_with_spaces_honoured(tmp_path):
 
 def test_setup_wizard_writes_minimal_config(tmp_path):
     cfg = tmp_path / "gateway.json"
-    # defaults for the listener, generated key, page title, no server, save
-    stdin = FakeStdin(["", "", "2", "", "n", ""])
+    # defaults for the listener, generated key, page title, stream limit,
+    # no server, save
+    stdin = FakeStdin(["", "", "2", "", "", "n", ""])
     config = _load_or_setup(str(cfg), stdin, LOG)
     assert config is not None
     data = json.loads(cfg.read_text(encoding="utf-8"))
@@ -292,6 +293,9 @@ def test_setup_wizard_writes_minimal_config(tmp_path):
     assert "public_read_only_port" not in data
     assert len(data["api_key"]) >= 32          # generated secure key
     assert data["pageTitle"] == "Strata Gateway"   # default title, written
+    # Owner decision (25 December 2026): the stream limit is asked and stored
+    # under the canonical key; the empty answer keeps the default 0.
+    assert data["max_streams_per_client_per_server"] == 0
     assert data["servers"] == []               # zero workers allowed
     # advanced fields default from the schema: not written as placeholders
     assert "metrics_interval_seconds" not in data
@@ -304,8 +308,9 @@ def test_setup_wizard_page_title_written(tmp_path):
     (stripped); an empty answer keeps the schema default (covered by
     test_setup_wizard_writes_minimal_config)."""
     cfg = tmp_path / "gateway.json"
-    # listen default, port default, generated key, custom title, no server, save
-    stdin = FakeStdin(["", "", "2", "  My Lab Gateway  ", "n", ""])
+    # listen default, port default, generated key, custom title, limit
+    # default, no server, save
+    stdin = FakeStdin(["", "", "2", "  My Lab Gateway  ", "", "n", ""])
     out = io.StringIO()
     console = cli.Console(stdin, out, io.StringIO())
     outcome = cli.run_setup(console, str(cfg))
@@ -315,12 +320,49 @@ def test_setup_wizard_page_title_written(tmp_path):
     assert "pageTitle: My Lab Gateway" in out.getvalue()   # shown in summary
 
 
+def test_setup_wizard_stream_limit_persisted_and_summarized(tmp_path):
+    """The wizard asks the inference limit explicitly (owner decision, 25
+    December 2026): a positive value is stored under the CANONICAL key and
+    shown in the redacted summary; the owner key stays shown once."""
+    cfg = tmp_path / "gateway.json"
+    # listen default, port default, generated key, title default, limit 18,
+    # no server, save
+    stdin = FakeStdin(["", "", "2", "", "18", "n", ""])
+    out = io.StringIO()
+    console = cli.Console(stdin, out, io.StringIO())
+    outcome = cli.run_setup(console, str(cfg))
+    assert outcome == "saved"
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert data["max_streams_per_client_per_server"] == 18
+    assert "max_streams_per_client_per_server: 18" in out.getvalue()
+    # the semantics are explained in the wizard output
+    assert "0 = unlimited at the gateway" in out.getvalue()
+    key = data["api_key"]
+    assert out.getvalue().count(key) == 1      # key shown once, redacted in summary
+
+
+def test_setup_wizard_stream_limit_rejects_bad_input(tmp_path):
+    """Negative, fractional and non-numeric answers are rejected by the
+    console validator and re-prompted; the first valid answer is stored."""
+    cfg = tmp_path / "gateway.json"
+    stdin = FakeStdin(["", "", "2", "", "-4", "1.5", "many", "7", "n", ""])
+    out = io.StringIO()
+    console = cli.Console(stdin, out, io.StringIO())
+    outcome = cli.run_setup(console, str(cfg))
+    assert outcome == "saved"
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert data["max_streams_per_client_per_server"] == 7
+    text = out.getvalue()
+    assert "must not be negative" in text       # -4 rejected
+    assert text.count("whole number") == 2      # 1.5 and "many" rejected
+
+
 def test_setup_wizard_8981_opens_only_8981(tmp_path):
     """P1.7 listener gate: selecting 8981 must open only 8981 — no second
     port prompt and no implicit bind. The wizard writes no public port, and
     validation never injects the old implicit 8085."""
     cfg = tmp_path / "gateway.json"
-    stdin = FakeStdin(["", "8981", "2", "", "n", ""])   # listen, ONE port, key, title, no server, save
+    stdin = FakeStdin(["", "8981", "2", "", "", "n", ""])   # listen, ONE port, key, title, limit default, no server, save
     config = _load_or_setup(str(cfg), stdin, LOG)
     assert config is not None
     assert config.port == 8981
@@ -334,7 +376,7 @@ def test_setup_wizard_rejects_bad_port_and_retries(tmp_path):
     """P1.7 listener gate: an out-of-range port (80081) is rejected by the
     wizard before anything is written; the user retries with a valid port."""
     cfg = tmp_path / "gateway.json"
-    stdin = FakeStdin(["", "80081", "8981", "2", "", "n", ""])
+    stdin = FakeStdin(["", "80081", "8981", "2", "", "", "n", ""])
     config = _load_or_setup(str(cfg), stdin, LOG)
     assert config is not None
     assert config.port == 8981
@@ -342,7 +384,7 @@ def test_setup_wizard_rejects_bad_port_and_retries(tmp_path):
 
 def test_generated_key_displayed_once_and_redacted_in_summary(tmp_path):
     cfg = tmp_path / "gateway.json"
-    stdin = FakeStdin(["", "", "2", "", "n", ""])
+    stdin = FakeStdin(["", "", "2", "", "", "n", ""])
     out = io.StringIO()
     console = cli.Console(stdin, out, io.StringIO())
     # drive through run_setup directly to inspect the output
@@ -355,7 +397,7 @@ def test_generated_key_displayed_once_and_redacted_in_summary(tmp_path):
 
 def test_setup_cancelled_leaves_no_file(tmp_path):
     cfg = tmp_path / "gateway.json"
-    stdin = FakeStdin(["", "", "2", "", "n", "n"])   # title default, decline at save
+    stdin = FakeStdin(["", "", "2", "", "", "n", "n"])   # title + limit default, decline at save
     assert _load_or_setup(str(cfg), stdin, LOG) is None
     assert not cfg.exists()
 
@@ -366,6 +408,7 @@ def test_setup_with_first_server(tmp_path):
         "", "",                 # listener defaults (single port, P1.7)
         "2",                 # generated key
         "",                 # page title default
+        "",                 # stream limit default
         "y",                 # add a server
         "local",             # name
         "http://127.0.0.1:8081",   # origin
@@ -382,7 +425,7 @@ def test_setup_with_first_server(tmp_path):
 
 def test_second_start_skips_setup_and_preserves_values(tmp_path):
     cfg = tmp_path / "gateway.json"
-    first = _load_or_setup(str(cfg), FakeStdin(["", "", "2", "", "n", ""]), LOG)
+    first = _load_or_setup(str(cfg), FakeStdin(["", "", "2", "", "", "n", ""]), LOG)
     assert first is not None
     # a closed stdin would cancel any wizard; the config must simply load
     second = _load_or_setup(str(cfg), FakeStdin([], tty=False), LOG)
@@ -480,7 +523,7 @@ def test_setup_then_same_invocation_starts_listeners_and_reload(tmp_path,
     monkeypatch.setattr(app_mod, "run", run_and_probe)
     try:
         # P1.7: the wizard asks listen + ONE gateway port only.
-        stdin = FakeStdin(["", str(port), "2", "", "n", ""])
+        stdin = FakeStdin(["", str(port), "2", "", "", "n", ""])
         rc = main(["--config", str(cfg)], stdin=stdin)
     finally:
         monkeypatch.undo()
@@ -499,7 +542,7 @@ def test_setup_then_same_invocation_starts_listeners_and_reload(tmp_path,
 def test_empty_file_treated_as_fresh_setup(tmp_path):
     cfg = tmp_path / "gateway.json"
     cfg.write_text("   \n", encoding="utf-8")
-    config = _load_or_setup(str(cfg), FakeStdin(["", "", "2", "", "n", ""]), LOG)
+    config = _load_or_setup(str(cfg), FakeStdin(["", "", "2", "", "", "n", ""]), LOG)
     assert config is not None
     assert json.loads(cfg.read_text(encoding="utf-8"))["servers"] == []
 
@@ -998,6 +1041,7 @@ def test_add_model_missing_config_runs_setup_then_registers(tmp_path, machine_lo
         "", "",               # listener defaults (single port, P1.7)
         "2",                  # generated key
         "",                   # page title default
+        "",                   # stream limit default
         "n",                  # no first server during setup
         "",                   # confirm save setup
         "1",                  # add-model: Add a new server
@@ -1054,7 +1098,7 @@ def test_menu_offers_setup_when_missing(tmp_path):
     # accept setup, list, quit
     rc = cli.run_management(
         "models", Args(), str(cfg),
-        stdin=FakeStdin(["y", "", "", "2", "", "n", "", "0", "4"]))
+        stdin=FakeStdin(["y", "", "", "2", "", "", "n", "", "0", "4"]))
     assert rc == 0
     assert cfg.exists()
 

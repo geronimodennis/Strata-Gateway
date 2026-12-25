@@ -1,5 +1,28 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.8 — 25 December 2026
+
+This release adds the canonical `max_streams_per_client_per_server` setup and
+configuration option. The cap is enforced per client identity and resolved
+backend server, is hot-reloadable for new admissions, and defaults to `0` so
+Strata Serve owns inference admission. The legacy `max_streams_per_ip` key
+remains accepted as an alias when the canonical key is absent.
+
+The first-run setup wizard now prompts for the stream cap, validates
+non-negative integers, persists the canonical key, and includes it in the
+redacted summary. Documentation covers the setting and operational behavior.
+
+The embedded-browser sign-out regression is fixed: POST logout accepts an
+opaque `Origin: null` only with `Sec-Fetch-Site: same-origin` and a valid Host.
+Cross-site and mismatched origins remain rejected.
+
+Validation:
+
+- Full strict suite: **550 passed, 0 failed**
+- `-W error::DeprecationWarning`
+- `git diff --check`
+- No production `gateway.json`, runtime state, or identifier secret changes
+
 ## 0.2.7 — 25 December 2026
 
 Follow-up release for the post-v0.2.6 security review. Public monitoring now

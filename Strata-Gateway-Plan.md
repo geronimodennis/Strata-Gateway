@@ -65,7 +65,7 @@ Proposed configuration. Only server origins and stable public labels are require
   "history_seconds": 900,
   "public_requests_per_minute_per_ip": 120,
   "max_public_streams": 32,
-  "max_streams_per_ip": 0,
+  "max_streams_per_client_per_server": 0,
   "api_key": "",
   "discovery_interval_seconds": 10,
   "probe_timeout_seconds": 3,
@@ -75,6 +75,8 @@ Proposed configuration. Only server origins and stable public labels are require
   ]
 }
 ```
+
+*Owner decision (25 December 2026): the inference concurrency cap is enforced per client identity PER resolved backend server — the canonical key is `max_streams_per_client_per_server` (all models on one server share that server's bucket; the same model on different servers has independent buckets). The legacy key `max_streams_per_ip` is accepted as an alias when the canonical key is absent; specifying both is rejected. Zero remains unlimited at the gateway; Strata Serve owns admission. See `docs/review/REVIEW-TRACKER.md`.*
 
 - [x] Validate unique server names, allowed origins, configured secrets and self-routing loops. Disable redirects. Reject invalid configuration without replacing the last valid registry. *(Implemented in `gateway/config.py` — duplicate-key rejection, unique names, origin normalization, env secrets, self-routing loop, unknown-key rejection; redirects disabled on every outbound request (`allow_redirects=False` in registry probes, metrics poll and proxy forwarding). Invalid configs never replace the live registry — proven by hot reload (last known good stays active) and `tests/test_config.py`.)*
 - [x] Poll each origin's `GET /v1/models` concurrently on startup and every 10 seconds. Discover additions, removals and changes without restarting or manually listing model IDs. Accept only valid IDs. Preserve verified limits. *(Implemented in `gateway/registry.py` — concurrent probe loop, `discovery_interval_seconds` default 10, validated-ID acceptance, verified limits preserved; `tests/test_registry.py` covers add/remove/rename and the background loop.)*

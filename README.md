@@ -33,7 +33,8 @@ strata-gateway
 ```
 
 Requires Python 3.12 or newer (`python --version` to check). The first run with no
-configuration opens an interactive setup (listener, owner key, optional first server) and
+configuration opens an interactive setup (listener, owner key, page title, inference stream
+limit and optional first server) and
 starts the gateway in the same invocation. Full instructions — configuration fields,
 secrets, single-instance behaviour and exit codes, access model, hot reload, key rotation,
 verification and troubleshooting — are in
@@ -188,10 +189,14 @@ directory. An interactive terminal opens the setup wizard:
 2. **Owner key** — type one masked, or generate one that is displayed once and stored in
    the config.
 3. **Page title** — the browser-tab title and page header of every page (optional).
-4. **First Strata server** — optional: name, upstream URL, and the upstream key either as
+4. **Inference stream limit** — `max_streams_per_client_per_server`, default `0`
+   (`0 = unlimited at the gateway; Strata Serve controls inference admission`). A positive
+   value limits each client separately on each backend server; all models on one server
+   share that server's bucket.
+5. **First Strata server** — optional: name, upstream URL, and the upstream key either as
    an environment-variable name or inline; models are discovered from the server's own
    `GET /v1/models`.
-5. **Summary and confirmation** — a redacted summary (secrets hidden); confirming writes
+6. **Summary and confirmation** — a redacted summary (secrets hidden); confirming writes
    `gateway.json` into the working directory, and normal startup continues in the same
    invocation.
 
@@ -210,6 +215,7 @@ Sanitized example of a valid configuration (the full sample ships as
   "port": 8080,
   "api_key": "replace-with-your-owner-key",
   "pageTitle": "My Lab",
+  "max_streams_per_client_per_server": 0,
   "servers": [
     {"name": "local", "origin": "http://127.0.0.1:8081",
      "models": [{"id": "qwen4-iq3-s", "display_name": "Qwen4 IQ3"}]},
@@ -249,9 +255,12 @@ strata-gateway
 
 - **One instance per machine.** A second start exits `3` naming the live instance; the OS
   releases the lock on crash or Ctrl+C. Strata servers keep their loaded models.
-- **Hot reload.** Edit `gateway.json` and save: the owner key, server set, per-model policy
-  and `pageTitle` apply live; invalid edits keep the last known good config; listener fields
-  are flagged *Restart required*.
+- **Hot reload.** Edit `gateway.json` and save: the owner key, server set, per-model policy,
+  `max_streams_per_client_per_server` and `pageTitle` apply live; invalid edits keep the
+  last known good config; listener fields are flagged *Restart required*.
+- **Sign out.** The dashboard uses a POST sign-out with Origin validation. Embedded browsers
+  that submit an opaque `Origin: null` are supported only when the browser reports
+  `Sec-Fetch-Site: same-origin`; cross-site and mismatched origins remain rejected.
 - **Public monitoring** is OFF by default — enable it with the owner-only **Allow public
   monitoring** switch in the dashboard (gateway-wide, persisted in `gateway.state.json`
   beside the config; `gateway.json` is never written by the gateway).

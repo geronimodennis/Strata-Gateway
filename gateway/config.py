@@ -57,10 +57,14 @@ DEFAULTS = {
     "history_seconds": 900.0,
     "public_requests_per_minute_per_ip": 120,
     "max_public_streams": 32,
-    # Inference concurrency is admitted by Strata Serve. Zero disables the
-    # gateway's duplicate per-client cap while retaining active-stream
-    # accounting for monitoring.
-    "max_streams_per_ip": 0,
+    # Inference concurrency is admitted by Strata Serve. The gateway cap is
+    # per client identity PER resolved backend server (owner decision, 25
+    # December 2026): all models on one server share that server's bucket and
+    # the same model on different servers has independent buckets. Zero
+    # disables the gateway's duplicate per-client/per-server rejection while
+    # retaining active-stream accounting for monitoring. The legacy name
+    # ``max_streams_per_ip`` is accepted as an alias when this key is absent.
+    "max_streams_per_client_per_server": 0,
     "api_key": "",
     # Presentation: the title rendered in the browser tab and the page header
     # of every page. Omitted -> DEFAULT_PAGE_TITLE. Read per request from the
@@ -72,7 +76,10 @@ DEFAULTS = {
 }
 
 #: ``public_read_only_port`` is known but has no default: omitted -> single-port.
-_KNOWN_KEYS = set(DEFAULTS) | {"public_read_only_port"}
+# ``max_streams_per_ip`` is the LEGACY alias for
+# ``max_streams_per_client_per_server`` (owner decision, 25 December 2026):
+# accepted when the canonical key is absent; both together is a ConfigError.
+_KNOWN_KEYS = set(DEFAULTS) | {"public_read_only_port", "max_streams_per_ip"}
 _SERVER_KEYS = {"name", "origin", "api_key", "api_key_env", "expected_model",
                 "models", "capabilities"}
 _MODEL_KEYS = {"id", "alias", "enabled", "monitor", "display_name"}
@@ -288,6 +295,20 @@ def validate_config(data, env=None):
     if unknown:
         raise ConfigError(f"unknown top-level keys: {', '.join(sorted(unknown))}")
 
+    # Owner decision (25 December 2026): the canonical name for the
+    # per-client/per-server inference cap is ``max_streams_per_client_per_server``.
+    # The legacy ``max_streams_per_ip`` is accepted as an alias when the
+    # canonical key is absent; specifying both is rejected.
+    if "max_streams_per_ip" in data:
+        if "max_streams_per_client_per_server" in data:
+            raise ConfigError(
+                "max_streams_per_client_per_server and its legacy alias "
+                "max_streams_per_ip cannot both be set "
+                "(keep max_streams_per_client_per_server)"
+            )
+        data = dict(data)
+        data["max_streams_per_client_per_server"] = data.pop("max_streams_per_ip")
+
     merged = dict(DEFAULTS)
     merged.update(data)
 
@@ -428,8 +449,9 @@ def validate_config(data, env=None):
         max_public_streams=int(
             _check_positive_number(merged["max_public_streams"], "max_public_streams", integer=True)
         ),
-        max_streams_per_ip=_check_nonnegative_integer(
-            merged["max_streams_per_ip"], "max_streams_per_ip"),
+        max_streams_per_client_per_server=_check_nonnegative_integer(
+            merged["max_streams_per_client_per_server"],
+            "max_streams_per_client_per_server"),
         api_key=api_key,
         discovery_interval_seconds=float(
             _check_positive_number(merged["discovery_interval_seconds"], "discovery_interval_seconds")
@@ -504,7 +526,11 @@ class GatewayConfig:
     history_seconds: float
     public_requests_per_minute_per_ip: int
     max_public_streams: int
-    max_streams_per_ip: int
+    #: Inference cap per client identity PER resolved backend server (owner
+    #: decision, 25 December 2026 — canonical name; the legacy config key
+    #: ``max_streams_per_ip`` is accepted as an alias when it is absent).
+    #: Zero means unlimited at the gateway; Strata Serve owns admission.
+    max_streams_per_client_per_server: int
     api_key: str
     discovery_interval_seconds: float
     probe_timeout_seconds: float
@@ -589,7 +615,7 @@ def example_config() -> dict:
           "history_seconds": 900,
           "public_requests_per_minute_per_ip": 120,
           "max_public_streams": 32,
-          "max_streams_per_ip": 0,
+          "max_streams_per_client_per_server": 0,
           "api_key": "owner-secret",
           "pageTitle": "Strata Gateway",
           "discovery_interval_seconds": 10,

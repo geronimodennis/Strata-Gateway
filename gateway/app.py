@@ -886,9 +886,24 @@ def _admin_handlers(registry: Registry, metrics: MetricsCollector,
         owner out. It serves a small confirmation page whose form posts the
         same-origin logout instead, so the GET entry point stays usable
         without the CSRF logout. Single-port mode returns to public
-        monitoring (P1.7)."""
+        monitoring (P1.7).
+
+        Narrow null-origin exception (25 December 2026): an embedded/opaque
+        browser context submits the dashboard's same-origin Sign out form
+        with ``Origin: null``; the logout accepts that ONLY through
+        ``allow_null_origin`` — the browser's own ``Sec-Fetch-Site:
+        same-origin`` (a forbidden header name page script cannot override)
+        plus a valid Host — the same rule the unlock form uses. This is safe
+        because signing out only invalidates the CALLER'S OWN session (the
+        token from the caller's own cookie): it grants nothing and reveals
+        nothing, and the worst case is the owner being signed out, which is
+        recoverable by unlocking again. The session cookie stays HttpOnly +
+        SameSite=Lax, so a cross-site POST does not even carry it (nothing
+        would be dropped). Every other authenticated state change (admin
+        state, requests-all, worker settings) keeps the strict no-null rule.
+        """
         if request.method == "POST":
-            if not _origin_matches_host(request):
+            if not _origin_matches_host(request, allow_null_origin=True):
                 return _no_store(error_response(GatewayError(
                     403, "origin_mismatch",
                     "the request Origin does not match the gateway host")))

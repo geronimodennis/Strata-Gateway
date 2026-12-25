@@ -185,6 +185,7 @@ Key fields:
 | `public_read_only_port` | **Optional legacy opt-in.** Omitted (the default) selects single-port mode: one listener serves everyone and authorization is decided server-side per request. Setting it explicitly selects the legacy dual-listener deployment: a second, permanently read-only anonymous listener. Must differ from `port`; `null`, booleans and out-of-range values are rejected. |
 | `api_key` | The one owner key (top level only). No environment or CLI override, no fallback. |
 | `pageTitle` | **Optional.** The title rendered in the browser tab and the page header of every page (unlock, dashboard and public monitoring). Omitted (the default) uses `Strata Gateway`. Must be a non-empty string. Read per request from the live config, so it hot-reloads without a restart; the setup wizard also asks for it. |
+| `max_streams_per_client_per_server` | **Optional.** Gateway inference cap per client identity and resolved backend server. All models on one server share the limit; different servers have independent limits. `0` (the default) disables the duplicate gateway cap so Strata Serve controls inference admission. The setup wizard also asks for it explicitly and always writes this canonical key (default `0`). The value hot-reloads for new requests. The legacy key `max_streams_per_ip` is accepted when the canonical key is absent; specifying both is rejected. |
 | `servers[].name` | Internal label (unique). Sanitized into the approved server display name — published on the public overview and as the server component of readable model IDs (see below); a name that carries infrastructure never becomes a display label (opaque `s_` fallback). The routing label stays an opaque token derived from a dedicated local secret. |
 | `servers[].origin` | Strata server base URL (`http://` or `https://`). |
 | `servers[].api_key_env` | Name of the environment variable holding that server's key. |
@@ -198,6 +199,7 @@ Key fields:
 {
   "api_key": "owner-secret",
   "pageTitle": "Dengero Lab",
+  "max_streams_per_client_per_server": 0,
   "servers": [
     {"name": "local", "origin": "http://127.0.0.1:8081",
      "models": [{"id": "qwen4-iq3-s", "display_name": "Qwen4 IQ3"}]}
@@ -285,11 +287,15 @@ reinstall is needed — and run `strata-gateway` from the configuration director
 **First run.** With no `gateway.json`, an interactive run opens the setup wizard:
 listen address and ONE gateway port (defaults `127.0.0.1`, `8080` — single-port mode;
 no second port is asked for), the owner key (typed masked or generated and shown once),
-an optional first server, then a redacted summary — and normal startup continues in the
-same invocation. Legacy dual listeners remain an explicit `public_read_only_port` edit
-afterwards. Unattended runs with a missing config exit `2` and name the interactive
-command. Existing files are never reset: missing, empty, unreadable, malformed and invalid
-are distinguished, and a malformed file offers a fix-and-retry loop.
+the page title, the inference limit `max_streams_per_client_per_server` (default `0` =
+unlimited at the gateway; Strata Serve controls inference admission), an optional first
+server, then a redacted summary — and normal startup continues in the same invocation.
+The remaining advanced settings (metrics interval, history, rate limits, timeouts) use
+schema defaults; edit `gateway.json` after setup to change them. Legacy dual listeners
+remain an explicit `public_read_only_port` edit afterwards. Unattended runs with a missing
+config exit `2` and name the interactive command. Existing files are never reset: missing,
+empty, unreadable, malformed and invalid are distinguished, and a malformed file offers a
+fix-and-retry loop.
 
 **Management CLI** (starts nothing, never takes the instance lock):
 
@@ -333,7 +339,7 @@ authorization is enforced server-side on every route:
 | --- | --- |
 | Anonymous | Public monitoring ONLY while the owner has enabled **Allow public monitoring** (default OFF): the dashboard page (`GET /dashboard` and `GET /`), `GET /public/overview` and `GET /gateway/public/metrics`, rate-limited per client IP. When OFF these paths answer a disabled notice (browsers) or `401` (API clients). Model discovery (`GET /v1/models`) and `GET /health` stay open regardless of the toggle; protected routes answer `401` (API clients) or the unlock page (browsers). |
 | Owner key (`Authorization: Bearer <api_key>`) | The full surface: inference (`POST /v1/chat/completions`), `GET /admin`, `/admin/servers`, `/admin/metrics`, `/admin/config`, `GET /gateway/status`, and the admin dashboard on `/dashboard`. Bypasses the public rate limit and the monitoring toggle. An invalid explicit key answers `401` and is never silently downgraded. |
-| Browser session (unlock) | Unlock at `GET/POST /admin/unlock` exchanges the owner key for a short-lived HttpOnly session: monitoring and admin views, but **not** inference — generation requires the bearer key. `GET/POST /admin/logout` revokes the session and returns to public monitoring; sign-out never changes the monitoring toggle. |
+| Browser session (unlock) | Unlock at `GET/POST /admin/unlock` exchanges the owner key for a short-lived HttpOnly session: monitoring and admin views, but **not** inference — generation requires the bearer key. `GET/POST /admin/logout` revokes the session and returns to public monitoring; sign-out never changes the monitoring toggle. Embedded browsers may use `Origin: null` for sign-out only when they also report `Sec-Fetch-Site: same-origin`; cross-site origins remain rejected. |
 
 **Public monitoring toggle (owner decision, 21 December 2026).** The private dashboard
 carries an owner-only **Allow public monitoring** switch — enabling it grants everyone
@@ -413,7 +419,7 @@ debounces bursts by 500 ms, validates the whole file, and swaps the live config 
 On Windows the watch is event-driven (`ReadDirectoryChangesW`); on Linux/macOS an `os.stat`
 polling fallback (1 s interval) watches the file, so a change applies within roughly 1.5 s.
 The owner key, server set (including per-model alias and `display_name` changes), `pageTitle`,
-monitoring interval and probe timeout apply live;
+`max_streams_per_client_per_server`, monitoring interval and probe timeout apply live;
 the old owner key is invalidated immediately. Listener fields (`listen`, `port`,
 `public_read_only_port`) are flagged **Restart required** and are never half-applied.
 

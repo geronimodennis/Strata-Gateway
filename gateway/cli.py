@@ -260,6 +260,22 @@ def _page_title_validator(text):
     return text
 
 
+def _stream_limit_validator(text):
+    """Inference cap per client per server: a non-negative whole number.
+    Zero means unlimited at the gateway (Strata Serve owns admission).
+    Booleans, fractions and other non-numbers are rejected; the empty-input
+    default path also reaches this validator with the int ``0``."""
+    if isinstance(text, bool):
+        raise ValueError(f"must be a whole number, got {text!r}")
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise ValueError(f"must be a whole number, got {text!r}")
+    if value < 0:
+        raise ValueError(f"must not be negative, got {value}")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # HTTP probes (stdlib only — management never imports aiohttp)
 # ---------------------------------------------------------------------------
@@ -473,16 +489,22 @@ def _activation_feedback(console, config_path, before) -> str:
 # ---------------------------------------------------------------------------
 
 def run_setup(console: Console, path) -> str:
-    """First-run setup: listeners, owner key, page title, optional first server.
+    """First-run setup: listeners, owner key, page title, inference limit,
+    optional first server.
 
     P1.7 single-port mode is the default: the wizard asks for the listen
     address and ONE gateway port — no mandatory public port. Legacy dual
     listeners remain an explicit ``public_read_only_port`` edit afterwards.
 
-    Builds a minimal document (advanced fields default from the schema, no
-    placeholder credentials), shows a redacted summary, confirms, validates
-    and saves exactly once. Returns "saved" or "rejected"; Cancelled leaves
-    no partial file and no retained lock.
+    The inference cap is asked explicitly (owner decision, 25 December 2026)
+    and always written under the canonical key
+    ``max_streams_per_client_per_server``; the legacy ``max_streams_per_ip``
+    alias is never asked for.
+
+    Builds a minimal document (the remaining advanced fields default from the
+    schema, no placeholder credentials), shows a redacted summary, confirms,
+    validates and saves exactly once. Returns "saved" or "rejected";
+    Cancelled leaves no partial file and no retained lock.
     """
     console.note("Strata Gateway setup")
     console.note(f"Configuration file: {path}")
@@ -523,6 +545,20 @@ def run_setup(console: Console, path) -> str:
     console.note("Advanced settings use schema defaults "
                  "(metrics interval, history, rate limits, timeouts).")
 
+    # Owner decision (25 December 2026): the inference cap is asked
+    # explicitly instead of relying only on the schema default. Setup always
+    # writes the CANONICAL key; the legacy ``max_streams_per_ip`` alias is
+    # never asked for.
+    console.note("Inference limit: maximum concurrent streams per client, PER")
+    console.note("resolved backend server — all models on one server share that")
+    console.note("server's limit; the same model on different servers is limited")
+    console.note("independently. 0 = unlimited at the gateway; Strata Serve")
+    console.note("controls inference admission.")
+    stream_limit = console.ask(
+        "Maximum concurrent streams per client per server",
+        default=str(DEFAULTS["max_streams_per_client_per_server"]),
+        validate=_stream_limit_validator)
+
     servers = []
     if console.confirm("Add a Strata server now?", default=True):
         servers.append(_new_server_entry(console))
@@ -532,6 +568,7 @@ def run_setup(console: Console, path) -> str:
         "port": port,
         "api_key": key,
         "pageTitle": page_title,
+        "max_streams_per_client_per_server": stream_limit,
         "servers": servers,
     }
     _print_summary(console, document, generated_key=(choice == 1))
@@ -567,6 +604,11 @@ def _print_summary(console, document, generated_key=False) -> None:
                      + ("(generated, shown once above)" if generated_key else "****"))
     if "pageTitle" in document:
         console.note(f"  pageTitle: {document['pageTitle']}")
+    if "max_streams_per_client_per_server" in document:
+        # Not a secret — shown verbatim (setup always writes the canonical
+        # key; other flows show it only when the config carries it).
+        console.note(f"  max_streams_per_client_per_server: "
+                     f"{document['max_streams_per_client_per_server']}")
     for server in document.get("servers", []):
         if server.get("api_key"):
             key = "****"

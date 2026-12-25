@@ -58,7 +58,7 @@ def direct_config(servers, api_key=OWNER_KEY):
         listen="127.0.0.1", port=8081, public_read_only_port=None,
         metrics_interval_seconds=5.0, history_seconds=300.0,
         public_requests_per_minute_per_ip=60, max_public_streams=8,
-        max_streams_per_ip=4, api_key=api_key,
+        max_streams_per_client_per_server=4, api_key=api_key,
         discovery_interval_seconds=30.0, probe_timeout_seconds=5.0,
         servers=tuple(servers), source_path="")
 

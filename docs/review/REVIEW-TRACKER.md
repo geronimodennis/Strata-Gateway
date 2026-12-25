@@ -695,6 +695,95 @@ Strict full suite: **508 passed, 0 failed** with
 `-W error::DeprecationWarning`. Production configuration, runtime state and
 identifier secret were untouched.
 
+### Urgent fix — logout origin_mismatch in embedded/opaque browsers (25 December 2026)
+
+Reproducibly blocked dashboard sign-out: the embedded browser POST-navigates
+`/admin/logout` with `Origin: null` (opaque context) plus `Sec-Fetch-Site:
+same-origin`, and the strict origin check rejected it with 403
+`origin_mismatch` (the unlock form already carried this compatibility path).
+
+- [x] `gateway/app.py` logout: POST accepts `Origin: null` ONLY through the
+  existing `_origin_matches_host(..., allow_null_origin=True)` path —
+  `Sec-Fetch-Site: same-origin` (a forbidden header name page script cannot
+  override) plus a valid Host. NOT a global null allowance: admin state,
+  requests-all and worker settings stay strict. Safe because logout only
+  invalidates the CALLER'S OWN session (grants nothing, reveals nothing; the
+  worst case is signing the owner out, recoverable by unlocking); the session
+  cookie stays HttpOnly + SameSite=Lax, so a cross-site POST does not even
+  carry it (nothing would be dropped). The docstring records the exception
+  and its safety rationale.
+- [x] Dashboard form/action: NO adjustment needed — `_session_html` renders a
+  native POST form with the relative same-origin action `/admin/logout`; the
+  null Origin comes from the browser's opaque context, not the form.
+- [x] Tests: new end-to-end `test_logout_null_origin_opaque_browser_end_to_end`
+  (reproduces the bug — null+same-origin drops the session, the cookie is
+  cleared and the subsequent admin GET answers 401; a cross-site verdict, a
+  missing browser signal and a mismatched normal Origin stay 403);
+  `test_unlock_null_origin_end_to_end` updated — its logout block now asserts
+  acceptance (302, Location /dashboard); the unit-test docstring records that
+  unlock AND sign-out opt in. Auth suite **54 passed**; full strict suite
+  **550 passed, 0 failed** with `-W error::DeprecationWarning` (96.01 s).
+  Compile checks and `git diff --check` pass.
+
+### Setup wizard — explicit inference limit (owner decision, 25 December 2026)
+
+Expose `max_streams_per_client_per_server` in the first-run setup wizard instead of
+silently relying only on the schema default. No live Strata probes or production
+restarts; the owner's `gateway.json`, `gateway.state.json` and identifier secret
+untouched. Not committed.
+
+- [x] `gateway/cli.py`: `run_setup` asks "Maximum concurrent streams per client per
+  server" after the advanced-settings notice and before optional server setup, with
+  the explanation "0 = unlimited at the gateway; Strata Serve controls inference
+  admission". Default `0`; `_stream_limit_validator` accepts only non-negative whole
+  numbers (booleans, fractions and non-numbers are rejected and re-prompted; the
+  empty-input default path validates the int `0`). The value is written under the
+  canonical key only — the legacy `max_streams_per_ip` alias is never asked for.
+  `_print_summary` shows the setting verbatim (not a secret); unattended, cancellation,
+  atomic save, validation and all existing wizard behavior are unchanged.
+- [x] Tests (+2): positive value (18) persisted under the canonical key and shown in
+  the redacted summary with the owner key shown once; negative/fractional/non-numeric
+  inputs rejected and re-prompted until a valid answer (7) is stored; the
+  minimal-config test now asserts the default-0 canonical key. All 12 wizard input
+  sequences were shifted for the new prompt. Focused CLI: **59 passed**; config:
+  **64 passed**. Full strict suite: **549 passed, 0 failed** with
+  `-W error::DeprecationWarning` (93.18 s). Compile checks pass.
+- [x] `docs/installation.md`: the first-run flow now lists the page title and the
+  inference limit (default `0`); the config table notes the wizard asks for the
+  canonical key explicitly.
+
+### Owner decision — per-client/per-server inference cap (25 December 2026)
+
+Design reviewed read-only against `admit()`'s pinned server resolution,
+config-unique server names and the hot-reload config swap before
+implementation; then implemented under owner authorization. No live Strata
+probes or production restarts; the owner's `gateway.json`,
+`gateway.state.json` and identifier secret untouched. Not committed.
+
+- [x] Stream accounting keyed by `(client identity, pinned server name)`
+  (`gateway/proxy.py::_streams`, `_acquire_stream_slot`/`_release_stream_slot`
+  take the resolved `server.name`): all models on one server share that
+  server's bucket; the same model on different servers has independent
+  buckets. Release uses the SAME pinned name as acquire — never re-resolved
+  after a reload or removal, so a mid-stream rename/removal drains the
+  original bucket. Aggregate `active_streams()` telemetry, cancellation/finally
+  cleanup, key-rotation revocation and the 429+Retry-After behavior are
+  unchanged; both admission paths (`_serve` and image generation) updated.
+- [x] Canonical config name `max_streams_per_client_per_server`
+  (`gateway/config.py` DEFAULTS + `GatewayConfig` field, `gateway.json.example`,
+  plan example). Legacy `max_streams_per_ip` accepted as an alias when the
+  canonical key is absent; both together is a `ConfigError`. Zero remains
+  unlimited at the gateway (Strata Serve owns admission). ONE global
+  hot-reloadable scalar; hot reload works through both names.
+- [x] Tests (+7): per-client/per-server independence including the same model
+  on two servers, different models sharing one server's bucket, zero-limit
+  accounting with release, hot reload through the canonical key AND the legacy
+  alias with in-flight retention; config validation for canonical key, legacy
+  alias, both-keys conflict, zero default and bad values. Focused: config
+  **64 passed**; targeted proxy **6 passed**. Full strict suite:
+  **547 passed, 0 failed** with `-W error::DeprecationWarning` (95.02 s).
+  Compile checks and `git diff --check` pass.
+
 ### Release candidate 0.2.7 - post-release security follow-up (25 December 2026)
 
 - [x] Wired the version-cached `MetricsCollector.public_overview()` into

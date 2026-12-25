@@ -591,7 +591,7 @@ async def test_saturation_per_ip(make_config):
                       mock_state=MockState(label="m",
                                            models=[MockModel("qwen4-iq3-s")],
                                            stall=True),
-                      max_streams_per_ip=1)
+                      max_streams_per_client_per_server=1)
     try:
         body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
 
@@ -627,16 +627,163 @@ async def test_saturation_per_ip(make_config):
 
 
 async def test_zero_stream_limit_delegates_concurrency_to_worker(make_config):
-    """A zero gateway per-client limit keeps accounting but does not reject
-    concurrent inference streams; Strata Serve owns admission in this mode."""
+    """A zero gateway per-client/per-server limit keeps accounting but does not
+    reject concurrent inference streams; Strata Serve owns admission in this
+    mode. Counts release on completion; cancellation release is covered by the
+    in-flight tests below."""
     h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
-                      max_streams_per_ip=0)
+                      max_streams_per_client_per_server=0)
     try:
         for _ in range(32):
-            h.proxy._acquire_stream_slot("client")
+            h.proxy._acquire_stream_slot("client", "alpha")
         assert h.proxy.active_streams() == 32
         for _ in range(32):
-            h.proxy._release_stream_slot("client")
+            h.proxy._release_stream_slot("client", "alpha")
+        assert h.proxy.active_streams() == 0
+    finally:
+        await h.close()
+
+
+async def test_stream_limit_is_per_client_per_server(make_config):
+    """Owner decision (25 December 2026): the cap applies per client identity
+    PER resolved backend server. One client may exhaust its bucket on Server A
+    while Server B still admits it — including when both servers serve the
+    SAME model (independent buckets). Each bucket then exhausts independently."""
+    h = await gateway(make_config,
+                      [{"name": "alpha", "origin": "{mock}"},
+                       {"name": "beta", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           stall=True),
+                      max_streams_per_client_per_server=1)
+    try:
+        alpha_body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+        beta_body = chat_body(pid("beta", "qwen4-iq3-s"), stream=True)
+
+        async def stream_request(body):
+            async with aiohttp.ClientSession() as s:
+                async with s.post(h.origin + "/v1/chat/completions",
+                                  headers=AUTH, json=body) as resp:
+                    await resp.text()
+
+        # One stalled stream holds alpha's single slot.
+        alpha_hold = asyncio.create_task(stream_request(alpha_body))
+        await asyncio.sleep(0.3)
+        # The SAME client with the SAME model on a DIFFERENT server: an
+        # independent bucket admits it (an aggregate cap would refuse here).
+        beta_hold = asyncio.create_task(stream_request(beta_body))
+        await asyncio.sleep(0.3)
+        assert h.proxy.active_streams() == 2      # both streams in flight
+        assert len(h.proxy._streams) == 2         # two independent buckets
+
+        async with aiohttp.ClientSession() as s:
+            # alpha's bucket is exhausted -> 429 with Retry-After.
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=alpha_body) as resp:
+                assert resp.status == 429
+                assert "Retry-After" in resp.headers
+            # beta's bucket is exhausted too -> 429.
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=beta_body) as resp:
+                assert resp.status == 429
+
+        alpha_hold.cancel()
+        beta_hold.cancel()
+        await asyncio.gather(alpha_hold, beta_hold, return_exceptions=True)
+        await asyncio.sleep(1.5)      # disconnect detection drains the slots
+        assert h.proxy.active_streams() == 0
+        assert h.proxy._streams == {}
+    finally:
+        await h.close()
+
+
+async def test_models_on_one_server_share_the_stream_bucket(make_config):
+    """All models on ONE server share that server's bucket: a client at the
+    limit on one model is refused on a different model of the same server."""
+    h = await gateway(make_config,
+                      [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s"),
+                                                   MockModel("qwen4-iq3-t")],
+                                           stall=True),
+                      max_streams_per_client_per_server=2)
+    try:
+        s_body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+        t_body = chat_body(pid("alpha", "qwen4-iq3-t"), stream=True)
+
+        async def stream_request(body):
+            async with aiohttp.ClientSession() as s:
+                async with s.post(h.origin + "/v1/chat/completions",
+                                  headers=AUTH, json=body) as resp:
+                    await resp.text()
+
+        first = asyncio.create_task(stream_request(s_body))
+        second = asyncio.create_task(stream_request(s_body))
+        await asyncio.sleep(0.3)
+        assert h.proxy.active_streams() == 2      # the server bucket is full
+
+        async with aiohttp.ClientSession() as s:
+            # A DIFFERENT model on the SAME server: shared bucket -> 429.
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=t_body) as resp:
+                assert resp.status == 429
+                assert "Retry-After" in resp.headers
+
+        first.cancel()
+        second.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await asyncio.sleep(1.5)
+        assert h.proxy.active_streams() == 0
+    finally:
+        await h.close()
+
+
+async def test_stream_limit_hot_reload_applies_to_new_admissions(make_config):
+    """The scalar hot-applies through BOTH names: an in-flight stream keeps
+    its admitted slot across a reload, and the next admission is judged
+    against the new value (canonical key, then the legacy alias)."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           stall=True),
+                      max_streams_per_client_per_server=2)
+    try:
+        body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+
+        async def stream_request():
+            async with aiohttp.ClientSession() as s:
+                async with s.post(h.origin + "/v1/chat/completions",
+                                  headers=AUTH, json=body) as resp:
+                    await resp.text()
+
+        first = asyncio.create_task(stream_request())
+        await asyncio.sleep(0.3)
+        assert h.proxy.active_streams() == 1          # stream is in flight
+
+        # Lower the cap via the CANONICAL key: the in-flight stream keeps its
+        # admitted slot; the next admission is judged against the new scalar.
+        h.proxy.apply_config(make_config(
+            [{"name": "alpha", "origin": h.mock_origin}],
+            max_streams_per_client_per_server=1))
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=body) as resp:
+                assert resp.status == 429              # count 1 >= new limit 1
+
+        # Raise it via the LEGACY alias: the same client is admitted again and
+        # the in-flight stream still survives.
+        h.proxy.apply_config(make_config(
+            [{"name": "alpha", "origin": h.mock_origin}],
+            max_streams_per_ip=4))                     # legacy alias
+        second = asyncio.create_task(stream_request())
+        await asyncio.sleep(0.3)
+        assert h.proxy.active_streams() == 2
+        assert not first.done()                        # survived both reloads
+
+        first.cancel()
+        second.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await asyncio.sleep(1.5)
         assert h.proxy.active_streams() == 0
     finally:
         await h.close()
@@ -1076,7 +1223,7 @@ async def test_rotation_revokes_inflight_streams_unrelated_reload_preserves(make
         # Unrelated reload (same owner key, different limit): it survives.
         h.proxy.apply_config(make_config(
             [{"name": "alpha", "origin": h.mock_origin}],
-            max_streams_per_ip=8))
+            max_streams_per_client_per_server=8))
         await asyncio.sleep(0.2)
         assert not task.done()
         assert h.proxy.active_streams() == 1

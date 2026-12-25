@@ -1182,10 +1182,10 @@ def test_origin_validation_trusts_forwarded_host_only_from_ingress():
 
 def test_null_origin_is_unlock_only_and_requires_same_origin_fetch_site():
     """``Origin: null`` (an opaque origin — an embedded browser submitting a
-    same-origin form) is never accepted on the authenticated state changes,
-    and on the unlock form only when the browser's own Sec-Fetch-Site (a
-    forbidden header name — page script cannot override it) reports
-    same-origin."""
+    same-origin form) is never accepted on the strict authenticated state
+    changes, and only through the opt-in path (the unlock form and the
+    sign-out POST) when the browser's own Sec-Fetch-Site (a forbidden header
+    name — page script cannot override it) reports same-origin."""
     # Strict (authenticated) endpoints: a null Origin is rejected outright,
     # even with the same browser signal.
     assert not app_module._origin_matches_host(
@@ -1645,8 +1645,9 @@ async def test_unlock_null_origin_end_to_end(make_config):
     carries ``Origin: null`` with ``Sec-Fetch-Site: same-origin`` (an opaque
     origin in an embedded browser context). The unauthenticated unlock form
     accepts it; a cross-site verdict or a missing signal stays 403; the wrong
-    key still fails closed; and the authenticated state changes keep rejecting
-    a null Origin even with the same browser signal."""
+    key still fails closed; the authenticated state changes keep rejecting a
+    null Origin even with the same browser signal, and the sign-out POST is
+    the narrow exception that accepts it (25 December 2026)."""
     h = await single_harness(make_config,
                              [{"name": "alpha", "origin": "{mock}"}])
     try:
@@ -1690,14 +1691,16 @@ async def test_unlock_null_origin_end_to_end(make_config):
                                        "Sec-Fetch-Site": "same-origin"}) as r:
                 assert r.status == 403
                 assert (await r.json())["error"]["code"] == "origin_mismatch"
-            # Logout (authenticated) likewise stays strict.
+            # Logout is the narrow exception (25 December 2026): the opaque
+            # browser's Sign out POST is accepted with the same browser
+            # signal and drops the caller's own session.
             async with s.post(h.priv_origin + "/admin/logout",
                               headers={**AUTH,
                                        "Origin": "null",
                                        "Sec-Fetch-Site": "same-origin"},
-                              data=None) as r:
-                assert r.status == 403
-                assert (await r.json())["error"]["code"] == "origin_mismatch"
+                              data=None, allow_redirects=False) as r:
+                assert r.status in (302, 303)
+                assert r.headers["Location"] == "/dashboard"
     finally:
         await h.close()
 
@@ -2030,6 +2033,64 @@ async def test_logout_is_post_based_with_origin_validation(make_config):
                 assert r.headers["Location"] == "/dashboard"
             async with s.get(h.priv_origin + "/admin/servers") as r:
                 assert r.status == 401                  # session dropped
+    finally:
+        await h.close()
+
+
+async def test_logout_null_origin_opaque_browser_end_to_end(make_config):
+    """Reproduction of the embedded-browser bug (25 December 2026): the
+    dashboard's Sign out form POST-navigates to /admin/logout with
+    ``Origin: null`` (opaque context) and ``Sec-Fetch-Site: same-origin``.
+    The logout accepts exactly that narrow case — dropping the caller's own
+    session and clearing the cookie — while a cross-site verdict, a missing
+    browser signal, or a mismatched normal Origin stay 403."""
+    h = await single_harness(make_config,
+                             [{"name": "alpha", "origin": "{mock}"}])
+    try:
+        async with browser_session() as s:
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              allow_redirects=False) as r:
+                assert r.status in (200, 302, 303)
+            async with s.get(h.priv_origin + "/admin/servers") as r:
+                assert r.status == 200                  # signed in
+            # The embedded browser's Sign out POST: null Origin + the
+            # browser's own same-origin verdict.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={"Origin": "null",
+                                       "Sec-Fetch-Site": "same-origin"},
+                              allow_redirects=False) as r:
+                assert r.status in (302, 303)
+                assert r.headers["Location"] == "/dashboard"
+            async with s.get(h.priv_origin + "/admin/servers") as r:
+                assert r.status == 401                  # session dropped
+            # Re-sign in so the rejection cases prove the session survives.
+            async with s.post(h.priv_origin + "/admin/unlock",
+                              data={"api_key": "test-owner-key"},
+                              allow_redirects=False) as r:
+                assert r.status in (200, 302, 303)
+            # A cross-site verdict does not rescue a null Origin.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={"Origin": "null",
+                                       "Sec-Fetch-Site": "cross-site"},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            # No browser signal at all: rejected.
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={"Origin": "null"},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            # A mismatched normal Origin stays rejected (no regression of
+            # the strict rule for ordinary browsers).
+            async with s.post(h.priv_origin + "/admin/logout",
+                              headers={"Origin": "https://evil.example"},
+                              allow_redirects=False) as r:
+                assert r.status == 403
+                assert (await r.json())["error"]["code"] == "origin_mismatch"
+            async with s.get(h.priv_origin + "/admin/servers") as r:
+                assert r.status == 200                  # still signed in
     finally:
         await h.close()
 
