@@ -235,6 +235,32 @@ async def test_busy_worker_stays_visible_and_routable(two_servers, make_config):
         await reg.stop()
 
 
+async def test_transient_discovery_failure_does_not_mark_known_worker_offline(
+        two_servers, make_config):
+    (origin_a, _st_a), (_origin_b, _st_b) = two_servers
+    cfg = make_config([{"name": "alpha", "origin": origin_a}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        first = await reg.probe_all()
+        old = first.server("alpha")
+        failed = ServerInfo(
+            name="alpha",
+            origin=origin_a,
+            state=ServerState.UNREACHABLE,
+            last_probe=time.monotonic(),
+            last_error="discovery timeout",
+        )
+        snap = reg._merge([failed], cfg)
+        info = snap.server("alpha")
+        assert info.state == old.state == ServerState.READY
+        assert pid("alpha", "qwen4-iq3-s") in snap.routes
+        route, server = await reg.admit(pid("alpha", "qwen4-iq3-s"))
+        assert route.model_id == "qwen4-iq3-s"
+        assert server.name == "alpha"
+    finally:
+        await reg.stop()
+
+
 async def test_unloaded_server_keeps_last_known_routes(two_servers, make_config):
     (origin_a, st_a), (origin_b, _st_b) = two_servers
     cfg = make_config([{"name": "alpha", "origin": origin_a},

@@ -764,10 +764,22 @@ class Registry:
                 if old is not None and old.last_success is not None:
                     # Previous knowledge exists: keep the old routes and last
                     # success so a transient failure stays visible.
+                    state = info.state
+                    # A discovery timeout is not proof that inference is down.
+                    # When the endpoint is unchanged and the previous
+                    # revision was routable, retain that visible state and let
+                    # the inference request determine whether Strata itself
+                    # is unavailable. This prevents a slow /v1/models probe
+                    # from flashing a healthy, actively serving worker as
+                    # OFFLINE.
+                    if (info.state == ServerState.UNREACHABLE
+                            and info.origin == old.origin
+                            and old.state in ROUTABLE_STATES):
+                        state = old.state
                     info = ServerInfo(
                         name=info.name,
                         origin=info.origin,
-                        state=info.state,
+                        state=state,
                         routes=old.routes,
                         last_probe=info.last_probe,
                         last_success=old.last_success,
