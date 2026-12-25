@@ -609,9 +609,9 @@ def example_config() -> dict:
     return json.loads(
         """
         {
-          "listen": "127.0.0.1",
-          "port": 8080,
-          "metrics_interval_seconds": 1,
+           "listen": "127.0.0.1",
+           "port": 8080,
+           "metrics_interval_seconds": 1,
           "history_seconds": 900,
           "public_requests_per_minute_per_ip": 120,
           "max_public_streams": 32,
@@ -620,12 +620,30 @@ def example_config() -> dict:
           "pageTitle": "Strata Gateway",
           "discovery_interval_seconds": 10,
           "probe_timeout_seconds": 3,
-          "servers": [
-            {"name": "local", "origin": "http://127.0.0.1:8081",
-             "models": [{"id": "qwen4-iq3-s", "display_name": "Qwen4 IQ3"}]},
-            {"name": "remote", "origin": "https://worker.example.ts.net",
-             "api_key_env": "STRATA_REMOTE_KEY"}
-          ]
+           "servers": [
+             {
+               "name": "local",
+               "origin": "http://127.0.0.1:8081",
+               "api_key": "",
+               "expected_model": "qwen4-iq3-s",
+               "models": [
+                 {"id": "qwen4-iq3-s", "alias": "local-qwen4",
+                  "enabled": true, "monitor": true,
+                  "display_name": "Qwen4 IQ3"}
+               ],
+               "capabilities": {"tools": true, "reasoning": true}
+             },
+             {
+               "name": "remote",
+               "origin": "https://worker.example.ts.net",
+               "api_key_env": "STRATA_REMOTE_KEY",
+               "expected_model": "qwen4-iq3-s",
+               "models": [
+                 {"id": "qwen4-iq3-s", "enabled": true, "monitor": true}
+               ],
+               "capabilities": {"tools": true, "reasoning": false}
+             }
+           ]
         }
         """
     )
