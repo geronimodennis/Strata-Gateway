@@ -1,5 +1,24 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.10 — 26 December 2026
+
+This release adds accessible skeleton loading states to the dashboard. Fleet
+cards and selected-worker content now show theme-aware placeholders while the
+first snapshot is loading, then replace them atomically with real content.
+Failed initial requests retain the existing visible error and empty registries
+retain the existing empty state.
+
+Skeletons are available in both private and public dashboard modes, contain no
+worker or telemetry data, support reduced-motion preferences, and preserve the
+existing silent-polling/DOM-identity behavior after the first successful load.
+
+Validation:
+
+- Full strict suite: **554 passed, 0 failed**
+- `-W error::DeprecationWarning`
+- `git diff --check`, `py_compile`, and `node --check`
+- No production `gateway.json`, runtime state, or identifier secret changes
+
 ## 0.2.9 — 25 December 2026
 
 This release keeps previously discovered models visible and routable during

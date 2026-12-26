@@ -512,6 +512,10 @@ def test_dashboard_admin_renders_on_first_tick(tmp_path):
     assert out["meta"].startswith("Updated")
     assert out["redirects"] == []
     assert out["fetch_calls"] == ["/admin/config", "/admin/servers", "/admin/metrics"]
+    # Skeleton initiative (26 December 2026): the first success leaves no
+    # placeholder behind in either zone.
+    assert "sk-card" not in out["servers"]
+    assert "sk-card" not in out["detail"]
 
 
 @requires_node
@@ -577,6 +581,10 @@ def test_dashboard_initial_failure_shows_error_then_recovers(tmp_path):
     # P1.5 review: the failed poll names its category — all three endpoints
     # failed at the network layer, so the shared category is stated once.
     assert pre["meta"] == "poll failed (network) - retrying..."
+    # Skeleton initiative (26 December 2026): a failed first poll keeps the
+    # placeholders — the page is still loading, not empty.
+    assert "sk-card" in pre["servers"]
+    assert "detail-skeleton" in pre["detail"]
     final = out
     assert final["banner"]["class"] == "bubble bubble-config valid"
     assert 'data-action="details" data-server="alpha"' in final["servers"]
@@ -616,6 +624,67 @@ def test_dashboard_public_page_renders_and_reconnects(tmp_path):
                         tmp_path)
     assert fail["meta"] == "reconnecting..."
     assert fail["redirects"] == []
+
+
+@requires_node
+def test_dashboard_skeletons_replace_atomically_on_first_success(tmp_path):
+    """Loading skeletons (owner directive, 26 December 2026): while the first
+    cycle is in flight the fleet and detail zones show placeholder cards and
+    no real content; the first fully successful tick removes both placeholders
+    and renders real content in the same task — an atomic swap with no console
+    errors in either phase."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-skeleton",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    skel = out["skeleton"]
+    pre = skel["in_flight"]
+    assert pre["fleet_skeleton"] is True
+    assert pre["detail_skeleton"] is True
+    assert pre["real_content"] is False
+    assert pre["console_errors"] == []
+    post = skel["after_success"]
+    assert post["fleet_skeleton"] is False
+    assert post["detail_skeleton"] is False
+    assert post["real_content"] is True
+    assert post["console_errors"] == []
+
+
+@requires_node
+def test_dashboard_public_skeletons_behave_identically(tmp_path):
+    """The anonymous page carries the same placeholder behaviour: skeletons
+    during the first in-flight load, atomic replacement on the first success,
+    and the placeholders themselves expose no fleet data."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("public-skeleton",
+                       _extract_script(_dashboard_html(True, public_mode=True)),
+                       tmp_path)
+    skel = out["skeleton"]
+    pre = skel["in_flight"]
+    assert pre["fleet_skeleton"] is True
+    assert pre["detail_skeleton"] is True
+    assert pre["real_content"] is False
+    assert pre["console_errors"] == []
+    post = skel["after_success"]
+    assert post["fleet_skeleton"] is False
+    assert post["detail_skeleton"] is False
+    assert post["real_content"] is True
+    assert post["console_errors"] == []
+
+
+def test_dashboard_skeleton_styles_are_theme_aware_and_motion_safe():
+    """Skeleton CSS: placeholders borrow the theme's surface tokens with a
+    per-theme shimmer highlight, and the sweep animation stops under
+    prefers-reduced-motion (a static fallback, never motion-only). Each zone
+    carries an sr-only status text for screen readers."""
+    d = DASHBOARD_HTML
+    assert "--sk-glint" in d                       # per-theme shimmer token
+    assert "[data-theme=\"light\"]" in d           # light palette overrides it
+    assert ".sk-card" in d and ".sk-bar" in d
+    assert "@keyframes sk-sweep" in d
+    assert "@media (prefers-reduced-motion: reduce)" in d
+    assert "animation: none" in d                  # reduced-motion fallback
+    assert "sr-only" in d                          # screen-reader status text
+    assert 'aria-hidden="true"' in d               # decorative bars
 
 
 # ---------------------------------------------------------------------------

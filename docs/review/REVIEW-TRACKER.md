@@ -25,6 +25,40 @@ R1 → P0.2/P0.6/P1.13, R2 → P0.6/P1.5/P1.7/P1.17, R3 → P1.5, R4 → P1.9,
 R5 → P1.17/P2.7, R6 → P1.5. Each fix is reproduced and regression-tested
 before its status moves; only verified checks close.
 
+## Current-build reconciliation — v0.2.9
+
+The historical open labels below were reconciled against the v0.2.9 tree and
+the strict full suite (**551 passed**, `-W error::DeprecationWarning`). The
+following automated findings no longer reproduce in the current build and are
+closed by existing regression coverage:
+
+- **P1.1, P1.2, P1.3** — bounded complete reads, SSE framing/cancellation and
+  owner-key/session/stream rotation.
+- **P1.4.1–P1.4.5** — setup, CLI dispatch, model wizards, removal/listing and
+  atomic local persistence.
+- **P1.6, P1.8, P1.9** — empty-registry recovery, readiness handling and rolling
+  rate/reset behavior.
+- **P2.1, P2.2, P2.4, P2.7** — lazy startup, machine locking, backend
+  compatibility and verified capability metadata.
+
+The following requirements are **N/A for the current architecture**, rather
+than unfinished defects:
+
+- ~~**P1.10 — public SSE events and `max_public_streams`**~~ — the supported
+  public design is the cached sanitized overview with polling; no public SSE
+  contract is shipped.
+- ~~**P2.6 — OpenRouter-compatible catalog**~~ — explicitly optional; the
+  supported catalog is `/v1/models`.
+- ~~**Tailscale-specific deployment steps**~~ — the Gateway is transport
+  agnostic. Generic secured remote access remains a live deployment check, but
+  no Tailscale-specific implementation is required.
+
+The following remain applicable and are intentionally not closed: P0.5 native
+atomic model admission, P1.5 browser/live monitoring acceptance, P1.14/P1.15
+client-facing model selection and OpenCode round trip, P1.18 artifact
+immutability, P1.19 unloaded/model-swap live checks, V2 soak measurements and
+the final real-worker acceptance report.
+
 | ID | Finding (reproduction) | Status | Cross-refs |
 |---|---|---|---|
 | R1 | P0. A readable ID switched workers after removal. `config.py` reserves readable, bare and opaque token formats before discovery, without secret I/O. `registry.py` also checks published routes and keeps conflicting revisions out. Mock reload, removal, re-registration, duplicate IDs and receiving-worker traces for alias/readable/opaque in `test_registry.py`, `test_dialects.py`. | DONE | P0.2, P0.6, P1.13 |
@@ -694,6 +728,44 @@ back to `/admin/unlock`.
 Strict full suite: **508 passed, 0 failed** with
 `-W error::DeprecationWarning`. Production configuration, runtime state and
 identifier secret were untouched.
+
+### Dashboard skeleton loading states (owner directive, 26 December 2026)
+
+The monitoring page previously showed empty zones — and, on a failed first
+poll, the "No workers registered." empty state — while the first payload was
+in flight. Accessible, theme-aware placeholder skeletons now cover the fleet
+and detail zones until the first fully successful tick. No live Strata probes
+or production restarts; the owner's `gateway.json`, `gateway.state.json` and
+identifier secret untouched. Not committed.
+
+- [x] `gateway/dashboard.py` (client): `showSkeletons()` mounts, at boot, a
+  fixed set of three worker-card placeholders in the fleet container and one
+  worker-detail placeholder in the detail zone — identical markup in private
+  and public mode, carrying no fleet data (the same exposure as an empty
+  page). `clearSkeletons()` removes both in the same task that runs the
+  render guards, so the first fully successful tick swaps the placeholders
+  for real content atomically (never a half-loaded frame). `renderFleet` and
+  `renderDetail` stay gated until `loadedOnce`: a failed first poll keeps the
+  skeletons beside the retry banner instead of surfacing the empty state, and
+  a partially successful poll never mounts a restored worker beside a
+  placeholder. A disabled public feed drops the placeholders (nothing is
+  coming); the CSP script hashes recompute from the same templates, so the
+  strict policy still matches every rendered block.
+- [x] Accessibility + theming: each zone is a `role="status"` region with an
+  sr-only announcement ("Loading fleet…"/"Loading worker details…"); the
+  bars are decorative (`aria-hidden`). Skeletons borrow the theme's own
+  surface tokens with a per-theme shimmer highlight (`--sk-glint`; the light
+  palette overrides it) and a `prefers-reduced-motion` fallback that stops
+  the sweep (static highlight — never motion-only).
+- [x] Tests (+3): `admin-skeleton` and `public-skeleton` harness scenarios
+  (delayed first cycle) prove placeholders cover both zones while the first
+  cycle is in flight and are replaced atomically on success, with zero
+  console errors in both phases; a static test asserts the theme-aware
+  shimmer and the reduced-motion fallback. The first-render and flaky-poll
+  harness tests now assert no placeholder lingers after a success and that
+  placeholders survive a failed first poll. Dashboard suite **76 passed**;
+  full strict suite **554 passed, 0 failed** with
+  `-W error::DeprecationWarning` (91.66 s).
 
 ### Urgent fix — logout origin_mismatch in embedded/opaque browsers (25 December 2026)
 

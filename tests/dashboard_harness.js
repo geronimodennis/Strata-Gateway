@@ -64,6 +64,10 @@
 //   admin-offline-recovery the worker becomes reachable again: the live phase
 //                      and rate return and the aria-label is dropped
 //   public-offline     the same OFFLINE verdict on the anonymous snapshot
+//   admin-skeleton     first cycle in flight: placeholders cover the fleet
+//                      and detail zones; the first fully successful tick
+//                      replaces them atomically with real content
+//   public-skeleton    the same placeholder behaviour on the anonymous page
 //
 // P1.5 nav scenarios read SG_NAV_SEED (the raw sessionStorage value for the
 // nav key — seed a refresh) and SG_NAV_NO_STORAGE=1 (unavailable storage).
@@ -1291,6 +1295,8 @@ let paceOut = null;         // R3: self-paced slow-cycle rendering
 let retryOut = null;        // R3: Retry-After backoff and recovery
 let hungOut = null;         // R3: hung-request bound and recovery
 let pageOut = null;         // R3: page-exit cleanup and bfcache resume
+let skelOut = null;         // skeleton initiative: placeholders during load,
+                            // atomic replacement on the first success
 
 (async function main() {
   let quotedName = null;
@@ -1326,6 +1332,18 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
       "/admin/servers": [fail()],
       "/admin/metrics": [fail()],
     };
+  } else if (scenario === "admin-skeleton") {
+    // Skeleton initiative (owner directive, 26 December 2026): the first
+    // cycle is slow — the placeholders must cover both zones while it is
+    // in flight and be replaced atomically by the first fully successful
+    // tick.
+    plan = {
+      "/admin/config": [delayed(latency, CFG_OK)],
+      "/admin/servers": [delayed(latency, serversWith("alpha", MODELS))],
+      "/admin/metrics": [delayed(latency, metricsWith("alpha"))],
+    };
+  } else if (scenario === "public-skeleton") {
+    plan = { "/public/overview": [delayed(latency, PUB_OVERVIEW)] };
   } else if (scenario === "admin-unauthorized") {
     plan = {
       "/admin/config": [{ status: 401, body: {} }],
@@ -1843,6 +1861,21 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
     plan = adminPlan(CFG_OK, serversWith("alpha", MODELS), metricsWith("alpha"));
     fireTick();                            // the retry tick
     await drain();
+  } else if (scenario === "admin-skeleton" || scenario === "public-skeleton") {
+    // The first cycle is still in flight (delayed response): both zones
+    // show their placeholders and no real content has rendered yet. Let
+    // the cycle land, then prove the placeholders were replaced atomically.
+    const probe = () => ({
+      fleet_skeleton: !!elements["servers"].querySelector("#fleet-skeleton"),
+      detail_skeleton: !!elements["detail"].querySelector("#detail-skeleton"),
+      real_content: elements["servers"].innerHTML
+        .indexOf(scenario === "public-skeleton"
+          ? "s_abcdefghijklmnop" : "alpha") >= 0,
+      console_errors: consoleErrors.slice(),
+    });
+    const inFlight = probe();
+    await advance(latency); await drain();   // the first cycle lands
+    skelOut = { in_flight: inFlight, after_success: probe() };
   } else if (scenario === "admin-silent" || scenario === "admin-silent-fail") {
     await runSilentScenario();
   } else if (scenario === "admin-reading") {
@@ -2210,6 +2243,7 @@ let pageOut = null;         // R3: page-exit cleanup and bfcache resume
   if (retryOut !== null) { out.retry = retryOut; }
   if (hungOut !== null) { out.hung = hungOut; }
   if (pageOut !== null) { out.page = pageOut; }
+  if (skelOut !== null) { out.skeleton = skelOut; }
   // R3: the self-paced loop registers NO setInterval and always leaves
   // exactly one scheduled cycle (no duplicate loops).
   out.set_interval_calls = intervalCalls;

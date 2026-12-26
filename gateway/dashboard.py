@@ -316,6 +316,9 @@ DASHBOARD_HTML = """<!doctype html>
     --line-soft: #22262d; --ink: #e8eaee; --muted: #8a919e;
     --mint: #34d399; --mint-dark: #1f7a5a; --blue: #3aa9ff; --amber: #f5b53d;
     --red: #ff5a6e; --charcoal: #3a4048;
+    /* Skeleton shimmer highlight (owner directive, 26 December 2026); the
+       light palette overrides it below so the sweep stays visible on both. */
+    --sk-glint: rgba(255, 255, 255, 0.09);
     /* P1.5 follow-up: readable sans-serif for general UI, monospace reserved
        for identifiers and technical values (native Strata's type hierarchy). */
     --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
@@ -333,6 +336,7 @@ DASHBOARD_HTML = """<!doctype html>
     --line-soft: #d6dae2; --ink: #171a20; --muted: #4c5566;
     --mint: #0c7a55; --mint-dark: #0c7a55; --blue: #155fc0; --amber: #8a5d00;
     --red: #c2263a; --charcoal: #5c6470;
+    --sk-glint: rgba(23, 26, 32, 0.07);
   }
   * { box-sizing: border-box; }
   html, body { max-width: 100%; overflow-x: hidden; }
@@ -447,6 +451,36 @@ DASHBOARD_HTML = """<!doctype html>
   .wc-rate { font-size: 1.35rem; font-weight: 700; color: var(--ink); }
   .wc-rate.none { color: var(--muted); font-size: 1rem; }
   .wc-meta { color: var(--muted); font-size: 0.8rem; }
+  /* Loading skeletons (owner directive, 26 December 2026): placeholder
+     blocks cover the fleet and detail zones while the first payload is in
+     flight; the first fully successful tick replaces them atomically with
+     real content. The bars borrow the theme's own surface tokens, so both
+     palettes render correctly without extra rules; the sweep highlight is
+     purely decorative (the cards are aria-hidden) and stops under
+     prefers-reduced-motion, leaving a static highlight — never motion-only.
+     Each zone announces itself once through its sr-only status text. */
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0;
+             margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0);
+             white-space: nowrap; border: 0; }
+  .sk-card { display: block; }
+  .sk-bar { position: relative; overflow: hidden; height: 0.8rem;
+            border-radius: 4px; background: var(--surface-2);
+            margin-bottom: 0.55rem; }
+  .sk-bar:last-child { margin-bottom: 0; }
+  .sk-bar.sk-title { height: 1rem; width: 42%; }
+  .sk-bar.sk-wide { width: 72%; }
+  .sk-bar.sk-rate { height: 1.3rem; width: 30%; }
+  .sk-bar.sk-meta { width: 55%; }
+  .sk-bar.sk-short { width: 35%; }
+  .sk-bar::after { content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, var(--sk-glint),
+                transparent);
+    transform: translateX(-100%);
+    animation: sk-sweep 1.5s ease-in-out infinite; }
+  @keyframes sk-sweep { to { transform: translateX(100%); } }
+  @media (prefers-reduced-motion: reduce) {
+    .sk-bar::after { animation: none; transform: none; opacity: 0.5; }
+  }
   /* Security review (24 December 2026): an unreachable worker shows the
      exact uppercase OFFLINE label in red over its card — the server-side
      health state is the source of truth. A small circular red status dot
@@ -1609,7 +1643,68 @@ DASHBOARD_HTML = """<!doctype html>
     }
   }
 
+  // ---- loading skeletons (owner directive, 26 December 2026) -------------
+  // While the first payload is in flight, the fleet and detail zones show
+  // placeholder blocks: a fixed set of three worker-card skeletons in the
+  // fleet container and one worker-detail skeleton in the detail zone. The
+  // first FULLY successful tick removes them (clearSkeletons) and renders
+  // real content in the same task — both render guards run right after, so
+  // the browser never paints a half-loaded frame. A failed first poll keeps
+  // the skeletons (the page is still loading; both renderers stay gated
+  // until loadedOnce), a disabled public feed removes them (nothing is
+  // coming), and the placeholders carry no fleet data — the same exposure
+  // as an empty page. Both modes get identical markup; the sr-only status
+  // text announces each zone once for screen readers and the bars are
+  // decorative (aria-hidden).
+  var skeletonShown = true;
+
+  function skeletonCardHtml(kind) {
+    var bars = kind === "fleet"
+      ? '<div class="sk-bar sk-title"></div>'
+        + '<div class="sk-bar sk-wide"></div>'
+        + '<div class="sk-bar sk-rate"></div>'
+        + '<div class="sk-bar sk-meta"></div>'
+      : '<div class="sk-bar sk-title"></div>'
+        + '<div class="sk-bar sk-wide"></div>'
+        + '<div class="sk-bar sk-short"></div>'
+        + '<div class="sk-bar sk-wide"></div>';
+    var cls = kind === "fleet" ? "card worker-card sk-card" : "card sk-card";
+    return '<div class="' + cls + '" aria-hidden="true">' + bars + "</div>";
+  }
+
+  function showSkeletons() {
+    if (!skeletonShown) { return; }
+    var fleet = document.createElement("div");
+    fleet.setAttribute("id", "fleet-skeleton");
+    fleet.className = "cards";
+    fleet.setAttribute("role", "status");
+    fleet.innerHTML = '<span class="sr-only">Loading fleet…</span>'
+      + skeletonCardHtml("fleet") + skeletonCardHtml("fleet")
+      + skeletonCardHtml("fleet");
+    $("servers").appendChild(fleet);
+
+    var detail = document.createElement("div");
+    detail.setAttribute("id", "detail-skeleton");
+    detail.setAttribute("role", "status");
+    detail.innerHTML = '<span class="sr-only">Loading worker details…</span>'
+      + skeletonCardHtml("detail");
+    $("detail").appendChild(detail);
+  }
+
+  function clearSkeletons() {
+    if (!skeletonShown) { return; }
+    skeletonShown = false;
+    var fleet = $("fleet-skeleton");
+    if (fleet && fleet.parentNode) { fleet.parentNode.removeChild(fleet); }
+    var detail = $("detail-skeleton");
+    if (detail && detail.parentNode) { detail.parentNode.removeChild(detail); }
+  }
+
   function renderFleet() {
+    // Skeleton initiative: the fleet zone keeps its placeholders until the
+    // first fully successful tick — buildFleet() would otherwise replace
+    // them (and surface the empty-state table) on a failed first poll.
+    if (!loadedOnce) { return; }
     if (!fleetRefs) { buildFleet(); }
     var servers = (lastServers && lastServers.servers) || [];
     var metricsList = (lastMetrics && lastMetrics.servers) || [];
@@ -1720,6 +1815,20 @@ DASHBOARD_HTML = """<!doctype html>
 
   function renderDetail() {
     var box = $("detail");
+    // Skeleton initiative: the detail zone keeps its placeholder until the
+    // first fully successful tick — the same atomic swap as the fleet. A
+    // partially successful poll can restore the selection before that, so
+    // any restored worker stays cached and detached instead of mounting
+    // beside the placeholder.
+    if (!loadedOnce) {
+      for (var key in detailCache) {
+        var cached = detailCache[key];
+        if (cached.root.parentNode) {
+          cached.root.parentNode.removeChild(cached.root);
+        }
+      }
+      return;
+    }
     if (!selected) {
       // Detach every cached skeleton but keep the cache: DOM identity,
       // active tab and unsaved drafts survive re-selection.
@@ -3629,6 +3738,10 @@ DASHBOARD_HTML = """<!doctype html>
         banner.textContent = "Cannot load dashboard data - retrying...";
       } else if (!pollError) {
         loadedOnce = true;
+        // Skeleton initiative: the first fully successful tick removes the
+        // placeholders; the render guards below paint real content in this
+        // same task, so the swap is atomic (never a half-loaded frame).
+        clearSkeletons();
       }
       // P1.5 review: every section renders under its own guard, so a
       // rendering exception is a component failure — never a failed poll.
@@ -3747,6 +3860,7 @@ DASHBOARD_HTML = """<!doctype html>
     // controls, close the fleet rates modal and say so on the bubble.
     // Idempotent — if the owner enables it again, the next tick re-renders.
     publicDown = true;
+    clearSkeletons();           // nothing is coming — drop the placeholders
     lastServers = null;
     lastMetrics = null;
     selected = null;
@@ -3835,6 +3949,10 @@ DASHBOARD_HTML = """<!doctype html>
           mapPublicSnapshot(data);
           publicDown = false;
           loadedOnce = true;
+          // Skeleton initiative: the first successful snapshot removes the
+          // placeholders; the render guards below paint real content in the
+          // same task, so the swap is atomic.
+          clearSkeletons();
           // P1.5 layout: the public-monitoring bubble stays mounted beside
           // the title (and a recovery after a disabled state restores it).
           var bubble = $("banner");
@@ -4136,7 +4254,8 @@ DASHBOARD_HTML = """<!doctype html>
   wireRatesModal();
   wireSettingsModal();
   wireTheme(segmentedThemeControl());
-  tick();                          // the first cycle; the loop self-paces from here
+  showSkeletons();               // placeholders until the first payload lands
+  tick();                        // the first cycle; the loop self-paces from here
 })();
 </script>
 </body>
