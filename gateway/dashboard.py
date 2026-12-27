@@ -762,6 +762,20 @@ DASHBOARD_HTML = """<!doctype html>
   .confirm-panel { border: 1px solid var(--amber); border-radius: 8px;
                    padding: 0.6rem 0.8rem; margin-top: 0.6rem; font-size: 0.82rem; }
   .confirm-panel table { margin: 0.4rem 0; }
+  /* Confirmation panel shown before any settings write: the worker, the scope,
+     every changed key with its old and new value, and the lifetime effect. */
+  .settings-confirm { border: 1px solid var(--amber); border-radius: 8px;
+                      padding: 0.6rem 0.8rem; margin-top: 0.6rem;
+                      font-size: 0.82rem; background: var(--surface-2); }
+  .settings-confirm[hidden] { display: none; }
+  .settings-confirm .confirm-title { font-weight: 700; margin-bottom: 0.3rem; }
+  .settings-confirm .confirm-note { color: var(--muted); font-size: 0.76rem;
+                                    margin-bottom: 0.4rem; }
+  .settings-confirm .confirm-changes { margin: 0.3rem 0 0.5rem;
+                                       padding-left: 1.1rem; }
+  .settings-confirm .confirm-changes li { margin-bottom: 0.15rem; }
+  .field-row input:disabled { color: var(--muted); opacity: 0.85;
+                              background: var(--surface); }
   .msg { font-size: 0.8rem; margin-top: 0.5rem; }
   .msg.ok { color: var(--mint); }
   .msg.err { color: var(--red); }
@@ -1916,14 +1930,35 @@ DASHBOARD_HTML = """<!doctype html>
         if (action === "save") { saveSettings(cache, scope); }
         else { rollbackSettings(cache, scope); }
       }
+    } else if (action === "confirm-write" || action === "cancel-write") {
+      // Confirmation panel (explicit review before any write). Cancel keeps
+      // every draft exactly as typed.
+      if (!selected || !detailCache[selected]) { return; }
+      var pendingCache = detailCache[selected];
+      if (action === "cancel-write") {
+        settingsPending[selected] = null;
+        settingsConfirm(pendingCache, null);
+      } else {
+        performSettingsWrite(pendingCache,
+          (settingsPending[selected] || {}).scope);
+      }
     } else if (action === "reset-field") {
       var key = t.getAttribute("data-field");
       if (key && selected) {
-        // Empty means "inherit the default" on the next save (M08).
+        // Empty means "inherit the default" on the next save (M08): the
+        // draft records the clear AND the field itself is emptied in place
+        // (the settings groups render once per load — never on a tick — so
+        // the input is the save's source of truth and must show the clear).
         var scopeBox = t.closest ? t.closest("[data-scope]") : null;
         var scope = scopeBox ? scopeBox.getAttribute("data-scope") : "settings";
         draftFor(selected, scope)[key] = "";
-        renderDetail();
+        var groupBox = t.closest ? t.closest(".settings-group") : null;
+        var fieldInput = groupBox
+          ? groupBox.querySelector('input[data-field="' + key + '"]') : null;
+        if (fieldInput && !fieldInput.disabled
+            && !(fieldInput.hasAttribute && fieldInput.hasAttribute("disabled"))) {
+          fieldInput.value = "";
+        }
       }
     } else if (action === "copy") {
       var input = t.previousElementSibling;
@@ -3320,6 +3355,32 @@ DASHBOARD_HTML = """<!doctype html>
   // lookup is scoped to the worker's own cached pane, so cached skeletons
   // of other workers cannot collide on ids.
   var settingsRevision = Object.create(null);   // worker -> {shared, config}
+  // Changed-key writes (owner-approved fix): the worker's own values as last
+  // loaded, so a save sends ONLY the fields the owner actually edited.
+  // Untouched keys are omitted from the payload - never re-sent as null -
+  // which is what keeps unrelated persisted model configuration intact.
+  var settingsOriginal = Object.create(null);   // worker -> {settings, config}
+  var settingsUndo = Object.create(null);       // worker -> {shared, config}
+  var settingsPending = Object.create(null);    // worker -> confirmation state
+  var settingsInFlight = Object.create(null);   // worker -> {settings, config}
+
+  function draftKey(scope) { return scope === "config" ? "config" : "settings"; }
+  function revKey(scope) { return scope === "config" ? "config" : "shared"; }
+
+  function hasOwn(obj, key) {
+    return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function origFor(name, scope) {
+    settingsOriginal[name] = settingsOriginal[name]
+      || { settings: {}, config: {} };
+    return settingsOriginal[name][draftKey(scope)];
+  }
+
+  function undoFor(name, scope) {
+    settingsUndo[name] = settingsUndo[name] || { shared: null, config: null };
+    return settingsUndo[name][revKey(scope)];
+  }
 
   function revsFor(name) {
     if (!settingsRevision[name]) {
@@ -3331,7 +3392,7 @@ DASHBOARD_HTML = """<!doctype html>
   function draftFor(name, scope) {
     settingsDraft[name] = settingsDraft[name]
       || { settings: {}, config: {} };
-    return settingsDraft[name][scope === "config" ? "config" : "settings"];
+    return settingsDraft[name][draftKey(scope)];
   }
 
   function settingsSkeleton() {
@@ -3346,7 +3407,9 @@ DASHBOARD_HTML = """<!doctype html>
       + 'configuration</div><div class="settings-note muted">Stored for '
       + "the next model start; the running model is not restarted.</div>"
       + '<div id="settings-config">Loading\u2026</div></div>'
-      + '</div><div class="msg" id="settings-msg"></div>';
+      + '</div>'
+      + '<div class="settings-confirm" id="settings-confirm" hidden></div>'
+      + '<div class="msg" id="settings-msg"></div>';
   }
 
   function buildSettingsPane(pane) {
@@ -3388,32 +3451,84 @@ DASHBOARD_HTML = """<!doctype html>
       });
   }
 
-  function fieldRow(key, value, draft, help) {
+  function fieldRow(key, value, draft, help, kind, readOnly) {
     var inherited = value === null || value === undefined;
-    var current = draft && Object.prototype.hasOwnProperty.call(draft, key)
-      ? draft[key] : value;
+    var current = draft && hasOwn(draft, key) ? draft[key] : value;
     var shown = current === null || current === undefined ? "" : String(current);
+    var isEnum = Array.isArray(kind);
+    var kindAttr = isEnum ? "enum" : String(kind || "");
+    var choices = isEnum ? kind.join(",") : "";
     var label = esc(key) + (inherited
       ? ' <span class="inherit-tag">inherited</span>' : "");
+    if (readOnly) {
+      label += ' <span class="inherit-tag">read-only</span>';
+    }
     return '<div class="field-row"><label title="' + attr(help || "") + '">'
       + label + "</label>"
-      + '<input type="text" data-field="' + attr(key) + '" data-focus="f-'
-      + attr(key) + '" value="' + attr(shown) + '"'
-      + (inherited ? ' placeholder="inherited"' : "") + ">"
+      + '<input type="text" data-field="' + attr(key) + '"'
+      + ' data-kind="' + attr(kindAttr) + '"'
+      + (choices ? ' data-choices="' + attr(choices) + '"' : "")
+      + ' data-focus="f-' + attr(key) + '" value="' + attr(shown) + '"'
+      + (inherited ? ' placeholder="inherited"' : "")
+      + (readOnly ? " disabled" : "") + ">"
       + '<button data-action="reset-field" data-field="' + attr(key) + '"'
-      + (inherited ? " disabled" : "") + ">Reset</button></div>";
+      + ((inherited || readOnly) ? " disabled" : "") + ">Reset</button></div>";
   }
 
+  // The shared group renders the REVIEWED vocabulary the gateway publishes, so
+  // an empty defaults object still produces a complete, editable form (every
+  // field tagged "inherited") instead of an empty group whose save button has
+  // nothing to send.
   function renderSharedGroup(cache, data) {
     var box = settingsBox(cache, "settings");
     if (!box) { return; }
     revsFor(cache.name).shared = data.revision || 0;
-    var defaults = (data.fields && data.fields.defaults) || {};
+    settingsUndo[cache.name] = settingsUndo[cache.name]
+      || { shared: null, config: null };
+    settingsUndo[cache.name].shared = data.undo || null;
+    var fields = data.fields || {};
+    var defaults = (fields.defaults && typeof fields.defaults === "object")
+      ? fields.defaults : {};
+    var vocab = Array.isArray(fields.vocabulary) ? fields.vocabulary : [];
     var draft = draftFor(cache.name, "settings");
-    var rows = Object.keys(defaults).map(function (key) {
-      return fieldRow(key, defaults[key], draft);
-    }).join("") || '<div class="muted">The worker reported no shared defaults.'
-      + "</div>";
+    var original = origFor(cache.name, "settings");
+    for (var stale in original) {
+      if (hasOwn(original, stale)) { delete original[stale]; }
+    }
+    var order = [], kinds = {}, i, entry, key, kind;
+    for (i = 0; i < vocab.length; i++) {
+      entry = vocab[i];
+      key = typeof entry === "string" ? entry
+        : String((entry && entry.key) || "");
+      if (!key || hasOwn(kinds, key)) { continue; }
+      kind = (entry && typeof entry === "object") ? entry.kind : "";
+      order.push(key);
+      kinds[key] = kind;
+      original[key] = hasOwn(defaults, key) ? defaults[key] : null;
+    }
+    // A default the worker reports that is NOT in the reviewed vocabulary is
+    // shown read-only: the gateway refuses to write it (422 "unknown field"),
+    // so offering an edit that cannot succeed would only look like a failure.
+    var extras = [];
+    for (var reported in defaults) {
+      if (hasOwn(defaults, reported) && !hasOwn(kinds, reported)) {
+        extras.push(reported);
+      }
+    }
+    extras.sort();
+    var rows = "";
+    for (i = 0; i < order.length; i++) {
+      rows += fieldRow(order[i], original[order[i]], draft, "", kinds[order[i]],
+                       false);
+    }
+    for (i = 0; i < extras.length; i++) {
+      original[extras[i]] = defaults[extras[i]];
+      rows += fieldRow(extras[i], defaults[extras[i]], draft, "", "", true);
+    }
+    if (!order.length && !extras.length) {
+      rows = '<div class="muted">The worker reported no shared defaults.'
+        + "</div>";
+    }
     var canUndo = !!data.undo;
     box.innerHTML = rows + '<div class="settings-foot">'
       + '<button data-action="save" data-scope="settings">Apply to '
@@ -3426,23 +3541,40 @@ DASHBOARD_HTML = """<!doctype html>
     var box = settingsBox(cache, "config");
     if (!box) { return; }
     revsFor(cache.name).config = data.revision || 0;
+    settingsUndo[cache.name] = settingsUndo[cache.name]
+      || { shared: null, config: null };
+    settingsUndo[cache.name].config = data.undo || null;
     var fields = data.fields || {};
-    var keys = fields.keys || [];
+    var keys = Array.isArray(fields.keys) ? fields.keys : [];
     var draft = draftFor(cache.name, "config");
-    var rows = keys.map(function (entry) {
+    var original = origFor(cache.name, "config");
+    for (var stale in original) {
+      if (hasOwn(original, stale)) { delete original[stale]; }
+    }
+    var rows = "", seen = {}, i;
+    for (i = 0; i < keys.length; i++) {
       // The worker publishes each persisted key as {key, value, help, kind,
-      // choices?} (runconfig.view); tolerate a bare string too. A blank input
-      // means "leave unchanged", an empty value on save inherits the default.
+      // choices?} (runconfig.view); the gateway retypes the reviewed ones with
+      // the kind it will validate by. A blank input means "leave unchanged";
+      // only an explicit Reset clears a value the worker actually holds.
+      var entry = keys[i];
       var key = typeof entry === "string"
         ? entry : String((entry && entry.key) || "");
-      var value = typeof entry === "string"
-        ? null : (entry ? entry.value : null);
+      if (!key || hasOwn(seen, key)) { continue; }
+      seen[key] = 1;
+      var value = typeof entry === "string" || !entry
+        ? null : (entry.value === undefined || entry.value === null
+          ? null : entry.value);
       var help = typeof entry === "string"
         ? "" : String((entry && entry.help) || "");
-      if (!key) { return ""; }
-      return fieldRow(key, value, draft, help);
-    }).join("") || '<div class="muted">The worker reported no persisted keys.'
-      + "</div>";
+      var kind = typeof entry === "string" ? "" : ((entry && entry.kind) || "");
+      original[key] = value;
+      rows += fieldRow(key, value, draft, help, kind, false);
+    }
+    if (!rows) {
+      rows = '<div class="muted">The worker reported no persisted keys.'
+        + "</div>";
+    }
     var note = fields.note
       ? '<div class="settings-note muted">' + esc(fields.note) + "</div>" : "";
     box.innerHTML = note + rows + '<div class="settings-foot">'
@@ -3450,6 +3582,205 @@ DASHBOARD_HTML = """<!doctype html>
       + "start</button></div>";
   }
 
+  // ---- value coercion and changed-key collection --------------------------
+  // A text field is always a STRING on the wire: coerce it to the declared
+  // kind before comparing, so a numeric default is never re-sent just because
+  // the form stringified it. Anything that does not parse into the declared
+  // kind is reported locally and never sent (the server validates again).
+  function coerceField(kind, choices, raw) {
+    var text = String(raw).trim();
+    if (choices && choices.length) {
+      if (choices.indexOf(text) < 0) {
+        return { ok: false, message: "expected one of " + choices.join(", ") };
+      }
+      return { ok: true, value: text };
+    }
+    if (kind === "number" || kind === "integer") {
+      if (text === "") { return { ok: true, value: null }; }
+      var n = Number(text);
+      if (!isFinite(n)) {
+        return { ok: false,
+                 message: kind === "integer" ? "expected an integer"
+                                             : "expected a number" };
+      }
+      if (kind === "integer" && Math.floor(n) !== n) {
+        return { ok: false, message: "expected an integer" };
+      }
+      return { ok: true, value: n };
+    }
+    if (kind === "bool") {
+      if (text === "") { return { ok: true, value: null }; }
+      var lower = text.toLowerCase();
+      if (lower === "true" || lower === "1") { return { ok: true, value: true }; }
+      if (lower === "false" || lower === "0") {
+        return { ok: true, value: false };
+      }
+      return { ok: false, message: "expected true or false" };
+    }
+    if (kind === "names") {
+      if (text === "") { return { ok: true, value: null }; }
+      return { ok: true, value: text.split(",").map(function (part) {
+        return part.trim();
+      }).filter(function (part) { return part !== ""; }) };
+    }
+    // Unknown/unpublished kind: pass the text through untouched; the server
+    // owns the final validation for it.
+    return { ok: true, value: raw === "" ? null : raw };
+  }
+
+  function displayOf(value) {
+    return value === null || value === undefined ? "" : String(value);
+  }
+
+  function sameValue(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return JSON.stringify(Array.isArray(a) ? a : null)
+        === JSON.stringify(Array.isArray(b) ? b : null);
+    }
+    return a === b;
+  }
+
+  // The worker's own value reduced to the shape a coercion produces, so a
+  // re-typed "0.7" over 0.7 is NOT counted as a change.
+  function canonical(kind, choices, value) {
+    if (value === null || value === undefined) { return null; }
+    if (typeof value === "string") {
+      var coerced = coerceField(kind, choices, value);
+      return coerced.ok ? coerced.value : value;
+    }
+    return value;
+  }
+
+  // Only fields the owner actually edited are returned. A blank input where
+  // the worker HOLDS a value is an explicit clear (null); a blank where it
+  // holds nothing is simply untouched and is OMITTED from the payload. That is
+  // what stops a save from clearing unrelated persisted model configuration.
+  function collectChanges(cache, scope) {
+    var box = settingsBox(cache, draftKey(scope));
+    // Only real <input> elements: the Reset BUTTON also carries data-field
+    // (it names the field to clear) and must never be read as a value.
+    var inputs = box && box.querySelectorAll
+      ? box.querySelectorAll("input[data-field]") : [];
+    var original = origFor(cache.name, scope);
+    var changes = {}, summary = [], invalid = [];
+    for (var i = 0; i < inputs.length; i++) {
+      var input = inputs[i];
+      if (input.disabled
+          || (input.hasAttribute && input.hasAttribute("disabled"))) {
+        continue;                       // read-only row: never submitted
+      }
+      var key = input.getAttribute("data-field");
+      if (!key) { continue; }
+      var kind = input.getAttribute("data-kind") || "";
+      var choiceAttr = input.getAttribute("data-choices") || "";
+      var choices = choiceAttr ? choiceAttr.split(",") : null;
+      var raw = String(input.value === null || input.value === undefined
+        ? "" : input.value);
+      var held = hasOwn(original, key) ? original[key] : null;
+      var before = canonical(kind, choices, held);
+      if (raw === displayOf(held)) {
+        continue;                       // untouched: omitted from the payload
+      }
+      var after;
+      if (raw.trim() === "") {
+        after = null;                   // explicit Reset / clear
+      } else {
+        var coerced = coerceField(kind, choices, raw);
+        if (!coerced.ok) {
+          invalid.push({ key: key, message: coerced.message });
+          continue;
+        }
+        after = coerced.value;
+      }
+      if (sameValue(after, before)) { continue; }   // no effective change
+      changes[key] = after;
+      summary.push({ key: key, from: before, to: after });
+    }
+    return { changes: changes, summary: summary, invalid: invalid };
+  }
+
+  function fmtValue(value) {
+    if (value === null || value === undefined) { return "(clear / inherit)"; }
+    if (Array.isArray(value)) { return value.join(", "); }
+    if (typeof value === "boolean") { return value ? "true" : "false"; }
+    return String(value);
+  }
+
+  // Explicit confirmation before any write: the worker, the scope, every
+  // changed key with its old and new value, and the lifetime effect of this
+  // particular scope (subsequent requests vs. next model start).
+  function settingsConfirm(cache, pending) {
+    var box = cache.root.querySelector("#settings-confirm");
+    if (!box) { return; }
+    if (!pending) {
+      box.innerHTML = "";
+      box.hidden = true;
+      return;
+    }
+    var isConfig = pending.scope === "config";
+    var lifetime = isConfig
+      ? "Stored in this worker's model configuration and applied at the NEXT "
+        + "model start. The running model is not restarted, and model "
+        + "configuration not listed below is left exactly as it is."
+      : "Applied to subsequent requests on this worker. No model restart, and "
+        + "persisted model configuration is not touched.";
+    var title = pending.mode === "rollback" ? "Undo last save"
+      : (isConfig ? "Save for next start" : "Apply to request");
+    var rows = "";
+    for (var i = 0; i < pending.summary.length; i++) {
+      var change = pending.summary[i];
+      rows += "<li>" + esc(change.key) + ": " + esc(fmtValue(change.from))
+        + " \u2192 " + esc(fmtValue(change.to)) + "</li>";
+    }
+    box.hidden = false;
+    box.innerHTML = '<div class="confirm-title">' + esc(title) + " \u00b7 "
+      + esc(cache.name) + " \u00b7 "
+      + (isConfig ? "persisted model configuration" : "shared defaults")
+      + "</div>"
+      + '<div class="confirm-note">' + esc(lifetime) + "</div>"
+      + '<ul class="confirm-changes">' + rows + "</ul>"
+      + '<div class="settings-foot">'
+      + '<button data-action="confirm-write">'
+      + (pending.mode === "rollback" ? "Undo changes" : "Confirm write")
+      + "</button>"
+      + '<button data-action="cancel-write">Cancel</button></div>';
+  }
+
+  function settingsBusy(cache, scope) {
+    var state = settingsInFlight[cache.name];
+    return !!(state && state[draftKey(scope)]);
+  }
+
+  function setSettingsBusy(cache, scope, busy) {
+    var key = draftKey(scope);
+    var state = settingsInFlight[cache.name]
+      || (settingsInFlight[cache.name] = { settings: false, config: false });
+    state[key] = busy;
+    var box = settingsBox(cache, key);
+    if (!box || !box.querySelectorAll) { return; }
+    // Two separate queries: a comma selector would work in a browser but is
+    // not portable to the dashboard's own selector engine (and this makes the
+    // busy state observable in the harness exactly as a browser would).
+    var lists = [box.querySelectorAll('[data-action="save"]'),
+                 box.querySelectorAll('[data-action="rollback"]')];
+    for (var li = 0; li < lists.length; li++) {
+      var buttons = lists[li];
+      for (var i = 0; i < buttons.length; i++) {
+        var isSave = buttons[i].getAttribute("data-action") === "save";
+        if (busy) {
+          buttons[i].setAttribute("disabled", "disabled");
+        } else if (isSave) {
+          buttons[i].removeAttribute("disabled");
+        }
+        // The undo button is restored by the reload that follows every write.
+      }
+    }
+  }
+
+  // Status AND body travel back together: a non-JSON answer (an HTML error
+  // page, an expired-session page) must never be mistaken for a confirmed
+  // write, and a rejected fetch means an UNCERTAIN outcome that is never
+  // replayed automatically.
   function settingsPost(cache, scope, body) {
     return fetch(
       "/admin/worker/" + scope + "?server=" + encodeURIComponent(cache.name), {
@@ -3458,64 +3789,133 @@ DASHBOARD_HTML = """<!doctype html>
                    "X-Strata-Confirm": "worker-settings" },
         body: JSON.stringify(body),
       }).then(function (resp) {
-        return resp.json().catch(function () { return {}; })
-          .then(function (parsed) { return { status: resp.status, body: parsed }; });
+        return resp.json().then(
+          function (parsed) {
+            return { status: resp.status, body: parsed, json: true };
+          },
+          function () {
+            return { status: resp.status, body: null, json: false };
+          });
+      }, function () {
+        return { network: true };
       });
   }
 
-  function reportSettingsResult(cache, out) {
-    var err = out.body && out.body.error;
-    if (err) {
-      var extra = err.problems && err.problems.length
+  function reportSettingsResult(cache, scope, out) {
+    if (out && out.network) {
+      // Uncertain: never reported as success, never auto-replayed.
+      settingsMsg(cache, "save failed (network) \u2014 the write may or may "
+        + "not have applied; reload and verify before retrying.", true);
+      loadSettings(cache);
+      return;
+    }
+    if (out && out.status === 401) {
+      settingsMsg(cache, "session expired \u2014 sign in again to continue.",
+        true);
+      window.location.replace("/admin/unlock");
+      return;
+    }
+    if (!out || !out.json || !out.body || typeof out.body !== "object") {
+      settingsMsg(cache, "unexpected response (HTTP "
+        + (out && out.status !== undefined ? out.status : "?")
+        + ") \u2014 nothing was confirmed; reload and verify.", true);
+      loadSettings(cache);
+      return;
+    }
+    var err = out.body.error;
+    if (err || out.status >= 400) {
+      var extra = err && err.problems && err.problems.length
         ? " (" + err.problems.map(function (p) {
             return p.key ? p.key + ": " + p.message : p.message;
-          }).join("; ") + ")" : "";
-      settingsMsg(cache, "error: " + (err.message || err.code || "?") + extra,
-        true);
+          }).join("; ") + ")"
+        : "";
+      settingsMsg(cache, "error: "
+        + (err ? (err.message || err.code || "?") : ("HTTP " + out.status))
+        + extra, true);
+      // Every refused write resyncs the revision from the worker, so a stale
+      // browser can never wedge itself into a permanent 409.
+      loadSettings(cache);
       return;
     }
     var rev = out.body.revision;
-    revsFor(cache.name)[out.body.scope === "config" ? "config" : "shared"] =
-      rev || 0;
-    settingsMsg(cache, "saved revision " + (rev === undefined ? "?" : rev)
+    if (typeof rev !== "number" || out.body.scope !== scope) {
+      settingsMsg(cache, "malformed success response \u2014 nothing was "
+        + "confirmed; reload and verify.", true);
+      loadSettings(cache);
+      return;
+    }
+    revsFor(cache.name)[revKey(scope)] = rev;
+    var draft = settingsDraft[cache.name];
+    if (draft) { draft[draftKey(scope)] = {}; }   // only THIS scope retires
+    settingsMsg(cache, "saved revision " + rev
       + (out.body.changed && out.body.changed.length
         ? ": " + out.body.changed.join(", ") : ""), false);
-    settingsDraft[cache.name] = null;   // edits applied; drafts retire
     loadSettings(cache);                // refresh both groups from the worker
   }
 
   function saveSettings(cache, scope) {
-    var box = settingsBox(cache, scope === "config" ? "config" : "settings");
-    var inputs = box && box.querySelectorAll
-      ? box.querySelectorAll("[data-field]") : [];
-    var changes = {};
-    for (var i = 0; i < inputs.length; i++) {
-      var key = inputs[i].getAttribute("data-field");
-      var raw = inputs[i].value;
-      changes[key] = raw === "" ? null : raw;   // empty inherits the default
+    if (settingsBusy(cache, scope)) { return; }
+    var out = collectChanges(cache, scope);
+    if (out.invalid.length) {
+      settingsMsg(cache, "invalid value" + (out.invalid.length > 1 ? "s" : "")
+        + ": " + out.invalid.map(function (p) {
+            return p.key + ": " + p.message;
+          }).join("; "), true);
+      return;
     }
-    if (!Object.keys(changes).length) {
-      settingsMsg(cache, "nothing to save", true); return;
+    if (!Object.keys(out.changes).length) {
+      settingsMsg(cache, "nothing to save", true);
+      return;
     }
-    settingsPost(cache, scope, {
-      confirm: true,
-      revision: revsFor(cache.name)[scope === "config" ? "config" : "shared"],
-      changes: changes,
-    }).then(function (out) { reportSettingsResult(cache, out); })
-      .catch(function () {
-        settingsMsg(cache, "save failed - retrying", true);
-      });
+    settingsPending[cache.name] = { scope: scope, mode: "save",
+                                    changes: out.changes,
+                                    summary: out.summary };
+    settingsConfirm(cache, settingsPending[cache.name]);
   }
 
   function rollbackSettings(cache, scope) {
-    settingsPost(cache, scope, {
-      confirm: true,
-      revision: revsFor(cache.name)[scope === "config" ? "config" : "shared"],
-      rollback: true,
-    }).then(function (out) { reportSettingsResult(cache, out); })
-      .catch(function () {
-        settingsMsg(cache, "undo failed - retrying", true);
-      });
+    if (settingsBusy(cache, scope)) { return; }
+    var undo = undoFor(cache.name, scope);
+    var values = (undo && undo.values) || {};
+    var original = origFor(cache.name, scope);
+    var summary = [];
+    for (var key in values) {
+      if (!hasOwn(values, key)) { continue; }
+      summary.push({ key: key,
+                     from: canonical("", null,
+                       hasOwn(original, key) ? original[key] : null),
+                     to: canonical("", null, values[key]) });
+    }
+    if (!summary.length) {
+      settingsMsg(cache, "no earlier save to undo", true);
+      return;
+    }
+    settingsPending[cache.name] = { scope: scope, mode: "rollback",
+                                    summary: summary };
+    settingsConfirm(cache, settingsPending[cache.name]);
+  }
+
+  // The only function that actually writes: reached from the confirmation
+  // panel, never directly from a click on Save.
+  function performSettingsWrite(cache, scope) {
+    var pending = settingsPending[cache.name];
+    if (!pending || pending.scope !== scope || settingsBusy(cache, scope)) {
+      return;
+    }
+    settingsPending[cache.name] = null;
+    settingsConfirm(cache, null);
+    var revision = revsFor(cache.name)[revKey(scope)];
+    var body = pending.mode === "rollback"
+      ? { confirm: true, revision: revision, rollback: true }
+      : { confirm: true, revision: revision, changes: pending.changes };
+    setSettingsBusy(cache, scope, true);
+    settingsPost(cache, scope, body).then(function (out) {
+      setSettingsBusy(cache, scope, false);
+      reportSettingsResult(cache, scope, out);
+    }, function () {
+      setSettingsBusy(cache, scope, false);
+      reportSettingsResult(cache, scope, { network: true });
+    });
   }
   // ---- polling (L01 / M09) ---------------------------------------------
   // One shared upstream sample per worker per second feeds every viewer; the
@@ -3706,6 +4106,10 @@ DASHBOARD_HTML = """<!doctype html>
           delete detailCache[key];
           delete settingsRevision[key];
           delete settingsDraft[key];
+          delete settingsOriginal[key];
+          delete settingsUndo[key];
+          delete settingsPending[key];
+          delete settingsInFlight[key];
         }
       }
       if (selected) {
@@ -3897,6 +4301,10 @@ DASHBOARD_HTML = """<!doctype html>
       delete detailCache[key];
       delete settingsRevision[key];
       delete settingsDraft[key];
+      delete settingsOriginal[key];
+      delete settingsUndo[key];
+      delete settingsPending[key];
+      delete settingsInFlight[key];
     }
     fleetRefs = null;           // the next render rebuilds the skeleton
     for (var card in fleetCards) {

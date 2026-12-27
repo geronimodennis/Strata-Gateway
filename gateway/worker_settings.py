@@ -17,6 +17,14 @@ Contract (STRATA-MONITOR-API.md):
   ``revision``, ``confirm: true`` and either a ``changes`` object or
   ``rollback: true``. Browser sessions require a matching Origin (enforced by
   the caller). Stale revisions answer 409 and never auto-retry.
+- Values are validated against the reviewed vocabulary and coerced from their
+  form representation (a text field is always a string): numeric strings and
+  the boolean tokens become the declared type, everything that does not parse
+  into the declared type stays rejected with a per-key problem (422) and
+  **nothing is written**. Only the keys the client actually changed are
+  forwarded: untouched worker-side keys are never re-sent, and ``null`` (or an
+  empty string) means an explicit clear — never an accidental wipe of
+  unrelated persisted model configuration.
 - Shared settings: the worker replaces the whole defaults object, so the
   gateway merges changed keys into the current defaults and submits the
   complete object; an explicit ``null`` removes a key (inherit the default) and
@@ -39,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections import OrderedDict
 
 import aiohttp
@@ -102,11 +111,46 @@ class Problem(Exception):
         return out
 
 
+#: Boolean tokens accepted from a form field (case-insensitive). Anything
+#: else — including ``"yes"``/``"no"``, which read as prose in some locales —
+#: stays rejected rather than being guessed at.
+_BOOL_TRUE = frozenset({"true", "1"})
+_BOOL_FALSE = frozenset({"false", "0"})
+
+
+def _as_finite_float(text):
+    """Parse a numeric string. Returns ``None`` when it is not a finite
+    number (``""``, ``"hot"``, ``"nan"``, ``"inf"`` are all rejected)."""
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _looks_integral(text: str) -> bool:
+    """True for a plain integer literal (``"42"``, ``"-3"``) — used to hand
+    back an ``int`` instead of ``42.0`` so a worker never sees a type change
+    it did not ask for."""
+    return text.strip().lstrip("+-").isdigit()
+
+
 def check_value(kind, key, value):
     """Validate and coerce one submitted value. Returns ``(ok, coerced, msg)``.
 
     ``None`` always means "inherit the default" and is accepted for every kind.
-    Explicit zero and False are preserved (never collapsed to None)."""
+    Explicit zero and False are preserved (never collapsed to None).
+
+    A browser form field is always a **string**, so the scalar kinds also
+    accept the string a text input produces — ``"0.7"``, ``"42"`` and the
+    boolean tokens ``"true"``/``"false"``/``"1"``/``"0"`` — and coerce them to
+    the declared type. Anything that does not parse into the declared type is
+    still rejected with a per-key problem: coercion never guesses. An empty
+    string is read as an explicit clear (the same meaning as ``None``); the
+    dashboard omits untouched fields entirely, so it never relies on this.
+
+    ``names`` keeps accepting a comma-separated string (the natural text form
+    of a list) and enum fields keep accepting one of their declared words."""
     if value is None:
         return True, None, ""
     if isinstance(kind, list):                       # enum
@@ -116,16 +160,38 @@ def check_value(kind, key, value):
     if kind == "bool":
         if isinstance(value, bool):
             return True, value, ""
+        if isinstance(value, str):
+            token = value.strip().casefold()
+            if token in _BOOL_TRUE:
+                return True, True, ""
+            if token in _BOOL_FALSE:
+                return True, False, ""
+            if token == "":
+                return True, None, ""
         return False, None, f"{key}: expected true or false, got {value!r}"
     if kind == "integer":
         if isinstance(value, int) and not isinstance(value, bool):
             return True, value, ""
         if isinstance(value, float) and value.is_integer():
             return True, int(value), ""
+        if isinstance(value, str):
+            if not value.strip():
+                return True, None, ""
+            number = _as_finite_float(value)
+            if number is not None and number.is_integer():
+                return True, int(number), ""
         return False, None, f"{key}: expected an integer, got {value!r}"
     if kind == "number":
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return True, value, ""
+        if isinstance(value, str):
+            if not value.strip():
+                return True, None, ""
+            number = _as_finite_float(value)
+            if number is not None:
+                # Keep a plain integer literal an int: "42" must not become
+                # 42.0 and change the worker's stored type.
+                return True, (int(number) if _looks_integral(value) else number), ""
         return False, None, f"{key}: expected a number, got {value!r}"
     if kind == "names":
         if isinstance(value, list) and all(isinstance(v, str) for v in value):
@@ -200,20 +266,56 @@ class WorkerSettings:
             "undo": self._undo_info(server.name, scope),
         }
 
+    @staticmethod
+    def _kind_field(kind):
+        """Publish one field kind to the browser: a plain word (``number``,
+        ``integer``, ``bool``, ``names``) or the list of allowed words for an
+        enum. Never a Python repr — the dashboard coerces with exactly this."""
+        return list(kind) if isinstance(kind, list) else str(kind)
+
     def _shape(self, scope: str, payload: dict) -> dict:
         if not isinstance(payload, dict):
             payload = {}
         if scope == "settings":
+            defaults = payload.get("defaults")
+            defaults = dict(defaults) if isinstance(defaults, dict) else {}
+            # The reviewed vocabulary is published even when the worker holds
+            # no defaults at all: an empty defaults object must still render a
+            # complete, editable form (every field tagged "inherited") instead
+            # of an empty group whose save button has nothing to send.
+            vocabulary = [{"key": key, "kind": self._kind_field(kind)}
+                          for key, kind in SHARED_FIELDS.items()]
             return {
                 "shared": bool(payload.get("shared")),
-                "defaults": payload.get("defaults")
-                if isinstance(payload.get("defaults"), dict) else {},
+                "defaults": defaults,
+                "vocabulary": vocabulary,
             }
         # Persisted config: publish only what the worker reports (never invent
         # fields); the file label and sensitive values stay out of the response.
-        keys = payload.get("keys")
+        # The reviewed vocabulary only TYPES keys the worker already publishes
+        # — it never adds a field the worker does not serve.
+        raw_keys = payload.get("keys")
+        keys = []
+        if isinstance(raw_keys, list):
+            for entry in raw_keys:
+                if isinstance(entry, str):
+                    keys.append({"key": entry, "kind": ""})
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                item = dict(entry)          # never mutate the upstream payload
+                key = item.get("key")
+                reviewed = CONFIG_FIELDS.get(key) if isinstance(key, str) else None
+                if reviewed is not None:
+                    # The gateway validates against its reviewed kind, so the
+                    # browser must coerce with the SAME kind the value will be
+                    # validated by (the worker's own label may differ).
+                    item["kind"] = self._kind_field(reviewed)
+                elif "kind" not in item or item["kind"] is None:
+                    item["kind"] = ""
+                keys.append(item)
         return {
-            "keys": keys if isinstance(keys, list) else [],
+            "keys": keys,
             "note": payload.get("note") if isinstance(payload.get("note"), str) else "",
         }
 

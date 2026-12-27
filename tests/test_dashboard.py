@@ -1677,3 +1677,105 @@ def test_public_offline_label(tmp_path):
     assert "wc-offline" in off["phase_class"]
     assert off["phase_aria"] == "Status: OFFLINE"
     assert off["console_errors"] == []
+
+
+# ---------------------------------------------------------------------------
+# Owner-approved fix (27 December 2026): the dashboard's "Apply to request"
+# and "Save for next start" buttons. The write path transmits only changed,
+# coerced keys behind an explicit confirmation and reports every outcome
+# honestly — a failed write is never shown as saved, and an uncertain write
+# is never replayed.
+# ---------------------------------------------------------------------------
+
+@requires_node
+def test_settings_writes_send_only_changed_keys(tmp_path):
+    """The Apply/Save write path (admin-settings-writes harness scenario).
+
+    The complete settings vocabulary renders even though the worker's
+    defaults object holds only one key; an untouched form submits NOTHING; a
+    changed numeric string is coerced to its declared type and shown in an
+    explicit confirmation (worker, scope, old -> new, lifetime effect) before
+    exactly ONE request carrying ONLY the changed key; the save buttons are
+    disabled while that write is in flight; a 422 states its per-key problems
+    and keeps the draft; a 401 redirects to the unlock page; a 409 resyncs
+    instead of wedging; a network failure is reported as uncertain and never
+    replayed; and the config scope stays strictly isolated — it sends only
+    its own changed persisted key, never a shared key and never a null for an
+    untouched field (which is what used to clear unrelated persisted model
+    configuration)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-settings-writes",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    w = out["writes"]
+
+    # 1. Complete vocabulary from a nearly-empty defaults object.
+    v = w["vocabulary"]
+    assert v["temperature_kind"] == "number"
+    assert v["effort_choices"] == "low,medium,high"   # enum published
+    assert v["inherited_tagged"]                      # absent key marked
+
+    # 2. An untouched form submits nothing at all.
+    u = w["untouched"]
+    assert u["msg"] == "nothing to save" and "err" in u["msg_class"]
+    assert u["confirm_hidden"] and u["posts"] == 0
+
+    # 3. The confirmation names the worker, the scope, old -> new and the
+    #    lifetime effect, and sends nothing before it is confirmed.
+    c = w["confirm"]
+    assert c["shown"] and c["posts"] == 0
+    assert "Apply to request" in c["text"] and "alpha" in c["text"]
+    assert "shared defaults" in c["text"]
+    assert "temperature: 0.7 → 0.5" in c["text"]
+    assert "subsequent requests" in c["text"]
+
+    # 4. While the (delayed) write is in flight the buttons are disabled and
+    #    the confirmation panel is closed; exactly ONE request follows.
+    assert w["inflight"]["save_disabled"] and w["inflight"]["confirm_hidden"]
+    a = w["apply"]
+    assert a["posts"] == 1
+    assert a["body"]["confirm"] is True and a["body"]["revision"] == 1
+    # ONLY the changed key, coerced to a NUMBER (not the form string "0.5"),
+    # and never a null for an untouched field.
+    assert a["body"]["changes"] == {"temperature": 0.5}
+    assert isinstance(a["body"]["changes"]["temperature"], float)
+    assert a["msg"] == "saved revision 2: temperature"
+    assert "err" not in a["msg_class"]
+    assert a["save_reenabled"]
+
+    # 5. A refused write (422) states its per-key problems, keeps the typed
+    #    draft and never reports success.
+    r = w["rejected"]
+    assert r["posts"] == 2 and "err" in r["msg_class"]
+    assert "expected a number" in r["msg"] and "temperature" in r["msg"]
+    assert r["draft_kept"] and r["confirm_hidden"]
+
+    # 6. An expired session redirects to the unlock page — never "saved".
+    un = w["unauthorized"]
+    assert un["posts"] == 3 and un["redirected"]
+    assert "session expired" in un["msg"] and "err" in un["msg_class"]
+
+    # 7. A stale revision (409) is reported and resynced, never wedged.
+    s = w["stale"]
+    assert s["posts"] == 4 and "err" in s["msg_class"]
+    assert "revision moved on" in s["msg"]
+
+    # 8. A network failure is UNCERTAIN (never success) and never replayed.
+    n = w["network"]
+    assert n["posts"] == 5 and n["replayed"] == 0
+    assert "may or may not" in n["msg"] and "err" in n["msg_class"]
+
+    # 9. The config scope: its own confirmation names the next model start,
+    #    and its request carries ONLY its changed persisted key — no shared
+    #    key, no nulls, no scope crossover.
+    cc = w["config_confirm"]
+    assert cc["shown"]
+    assert "Save for next start" in cc["text"] and "alpha" in cc["text"]
+    assert "persisted model configuration" in cc["text"]
+    assert "NEXT model start" in cc["text"]
+    assert "model_path: /models/alpha.gguf → /models/new.gguf" in cc["text"]
+    cfg = w["config"]
+    assert cfg["posts"] == 1
+    assert cfg["body"] == {"confirm": True, "revision": 2,
+                           "changes": {"model_path": "/models/new.gguf"}}
+    assert "saved revision 3" in cfg["msg"] and "err" not in cfg["msg_class"]
+    assert w["console_errors"] == []

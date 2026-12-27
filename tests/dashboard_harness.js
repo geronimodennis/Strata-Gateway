@@ -68,6 +68,14 @@
 //                      and detail zones; the first fully successful tick
 //                      replaces them atomically with real content
 //   public-skeleton    the same placeholder behaviour on the anonymous page
+//   admin-settings-writes Apply/Save write path (owner-approved fix): the
+//                      complete vocabulary renders from an empty defaults
+//                      object; an untouched form submits nothing; a changed
+//                      value is confirmed (worker, scope, old -> new,
+//                      lifetime) and then sent as ONLY the changed, coerced
+//                      key; buttons disable in flight; 422/401/409/network
+//                      outcomes report honestly and never replay; the config
+//                      scope stays isolated from the shared scope
 //
 // P1.5 nav scenarios read SG_NAV_SEED (the raw sessionStorage value for the
 // nav key — seed a refresh) and SG_NAV_NO_STORAGE=1 (unavailable storage).
@@ -582,6 +590,10 @@ const documentStub = {
 const redirects = [];
 const clipboardWrites = [];
 const fetchCalls = [];
+// Owner-approved fix coverage: the exact method + body of every request the
+// page made, so a test can prove a save sent ONLY the changed keys (and never
+// a null for an untouched field) and never crossed scopes.
+const fetchPayloads = [];
 const consoleErrors = [];
 let plan = Object.create(null);   // url -> array of steps
 const planIndex = Object.create(null);
@@ -624,12 +636,20 @@ function settleResponse(resolve, step) {
 const allSignals = [];
 
 function fetchStub(url, init) {
+  const method = String((init && init.method) || "GET").toUpperCase();
   fetchCalls.push(url);
+  fetchPayloads.push({ url: url, method: method,
+                       body: (init && init.body) || null });
   const signal = init && init.signal;
   if (signal) { allSignals.push(signal); }
-  const steps = plan[url] || [{ status: 500, body: {} }];
-  const i = planIndex[url] || 0;
-  planIndex[url] = i + 1;
+  // A plan may be keyed by METHOD ("POST /admin/worker/config?...") so a GET
+  // and a POST to the same URL consume independent step sequences — a settings
+  // GET, its POST and the resync GET after it each get their own fixture.
+  // Plain URL keys keep working for every existing scenario.
+  const pkey = method + " " + url;
+  const steps = plan[pkey] || plan[url] || [{ status: 500, body: {} }];
+  const i = planIndex[pkey] || 0;
+  planIndex[pkey] = i + 1;
   const step = steps[Math.min(i, steps.length - 1)];
   if (step.reject) {
     return Promise.reject(new Error("network failure"));
@@ -823,12 +843,22 @@ function adminPlan(cfg, servers, metrics) {
 
 // ---- P1.5 silent-update scenario -----------------------------------------
 // The settings endpoints carry ?server=NAME; the plan keys must match the
-// full URL the page fetches.
+// full URL the page fetches. The shared payload mirrors the gateway's own
+// shape (P1.5 follow-up): the reviewed vocabulary is ALWAYS published — the
+// defaults object here holds only temperature, and reasoning_effort must
+// still render (tagged "inherited") so a save has a complete form to diff.
 function settingsPlan() {
   const p = Object.create(null);
   ["alpha", "beta"].forEach((name) => {
     p["/admin/worker/settings?server=" + name] = [ok({
-      revision: 1, fields: { defaults: { temperature: 0.7 } }, undo: true,
+      revision: 1, undo: true,
+      fields: {
+        defaults: { temperature: 0.7 },
+        vocabulary: [
+          { key: "temperature", kind: "number" },
+          { key: "reasoning_effort", kind: ["low", "medium", "high"] },
+        ],
+      },
     })];
     p["/admin/worker/config?server=" + name] = [ok({
       revision: 2,
@@ -1276,6 +1306,173 @@ async function runSilentScenario() {
   };
 }
 
+// Owner-approved fix: the Apply/Save write path. Open the worker's settings,
+// prove the complete vocabulary renders from an almost-empty defaults object,
+// then drive every write outcome: an untouched form submits NOTHING; a
+// changed numeric string is coerced and confirmed (worker, scope, old -> new,
+// lifetime) before exactly ONE request carrying only the changed keys; the
+// buttons disable while that write is in flight; a 422 states its per-key
+// problems and keeps the draft; a 401 redirects to the unlock page; a 409
+// resyncs instead of wedging; a network failure is reported as uncertain and
+// never replayed; and the config scope ("Save for next start") sends only
+// its own changed persisted key — the two scopes never mix.
+async function runSettingsWritesScenario() {
+  const detail = elements["detail"];
+  const msgBox = () => detail.querySelector("#settings-msg");
+  const confirmBox = () => detail.querySelector("#settings-confirm");
+  const field = (key) => detail.querySelector('input[data-field="' + key + '"]');
+  const saveBtn = (scope) => detail.querySelector(
+    '[data-action="save"][data-scope="' + scope + '"]');
+  const confirmBtn = () => detail.querySelector('[data-action="confirm-write"]');
+  const postsTo = (url) => fetchPayloads.filter(
+    (p) => p.method === "POST" && p.url === url);
+  const applyUrl = "/admin/worker/settings?server=alpha";
+  const configUrl = "/admin/worker/config?server=alpha";
+
+  clickDetails();
+  await drain();
+  clickTab("settings");
+  await drain();
+  await drain();                       // both settings GETs land and render
+
+  const tempInput = field("temperature");
+  const effInput = field("reasoning_effort");
+  const pathInput = field("model_path");
+  if (!tempInput || !effInput || !pathInput) {
+    throw new Error("settings groups did not render the vocabulary");
+  }
+
+  writesOut = {
+    // Complete vocabulary from a defaults object that only holds temperature.
+    vocabulary: {
+      temperature_kind: tempInput.getAttribute("data-kind"),
+      effort_choices: effInput.getAttribute("data-choices"),
+      inherited_tagged: effInput.getAttribute("placeholder") === "inherited",
+    },
+  };
+
+  // 1. An untouched form submits NOTHING: no confirmation, no request.
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  writesOut.untouched = {
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+    confirm_hidden: !!confirmBox().hidden,
+    posts: postsTo(applyUrl).length,
+  };
+
+  // 2. A changed numeric STRING opens the confirmation and sends NOTHING yet.
+  typeInDetail(field("temperature"), "0.5");
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  writesOut.confirm = {
+    shown: !confirmBox().hidden,
+    text: confirmBox().textContent,
+    posts: postsTo(applyUrl).length,   // still zero: confirm comes first
+  };
+
+  // 3. Confirm: buttons disable while the (delayed) write is in flight, the
+  //    panel closes, and exactly ONE request carries ONLY the changed key
+  //    coerced to its declared type.
+  detail.dispatch("click", { target: confirmBtn() });
+  writesOut.inflight = {
+    save_disabled: saveBtn("settings").hasAttribute("disabled"),
+    confirm_hidden: !!confirmBox().hidden,
+  };
+  await advance(latency);
+  await drain();
+  const applyPosts = postsTo(applyUrl);
+  writesOut.apply = {
+    posts: applyPosts.length,
+    body: applyPosts.length ? JSON.parse(applyPosts[0].body) : null,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+    save_reenabled: !saveBtn("settings").hasAttribute("disabled"),
+  };
+
+  // 4. A refused write (422) states its per-key problems, keeps the draft
+  //    (the reloaded field still shows the typed value) and resyncs.
+  typeInDetail(field("temperature"), "0.6");
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  writesOut.rejected = {
+    posts: postsTo(applyUrl).length,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+    draft_kept: !!field("temperature") && field("temperature").value === "0.6",
+    confirm_hidden: !!confirmBox().hidden,
+  };
+
+  // 5. An expired session (401) redirects to the unlock page — never "saved".
+  typeInDetail(field("temperature"), "0.8");
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  writesOut.unauthorized = {
+    posts: postsTo(applyUrl).length,
+    redirected: redirects.indexOf("/admin/unlock") >= 0,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+  };
+
+  // 6. A stale revision (409) reports the conflict and resyncs; the browser
+  //    never wedges and never auto-retries the refused write.
+  typeInDetail(field("temperature"), "0.9");
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  writesOut.stale = {
+    posts: postsTo(applyUrl).length,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+  };
+
+  // 7. A network failure is reported as UNCERTAIN (never success) and is
+  //    never replayed automatically.
+  typeInDetail(field("temperature"), "1.0");
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  const netPosts = postsTo(applyUrl).length;
+  await drain();
+  writesOut.network = {
+    posts: netPosts,
+    replayed: postsTo(applyUrl).length - netPosts,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+  };
+
+  // 8. The config scope sends ONLY its own changed persisted key (no shared
+  //    key, no nulls) and its confirmation names the next model start.
+  typeInDetail(field("model_path"), "/models/new.gguf");
+  detail.dispatch("click", { target: saveBtn("config") });
+  await drain();
+  writesOut.config_confirm = {
+    shown: !confirmBox().hidden,
+    text: confirmBox().textContent,
+  };
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  const configPosts = postsTo(configUrl);
+  writesOut.config = {
+    posts: configPosts.length,
+    body: configPosts.length ? JSON.parse(configPosts[0].body) : null,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+  };
+  writesOut.console_errors = consoleErrors.slice();
+}
+
 // ---- run ----------------------------------------------------------------
 let pre = null;
 let silentOut = null;
@@ -1296,6 +1493,7 @@ let retryOut = null;        // R3: Retry-After backoff and recovery
 let hungOut = null;         // R3: hung-request bound and recovery
 let pageOut = null;         // R3: page-exit cleanup and bfcache resume
 let skelOut = null;         // skeleton initiative: placeholders during load,
+let writesOut = null;       // owner-approved fix: settings writes (apply/save)
                             // atomic replacement on the first success
 
 (async function main() {
@@ -1352,6 +1550,29 @@ let skelOut = null;         // skeleton initiative: placeholders during load,
     };
   } else if (scenario === "admin-silent" || scenario === "admin-silent-fail") {
     plan = silentPlan();
+  } else if (scenario === "admin-settings-writes") {
+    // Owner-approved fix: the Apply/Save buttons transmit only the changed,
+    // coerced keys behind an explicit confirmation. The POST fixtures drive
+    // every outcome in order — a successful delayed write (so the in-flight
+    // state is observable), a per-key 422, an expired session (401), a stale
+    // revision (409) and a network failure whose outcome stays uncertain.
+    plan = silentPlan();
+    plan["POST /admin/worker/settings?server=alpha"] = [
+      // delayed() takes the raw body and wraps it as an ok response itself.
+      delayed(latency, { revision: 2, scope: "settings",
+                         changed: ["temperature"] }),
+      { status: 422, body: { error: { code: "invalid_value",
+          message: "value rejected",
+          problems: [{ key: "temperature",
+                      message: "expected a number" }] } } },
+      { status: 401, body: {} },
+      { status: 409, body: { error: { code: "stale_revision",
+          message: "revision moved on" } } },
+      { reject: true },                 // network: uncertain, never replayed
+    ];
+    plan["POST /admin/worker/config?server=alpha"] = [
+      ok({ revision: 3, scope: "config", changed: ["model_path"] }),
+    ];
   } else if (scenario === "admin-reading") {
     plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
       readingMetrics("alpha"));
@@ -1878,6 +2099,8 @@ let skelOut = null;         // skeleton initiative: placeholders during load,
     skelOut = { in_flight: inFlight, after_success: probe() };
   } else if (scenario === "admin-silent" || scenario === "admin-silent-fail") {
     await runSilentScenario();
+  } else if (scenario === "admin-settings-writes") {
+    await runSettingsWritesScenario();
   } else if (scenario === "admin-reading") {
     // The reading worker's state card must match native Strata's Monitor: the
     // Reading badge lit, "Reading prompt" label, prompt-read progress, info tone.
@@ -2244,6 +2467,7 @@ let skelOut = null;         // skeleton initiative: placeholders during load,
   if (hungOut !== null) { out.hung = hungOut; }
   if (pageOut !== null) { out.page = pageOut; }
   if (skelOut !== null) { out.skeleton = skelOut; }
+  if (writesOut !== null) { out.writes = writesOut; }
   // R3: the self-paced loop registers NO setInterval and always leaves
   // exactly one scheduled cycle (no duplicate loops).
   out.set_interval_calls = intervalCalls;

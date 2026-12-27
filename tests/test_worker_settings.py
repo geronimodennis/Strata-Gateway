@@ -18,7 +18,7 @@ from gateway.metrics import MetricsCollector
 from gateway.mock_server import MockModel, MockState
 from gateway.proxy import Proxy, new_session
 from gateway.registry import Registry
-from gateway.worker_settings import Problem, WorkerSettings
+from gateway.worker_settings import Problem, WorkerSettings, check_value
 from tests.conftest import ID_SECRET, start_app, start_mock
 
 CONFIRM = {"X-Strata-Confirm": "worker-settings"}
@@ -248,6 +248,59 @@ async def test_explicit_zero_and_false_survive_save(make_config):
                                               "mtp": False}
         values = {e["key"]: e["value"] for e in h.state["keys"]}
         assert values["sampling.temperature"] == 0 and values["mtp"] is False
+    finally:
+        await close(h)
+
+
+def test_form_strings_coerce_to_declared_types():
+    """A browser text field is always a STRING on the wire: the scalar kinds
+    accept the string a form produces and coerce it to the declared type,
+    while anything that does not parse is still rejected (coercion never
+    guesses). An empty string is an explicit clear; zero/false survive."""
+    # numbers
+    assert check_value("number", "t", "0.7") == (True, 0.7, "")
+    assert check_value("number", "t", "42") == (True, 42, "")   # stays int
+    assert check_value("number", "t", " -2.5 ") == (True, -2.5, "")
+    assert check_value("number", "t", "hot")[0] is False
+    assert check_value("number", "t", "nan")[0] is False
+    # integers reject fractional strings
+    assert check_value("integer", "n", "7") == (True, 7, "")
+    assert check_value("integer", "n", "7.5")[0] is False
+    # booleans accept the natural tokens
+    assert check_value("bool", "b", "true") == (True, True, "")
+    assert check_value("bool", "b", "1") == (True, True, "")
+    assert check_value("bool", "b", "false") == (True, False, "")
+    assert check_value("bool", "b", "0") == (True, False, "")
+    assert check_value("bool", "b", "yes")[0] is False
+    # explicit clears and preserved zero/false
+    assert check_value("number", "t", "") == (True, None, "")
+    assert check_value("number", "t", None) == (True, None, "")
+    assert check_value("number", "t", 0) == (True, 0, "")
+    assert check_value("bool", "b", False) == (True, False, "")
+    # enum words and the comma-separated names form
+    assert check_value(["low", "high"], "e", "high") == (True, "high", "")
+    assert check_value(["low", "high"], "e", "ultra")[0] is False
+    assert check_value("names", "g", "a, b ,c") == (True, ["a", "b", "c"], "")
+
+
+async def test_string_form_values_coerce_through_the_write_path(make_config):
+    """End to end: a save whose values arrived as form strings writes the
+    COERCED types to the worker — "0.7" never reaches it as text."""
+    h = await make_settings(make_config)
+    try:
+        out = await h.ws.handle(FakeRequest(
+            "POST", server="wk", headers=CONFIRM,
+            body={"confirm": True, "revision": 0,
+                  "changes": {"sampling.temperature": "0.75", "mtp": "true"}},
+            ), "config")
+        assert out["changed"] == ["mtp", "sampling.temperature"]
+        sent = h.state["posts"][-1]["set"]
+        assert sent == {"sampling.temperature": 0.75, "mtp": True}
+        assert isinstance(sent["sampling.temperature"], float)
+        assert isinstance(sent["mtp"], bool)
+        values = {e["key"]: e["value"] for e in h.state["keys"]}
+        assert values["sampling.temperature"] == 0.75
+        assert values["mtp"] is True
     finally:
         await close(h)
 
