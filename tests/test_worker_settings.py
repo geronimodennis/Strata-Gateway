@@ -284,6 +284,36 @@ def test_form_strings_coerce_to_declared_types():
     assert check_value("names", "g", "a, b ,c") == (True, ["a", "b", "c"], "")
 
 
+def test_reasoning_effort_uses_loaded_model_vocabulary():
+    """The settings form must not offer gateway-generic effort words that the
+    loaded Strata model rejects."""
+    route = SimpleNamespace(effort={
+        "supported": ["off", "low", "high", "xhigh"],
+        "selected": None,
+    })
+    info = SimpleNamespace(routes=(route,))
+    snapshot = SimpleNamespace(server=lambda name: info)
+    registry = SimpleNamespace(snapshot=lambda: snapshot)
+    ws = WorkerSettings(registry, None)
+    fields = ws._shared_fields(SimpleNamespace(name="wk"))
+    assert fields["reasoning_effort"] == ["off", "low", "high", "xhigh"]
+    shaped = ws._shape("settings", {"defaults": {}}, fields)
+    effort = next(item for item in shaped["vocabulary"]
+                  if item["key"] == "reasoning_effort")
+    assert effort["kind"] == ["off", "low", "high", "xhigh"]
+
+
+def test_reasoning_effort_fallback_is_worker_safe_without_evidence():
+    """A missing optional discovery probe still must not advertise max/medium
+    values known to fail on the verified worker family."""
+    registry = SimpleNamespace(
+        snapshot=lambda: SimpleNamespace(server=lambda name:
+                                         SimpleNamespace(routes=())))
+    ws = WorkerSettings(registry, None)
+    fields = ws._shared_fields(SimpleNamespace(name="wk"))
+    assert fields["reasoning_effort"] == ["off", "low", "high", "xhigh"]
+
+
 async def test_string_form_values_coerce_through_the_write_path(make_config):
     """End to end: a save whose values arrived as form strings writes the
     COERCED types to the worker — "0.7" never reaches it as text."""

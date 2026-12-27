@@ -63,7 +63,10 @@ SHARED_FIELDS = {
     "temperature": "number", "top_p": "number", "top_k": "integer",
     "seed": "integer", "max_tokens": "integer",
     "reasoning_budget_tokens": "integer",
-    "reasoning_effort": ["none", "low", "medium", "high", "xhigh", "max"],
+    # Fallback vocabulary for workers whose optional native template evidence
+    # is unavailable. When evidence exists, _shared_fields replaces this with
+    # the loaded model's exact supported levels.
+    "reasoning_effort": ["off", "low", "high", "xhigh"],
     "experimental_speed_projection": "bool",
 }
 
@@ -292,10 +295,42 @@ class WorkerSettings:
 
     # -- GET --------------------------------------------------------------
 
+    def _shared_fields(self, server) -> dict:
+        """Return shared fields with the loaded model's native effort vocabulary.
+
+        ``reasoning_effort`` is model-family specific.  Discovery derives the
+        accepted words from the loaded worker model's own chat template and
+        stores them on that route.  Do not offer a broader hard-coded list when
+        native evidence is available: a value such as ``max`` can be a valid
+        gateway-side word but still be rejected by the worker.
+        """
+        fields = dict(SHARED_FIELDS)
+        supported = []
+        try:
+            info = self._registry.snapshot().server(server.name)
+            if info is not None:
+                for route in info.routes:
+                    effort = route.effort
+                    levels = effort.get("supported") if isinstance(effort, dict) else None
+                    if isinstance(levels, list) and levels:
+                        supported = [
+                            word.strip() for word in levels
+                            if isinstance(word, str) and word.strip()
+                        ]
+                        if supported:
+                            break
+        except (AttributeError, TypeError):
+            # Discovery evidence is optional; retain the reviewed fallback when
+            # a test registry or an older snapshot has no route evidence.
+            supported = []
+        if supported:
+            fields["reasoning_effort"] = supported
+        return fields
+
     async def _get(self, server, scope: str, generation: int) -> dict:
         payload = await self._fetch(server, "/settings" if scope == "settings"
                                     else "/config")
-        fields = self._shape(scope, payload)
+        fields = self._shape(scope, payload, self._shared_fields(server))
         revision = self._revision.get((server.name, scope), 0)
         return {
             # Safe display name (owner directive): a configured name that
@@ -316,10 +351,12 @@ class WorkerSettings:
         enum. Never a Python repr — the dashboard coerces with exactly this."""
         return list(kind) if isinstance(kind, list) else str(kind)
 
-    def _shape(self, scope: str, payload: dict) -> dict:
+    def _shape(self, scope: str, payload: dict,
+               shared_fields: dict | None = None) -> dict:
         if not isinstance(payload, dict):
             payload = {}
         if scope == "settings":
+            shared_fields = shared_fields or SHARED_FIELDS
             defaults = payload.get("defaults")
             defaults = dict(defaults) if isinstance(defaults, dict) else {}
             # The reviewed vocabulary is published even when the worker holds
@@ -327,7 +364,7 @@ class WorkerSettings:
             # complete, editable form (every field tagged "inherited") instead
             # of an empty group whose save button has nothing to send.
             vocabulary = [{"key": key, "kind": self._kind_field(kind)}
-                          for key, kind in SHARED_FIELDS.items()]
+                          for key, kind in shared_fields.items()]
             return {
                 "shared": bool(payload.get("shared")),
                 "defaults": defaults,
@@ -431,7 +468,7 @@ class WorkerSettings:
 
     async def _save(self, server, scope: str, generation: int,
                     changes: dict, revision: int) -> dict:
-        fields = SHARED_FIELDS if scope == "settings" else CONFIG_FIELDS
+        fields = self._shared_fields(server) if scope == "settings" else CONFIG_FIELDS
         validated: dict = {}
         problems: list = []
         for key, value in changes.items():
