@@ -24,6 +24,15 @@ Validation:
 - No production `gateway.json`, runtime state, or identifier secret changes
 - No live Strata settings writes
 
+Release verification:
+
+- Commit: `42925bc`
+- Tag: [`v0.2.11`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.11)
+- GitHub Actions: [run 52052897811](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52052897811)
+- PyPI: [strata-gateway 0.2.11](https://pypi.org/project/strata-gateway/0.2.11/)
+- Ubuntu, macOS and Windows tests, build, Trusted Publishing and PyPI
+  metadata/hash/clean-install verification: passed
+
 ## 0.2.10 — 26 December 2026
 
 This release adds accessible skeleton loading states to the dashboard. Fleet

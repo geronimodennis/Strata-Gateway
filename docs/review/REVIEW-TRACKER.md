@@ -1029,6 +1029,14 @@ Worker reorder and duplicate model names are covered structurally: navigation ke
 
 ## Release verification
 
+**27 December 2026 — v0.2.11 released and verified.** Commit
+`42925bc`, tag [`v0.2.11`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.11),
+and [GitHub Actions run 52052897811](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52052897811).
+The Ubuntu, macOS and Windows suites passed; the build, Trusted Publishing and
+PyPI metadata, distribution-hash and clean-install verification all passed.
+The published package is
+[strata-gateway 0.2.11](https://pypi.org/project/strata-gateway/0.2.11/).
+
 **22 December 2026 — PyPI automation DONE.** [v0.2.3](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.3)
 at `dd981ce`: Windows `python -m pytest -q -W error::DeprecationWarning -p no:cacheprovider --basetemp=<fresh-dir>`
 passed 453 tests. [Run 51052913483](https://github.com/geronimodennis/Strata-Gateway/actions/runs/51052913483)
