@@ -203,6 +203,49 @@ def check_value(kind, key, value):
     return False, None, f"{key}: unsupported kind {kind!r}"
 
 
+# -- worker-published metadata bounds ---------------------------------------
+#: Bounds for the metadata the browser renders directly: ``choices`` are the
+#: allowed words of a select, a native ``kind`` is a short coercion hint and a
+#: published key is a run-config name. Anything outside these bounds is
+#: dropped rather than forwarded, so a malformed or hostile worker payload
+#: can never reach the browser as junk options or an oversized attribute.
+CHOICES_MAX = 64              #: entries in one choices/kind list
+CHOICE_LEN_MAX = 128          #: characters per choice word
+KIND_LEN_MAX = 64             #: characters in one scalar kind word
+KEY_LEN_MAX = 256             #: characters in one published key
+
+
+def safe_choices(raw):
+    """The allowed words of a select, or ``None`` when unusable.
+
+    Only a bounded list of bounded, non-empty strings survives: a scalar, an
+    empty list, a non-string member or an oversized entry drops the whole
+    ``choices`` value. The dashboard then falls back to the reviewed enum —
+    never to invented options.
+    """
+    if not isinstance(raw, list) or not raw or len(raw) > CHOICES_MAX:
+        return None
+    out = []
+    for item in raw:
+        if not isinstance(item, str) or not item or len(item) > CHOICE_LEN_MAX:
+            return None
+        out.append(item)
+    return out
+
+
+def safe_kind(raw):
+    """A worker-published kind as the browser may coerce with: a bounded
+    printable scalar word, or a bounded enum word list, otherwise ``""`` —
+    an unknown kind renders as a safe text input and the server keeps
+    validating the value."""
+    if isinstance(raw, list):
+        return safe_choices(raw) or ""
+    if isinstance(raw, str) and raw and len(raw) <= KIND_LEN_MAX \
+            and raw.isprintable():
+        return raw
+    return ""
+
+
 class WorkerSettings:
     """Owner-only settings/config adapters resolved through the registry."""
 
@@ -293,26 +336,53 @@ class WorkerSettings:
         # Persisted config: publish only what the worker reports (never invent
         # fields); the file label and sensitive values stay out of the response.
         # The reviewed vocabulary only TYPES keys the worker already publishes
-        # — it never adds a field the worker does not serve.
+        # — it never adds a field the worker does not serve. Every entry is
+        # rebuilt from an explicit allowlist {key, value, help, kind, choices}
+        # so any other native field (paths, labels, anything the worker chose
+        # to include) can never reach the browser.
         raw_keys = payload.get("keys")
         keys = []
         if isinstance(raw_keys, list):
             for entry in raw_keys:
                 if isinstance(entry, str):
-                    keys.append({"key": entry, "kind": ""})
+                    if entry and len(entry) <= KEY_LEN_MAX:
+                        keys.append({"key": entry, "kind": ""})
                     continue
                 if not isinstance(entry, dict):
                     continue
-                item = dict(entry)          # never mutate the upstream payload
-                key = item.get("key")
-                reviewed = CONFIG_FIELDS.get(key) if isinstance(key, str) else None
+                key = entry.get("key")
+                if not isinstance(key, str) or not key \
+                        or len(key) > KEY_LEN_MAX:
+                    continue
+                # ``value`` passes through as parsed JSON: it is the current
+                # editable value the owner needs, and the server-aware
+                # sanitizer in handle() masks anything infrastructure-bearing
+                # before the payload leaves the gateway.
+                value = entry.get("value")
+                help_text = entry.get("help")
+                if not isinstance(help_text, str):
+                    help_text = ""
+                reviewed = CONFIG_FIELDS.get(key)
                 if reviewed is not None:
                     # The gateway validates against its reviewed kind, so the
                     # browser must coerce with the SAME kind the value will be
                     # validated by (the worker's own label may differ).
-                    item["kind"] = self._kind_field(reviewed)
-                elif "kind" not in item or item["kind"] is None:
-                    item["kind"] = ""
+                    kind = self._kind_field(reviewed)
+                    # A reviewed ENUM's options ARE the reviewed list — the
+                    # browser renders exactly what a save may send. For a
+                    # reviewed scalar, the worker's own safe choices win
+                    # (never invent options when native metadata exists).
+                    choices = (None if isinstance(reviewed, list)
+                               else safe_choices(entry.get("choices")))
+                else:
+                    # Unreviewed: the worker's own bounded metadata, else a
+                    # safe text input with worker-side validation.
+                    kind = safe_kind(entry.get("kind"))
+                    choices = safe_choices(entry.get("choices"))
+                item = {"key": key, "value": value, "help": help_text,
+                        "kind": kind}
+                if choices is not None:
+                    item["choices"] = choices
                 keys.append(item)
         return {
             "keys": keys,

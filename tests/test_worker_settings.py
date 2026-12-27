@@ -18,7 +18,8 @@ from gateway.metrics import MetricsCollector
 from gateway.mock_server import MockModel, MockState
 from gateway.proxy import Proxy, new_session
 from gateway.registry import Registry
-from gateway.worker_settings import Problem, WorkerSettings, check_value
+from gateway.worker_settings import (Problem, WorkerSettings, check_value,
+                                     safe_choices, safe_kind)
 from tests.conftest import ID_SECRET, start_app, start_mock
 
 CONFIRM = {"X-Strata-Confirm": "worker-settings"}
@@ -301,6 +302,74 @@ async def test_string_form_values_coerce_through_the_write_path(make_config):
         values = {e["key"]: e["value"] for e in h.state["keys"]}
         assert values["sampling.temperature"] == 0.75
         assert values["mtp"] is True
+    finally:
+        await close(h)
+
+
+def test_safe_choices_and_kind_bounds():
+    """Worker-published metadata is bounded before it reaches the browser:
+    choices survive only as a bounded list of bounded non-empty strings, and
+    a native kind only as a bounded printable word or word list — everything
+    malformed is dropped, never forwarded."""
+    assert safe_choices(["low", "high"]) == ["low", "high"]
+    assert safe_choices([]) is None              # empty: no options to show
+    assert safe_choices("low") is None           # scalar, not a list
+    assert safe_choices(["low", 7]) is None      # non-string member
+    assert safe_choices([""]) is None            # empty word
+    assert safe_choices(["x" * 129]) is None     # oversized word
+    assert safe_choices(["x"] * 65) is None      # oversized list
+    assert safe_kind("number") == "number"
+    assert safe_kind("float") == "float"         # unknown word: text input
+    assert safe_kind("x" * 65) == ""             # oversized word dropped
+    assert safe_kind("bad\nkind") == ""          # not a printable word
+    assert safe_kind(42) == "" and safe_kind(None) == ""
+    assert safe_kind(["none", "high"]) == ["none", "high"]
+    assert safe_kind(["x" * 129]) == ""          # oversized enum dropped
+    assert safe_kind([]) == ""
+
+
+async def test_config_shape_allowlist_and_safe_choices(make_config):
+    """Only {key, value, help, kind, choices} reaches the browser. Native
+    choices survive when safe; malformed/oversized metadata is dropped; a
+    reviewed key always coerces with the gateway's own kind (a reviewed
+    enum's options ARE the reviewed list); extra native fields — paths,
+    labels, anything — never leave the gateway."""
+    h = await make_settings(make_config)
+    try:
+        h.state["keys"] = [
+            {"key": "anthropic_thinking", "value": "model", "help": "h",
+             "kind": "bogus-native", "choices": ["model", "on_request"],
+             "path": "C:\\secret\\run.json", "label": "infra.example:8080"},
+            {"key": "mtp", "value": False, "help": "m", "kind": "bool",
+             "choices": [1, 2]},               # malformed choices dropped
+            {"key": "weird", "value": 3, "help": "w",
+             "kind": ["x" * 300]},             # oversized enum kind dropped
+            {"key": "gpu_layers", "value": 20, "help": "n",
+             "kind": "integer", "choices": ["10", "20"]},
+            {"value": 1},                      # no key: skipped
+            42,                                # not an entry: skipped
+        ]
+        out = await h.ws.handle(FakeRequest("GET", server="wk"), "config")
+        entries = {e["key"]: e for e in out["fields"]["keys"]}
+        assert set(entries) == {"anthropic_thinking", "mtp", "weird",
+                                "gpu_layers"}
+        # The allowlist: exactly the five permitted fields, never more.
+        for entry in entries.values():
+            assert set(entry) <= {"key", "value", "help", "kind", "choices"}
+        first = entries["anthropic_thinking"]
+        assert "path" not in first and "label" not in first
+        # Reviewed enum: the reviewed options are the kind; the native copy
+        # is not published (the reviewed list is what a save may send).
+        assert first["kind"] == ["model", "on_request"]
+        assert "choices" not in first
+        # Reviewed scalar keeps its reviewed kind; native choices are kept
+        # only when safe — malformed ones are dropped, not forwarded.
+        assert entries["mtp"]["kind"] == "bool" and "choices" not in entries["mtp"]
+        # Unreviewed: bounded native metadata wins; oversized kind -> "".
+        assert entries["gpu_layers"]["kind"] == "integer"
+        assert entries["gpu_layers"]["choices"] == ["10", "20"]
+        assert entries["weird"]["kind"] == "" and "choices" not in entries["weird"]
+        assert entries["weird"]["value"] == 3 and entries["weird"]["help"] == "w"
     finally:
         await close(h)
 

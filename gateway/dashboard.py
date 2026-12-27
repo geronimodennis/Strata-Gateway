@@ -762,20 +762,22 @@ DASHBOARD_HTML = """<!doctype html>
   .confirm-panel { border: 1px solid var(--amber); border-radius: 8px;
                    padding: 0.6rem 0.8rem; margin-top: 0.6rem; font-size: 0.82rem; }
   .confirm-panel table { margin: 0.4rem 0; }
-  /* Confirmation panel shown before any settings write: the worker, the scope,
-     every changed key with its old and new value, and the lifetime effect. */
-  .settings-confirm { border: 1px solid var(--amber); border-radius: 8px;
-                      padding: 0.6rem 0.8rem; margin-top: 0.6rem;
-                      font-size: 0.82rem; background: var(--surface-2); }
-  .settings-confirm[hidden] { display: none; }
-  .settings-confirm .confirm-title { font-weight: 700; margin-bottom: 0.3rem; }
-  .settings-confirm .confirm-note { color: var(--muted); font-size: 0.76rem;
-                                    margin-bottom: 0.4rem; }
-  .settings-confirm .confirm-changes { margin: 0.3rem 0 0.5rem;
-                                       padding-left: 1.1rem; }
-  .settings-confirm .confirm-changes li { margin-bottom: 0.15rem; }
-  .field-row input:disabled { color: var(--muted); opacity: 0.85;
-                              background: var(--surface); }
+  /* Confirmation dialog shown before any settings write: a native modal
+     kept INSIDE the settings pane (the delegated #detail listeners and the
+     cache.root lookups keep working). It reuses the dialog.rates-modal
+     frame, so the focus trap, Escape/backdrop close, theme tokens,
+     responsive width and reduced-motion rules come from the header modals;
+     only the content width and the body typography differ. */
+  dialog.settings-write[open] { width: min(92vw, 560px);
+                                max-width: min(92vw, 560px); }
+  .settings-write .modal-scroll { padding: 0.85rem 1rem; }
+  .settings-write .confirm-note { color: var(--muted); font-size: 0.76rem;
+                                  margin-bottom: 0.4rem; }
+  .settings-write .confirm-changes { margin: 0.3rem 0 0.5rem;
+                                     padding-left: 1.1rem; }
+  .settings-write .confirm-changes li { margin-bottom: 0.15rem; }
+  .field-row input:disabled, .field-row select:disabled { color: var(--muted);
+                              opacity: 0.85; background: var(--surface); }
   .msg { font-size: 0.8rem; margin-top: 0.5rem; }
   .msg.ok { color: var(--mint); }
   .msg.err { color: var(--red); }
@@ -1927,12 +1929,16 @@ DASHBOARD_HTML = """<!doctype html>
       var cache = selected ? detailCache[selected] : null;
       if (cache) {
         var scope = t.getAttribute("data-scope") || "settings";
-        if (action === "save") { saveSettings(cache, scope); }
-        else { rollbackSettings(cache, scope); }
+        // `t` (the clicked button) is the focus-return target for the
+        // confirmation dialog — document.activeElement is unreliable for
+        // click-activated buttons across browsers.
+        if (action === "save") { saveSettings(cache, scope, t); }
+        else { rollbackSettings(cache, scope, t); }
       }
     } else if (action === "confirm-write" || action === "cancel-write") {
-      // Confirmation panel (explicit review before any write). Cancel keeps
-      // every draft exactly as typed.
+      // Confirmation dialog (explicit review before any write). Cancel, the
+      // X button, Escape and the backdrop all keep every draft as typed and
+      // send NOTHING.
       if (!selected || !detailCache[selected]) { return; }
       var pendingCache = detailCache[selected];
       if (action === "cancel-write") {
@@ -1948,13 +1954,18 @@ DASHBOARD_HTML = """<!doctype html>
         // Empty means "inherit the default" on the next save (M08): the
         // draft records the clear AND the field itself is emptied in place
         // (the settings groups render once per load — never on a tick — so
-        // the input is the save's source of truth and must show the clear).
+        // the control is the save's source of truth and must show the clear).
         var scopeBox = t.closest ? t.closest("[data-scope]") : null;
         var scope = scopeBox ? scopeBox.getAttribute("data-scope") : "settings";
         draftFor(selected, scope)[key] = "";
         var groupBox = t.closest ? t.closest(".settings-group") : null;
         var fieldInput = groupBox
           ? groupBox.querySelector('input[data-field="' + key + '"]') : null;
+        if (!fieldInput && groupBox) {
+          // The row may be a <select> (enum/bool/choices control).
+          fieldInput = groupBox.querySelector(
+            'select[data-field="' + key + '"]');
+        }
         if (fieldInput && !fieldInput.disabled
             && !(fieldInput.hasAttribute && fieldInput.hasAttribute("disabled"))) {
           fieldInput.value = "";
@@ -3408,7 +3419,23 @@ DASHBOARD_HTML = """<!doctype html>
       + "the next model start; the running model is not restarted.</div>"
       + '<div id="settings-config">Loading\u2026</div></div>'
       + '</div>'
-      + '<div class="settings-confirm" id="settings-confirm" hidden></div>'
+      // The confirmation is a native modal dialog INSIDE the settings pane:
+      // nested here, the delegated #detail click/input listeners still reach
+      // its buttons and cache.root.querySelector still finds it, while the
+      // native <dialog> provides the focus trap, top-layer stacking, Escape
+      // (cancel event) and ::backdrop. The title span is static so
+      // aria-labelledby never dangles after close; settingsConfirm() fills
+      // its textContent and the body on open.
+      + '<dialog class="rates-modal settings-write" id="settings-confirm"'
+      + ' aria-labelledby="settings-confirm-title"'
+      + ' aria-describedby="settings-confirm-note">'
+      + '<div class="modal-card">'
+      + '<div class="modal-head">'
+      + '<span class="modal-title" id="settings-confirm-title"></span>'
+      + '<button type="button" class="modal-close" data-action="cancel-write"'
+      + ' aria-label="Close confirmation">&#215;</button></div>'
+      + '<div class="modal-scroll" id="settings-confirm-body"></div>'
+      + '</div></dialog>'
       + '<div class="msg" id="settings-msg"></div>';
   }
 
@@ -3451,26 +3478,82 @@ DASHBOARD_HTML = """<!doctype html>
       });
   }
 
-  function fieldRow(key, value, draft, help, kind, readOnly) {
+  // One editable row. The CONTROL follows the declared metadata: native
+  // choices win (the worker published them — options are never invented
+  // when metadata exists), the reviewed enum list is the safety fallback, a
+  // bool renders a true/false select, numbers get numeric inputs and names /
+  // unknown kinds stay a safe text input the server validates. The Reset
+  // button and the inherited/read-only tags keep their meaning: Reset
+  // records an explicit clear (blank = inherit), never a submission.
+  function fieldRow(key, value, draft, help, kind, readOnly, nativeChoices) {
     var inherited = value === null || value === undefined;
     var current = draft && hasOwn(draft, key) ? draft[key] : value;
     var shown = current === null || current === undefined ? "" : String(current);
     var isEnum = Array.isArray(kind);
+    var source = Array.isArray(nativeChoices) && nativeChoices.length
+      ? nativeChoices : (isEnum ? kind : null);
+    var opts = null;
+    if (source) {
+      opts = [];
+      for (var oi = 0; oi < source.length; oi++) {
+        if (typeof source[oi] === "string" && source[oi] !== "") {
+          opts.push(source[oi]);
+        }
+      }
+      if (!opts.length) { opts = null; }
+    }
+    var isBool = !opts && kind === "bool";
+    if (isBool) { opts = ["true", "false"]; }
     var kindAttr = isEnum ? "enum" : String(kind || "");
-    var choices = isEnum ? kind.join(",") : "";
+    var choicesAttr = opts ? opts.join(",") : "";
     var label = esc(key) + (inherited
       ? ' <span class="inherit-tag">inherited</span>' : "");
     if (readOnly) {
       label += ' <span class="inherit-tag">read-only</span>';
     }
-    return '<div class="field-row"><label title="' + attr(help || "") + '">'
-      + label + "</label>"
-      + '<input type="text" data-field="' + attr(key) + '"'
+    var common = ' data-field="' + attr(key) + '"'
       + ' data-kind="' + attr(kindAttr) + '"'
-      + (choices ? ' data-choices="' + attr(choices) + '"' : "")
-      + ' data-focus="f-' + attr(key) + '" value="' + attr(shown) + '"'
-      + (inherited ? ' placeholder="inherited"' : "")
-      + (readOnly ? " disabled" : "") + ">"
+      + (choicesAttr ? ' data-choices="' + attr(choicesAttr) + '"' : "")
+      + ' data-focus="f-' + attr(key) + '"';
+    var control;
+    if (opts) {
+      // <select>: the blank first option carries the inherited/clear state.
+      var blankLabel = inherited ? "inherited" : "(clear / inherit)";
+      var picked = shown;
+      // The worker holds a value outside the published options: show it
+      // truthfully as an extra selected option, so an untouched field never
+      // reads as blank and diffs to a false "clear".
+      var extra = picked !== "" && opts.indexOf(picked) < 0;
+      control = '<select' + common + (readOnly ? " disabled" : "") + ">"
+        + '<option value=""' + (picked === "" ? " selected" : "") + ">"
+        + esc(blankLabel) + "</option>";
+      for (var i = 0; i < opts.length; i++) {
+        control += '<option value="' + attr(opts[i]) + '"'
+          + (picked === opts[i] ? " selected" : "") + ">"
+          + esc(opts[i]) + "</option>";
+      }
+      if (extra) {
+        control += '<option value="' + attr(picked) + '" selected>'
+          + esc(picked) + "</option>";
+      }
+      control += "</select>";
+    } else if (kind === "number" || kind === "integer") {
+      // step=any keeps decimals for numbers; integers reject fractional
+      // typing at the control (and coerceField still validates locally).
+      control = '<input type="number"'
+        + (kind === "integer" ? ' step="1"' : ' step="any"')
+        + common + ' value="' + attr(shown) + '"'
+        + (inherited ? ' placeholder="inherited"' : "")
+        + (readOnly ? " disabled" : "") + ">";
+    } else {
+      // names (comma-separated), unknown and untyped kinds: a safe text
+      // input; the server owns the final validation.
+      control = '<input type="text"' + common + ' value="' + attr(shown) + '"'
+        + (inherited ? ' placeholder="inherited"' : "")
+        + (readOnly ? " disabled" : "") + ">";
+    }
+    return '<div class="field-row"><label title="' + attr(help || "") + '">'
+      + label + "</label>" + control
       + '<button data-action="reset-field" data-field="' + attr(key) + '"'
       + ((inherited || readOnly) ? " disabled" : "") + ">Reset</button></div>";
   }
@@ -3568,8 +3651,12 @@ DASHBOARD_HTML = """<!doctype html>
       var help = typeof entry === "string"
         ? "" : String((entry && entry.help) || "");
       var kind = typeof entry === "string" ? "" : ((entry && entry.kind) || "");
+      // Native options (sanitized by the gateway's _shape) win over the
+      // reviewed enum fallback inside fieldRow.
+      var choices = typeof entry === "string" || !entry
+        || !Array.isArray(entry.choices) ? null : entry.choices;
       original[key] = value;
-      rows += fieldRow(key, value, draft, help, kind, false);
+      rows += fieldRow(key, value, draft, help, kind, false, choices);
     }
     if (!rows) {
       rows = '<div class="muted">The worker reported no persisted keys.'
@@ -3589,9 +3676,35 @@ DASHBOARD_HTML = """<!doctype html>
   // kind is reported locally and never sent (the server validates again).
   function coerceField(kind, choices, raw) {
     var text = String(raw).trim();
+    // A boolean control owns its vocabulary: the true/false select must
+    // send a real BOOLEAN, never the option's text — so this branch runs
+    // before the choices check even when native choices are published.
+    if (kind === "bool") {
+      if (text === "") { return { ok: true, value: null }; }
+      var lower = text.toLowerCase();
+      if (lower === "true" || lower === "1") { return { ok: true, value: true }; }
+      if (lower === "false" || lower === "0") {
+        return { ok: true, value: false };
+      }
+      return { ok: false, message: "expected true or false" };
+    }
     if (choices && choices.length) {
       if (choices.indexOf(text) < 0) {
         return { ok: false, message: "expected one of " + choices.join(", ") };
+      }
+      // A select over numbers still sends a NUMBER (native metadata chose
+      // the options, not the type); plain string options stay strings.
+      if (kind === "number" || kind === "integer") {
+        var picked = Number(text);
+        if (!isFinite(picked)) {
+          return { ok: false,
+                   message: kind === "integer" ? "expected an integer"
+                                               : "expected a number" };
+        }
+        if (kind === "integer" && Math.floor(picked) !== picked) {
+          return { ok: false, message: "expected an integer" };
+        }
+        return { ok: true, value: picked };
       }
       return { ok: true, value: text };
     }
@@ -3607,15 +3720,6 @@ DASHBOARD_HTML = """<!doctype html>
         return { ok: false, message: "expected an integer" };
       }
       return { ok: true, value: n };
-    }
-    if (kind === "bool") {
-      if (text === "") { return { ok: true, value: null }; }
-      var lower = text.toLowerCase();
-      if (lower === "true" || lower === "1") { return { ok: true, value: true }; }
-      if (lower === "false" || lower === "0") {
-        return { ok: true, value: false };
-      }
-      return { ok: false, message: "expected true or false" };
     }
     if (kind === "names") {
       if (text === "") { return { ok: true, value: null }; }
@@ -3651,20 +3755,46 @@ DASHBOARD_HTML = """<!doctype html>
     return value;
   }
 
+  // What may be picked in this control. A <select>'s option values are the
+  // authority (the blank "" option is the clear state, not a choice); a
+  // text/number input keeps the comma-separated data-choices attribute.
+  function choicesOf(el) {
+    if (el.tagName === "SELECT") {
+      var out = [];
+      var opts = el.querySelectorAll("option");
+      for (var i = 0; i < opts.length; i++) {
+        var v = opts[i].getAttribute("value");
+        if (v) { out.push(v); }
+      }
+      return out.length ? out : null;
+    }
+    var attrText = el.getAttribute("data-choices") || "";
+    return attrText ? attrText.split(",") : null;
+  }
+
   // Only fields the owner actually edited are returned. A blank input where
   // the worker HOLDS a value is an explicit clear (null); a blank where it
   // holds nothing is simply untouched and is OMITTED from the payload. That is
   // what stops a save from clearing unrelated persisted model configuration.
   function collectChanges(cache, scope) {
     var box = settingsBox(cache, draftKey(scope));
-    // Only real <input> elements: the Reset BUTTON also carries data-field
-    // (it names the field to clear) and must never be read as a value.
-    var inputs = box && box.querySelectorAll
-      ? box.querySelectorAll("input[data-field]") : [];
+    // Both control types are collected: the Reset BUTTON also carries
+    // data-field (it names the field to clear) and must never be read as a
+    // value, so only real <input>/<select> elements are read — via two
+    // queries, because a comma selector is not portable to the dashboard's
+    // own selector engine.
+    var fields = [];
+    if (box && box.querySelectorAll) {
+      var inputs = box.querySelectorAll("input[data-field]");
+      var selects = box.querySelectorAll("select[data-field]");
+      var fi;
+      for (fi = 0; fi < inputs.length; fi++) { fields.push(inputs[fi]); }
+      for (fi = 0; fi < selects.length; fi++) { fields.push(selects[fi]); }
+    }
     var original = origFor(cache.name, scope);
     var changes = {}, summary = [], invalid = [];
-    for (var i = 0; i < inputs.length; i++) {
-      var input = inputs[i];
+    for (var i = 0; i < fields.length; i++) {
+      var input = fields[i];
       if (input.disabled
           || (input.hasAttribute && input.hasAttribute("disabled"))) {
         continue;                       // read-only row: never submitted
@@ -3672,8 +3802,16 @@ DASHBOARD_HTML = """<!doctype html>
       var key = input.getAttribute("data-field");
       if (!key) { continue; }
       var kind = input.getAttribute("data-kind") || "";
-      var choiceAttr = input.getAttribute("data-choices") || "";
-      var choices = choiceAttr ? choiceAttr.split(",") : null;
+      // A number input whose raw text does not parse reports value "" with
+      // validity.badInput (the browser's value sanitization): that is
+      // INVALID input to reject locally — never an implicit clear.
+      if (input.validity && input.validity.badInput) {
+        invalid.push({ key: key,
+                       message: kind === "integer" ? "expected an integer"
+                                                   : "expected a number" });
+        continue;
+      }
+      var choices = choicesOf(input);
       var raw = String(input.value === null || input.value === undefined
         ? "" : input.value);
       var held = hasOwn(original, key) ? original[key] : null;
@@ -3706,15 +3844,48 @@ DASHBOARD_HTML = """<!doctype html>
     return String(value);
   }
 
-  // Explicit confirmation before any write: the worker, the scope, every
-  // changed key with its old and new value, and the lifetime effect of this
-  // particular scope (subsequent requests vs. next model start).
+  // The button that opened the confirmation dialog, so closing it (Confirm,
+  // Cancel, Escape, backdrop, X) always returns focus to where the owner was.
+  var settingsWriteFocus = null;
+
+  // Explicit confirmation before any write: a native modal dialog kept
+  // inside the settings pane. It names the worker, the scope, every changed
+  // key with its old and new value, and the lifetime effect of this
+  // particular scope (subsequent requests vs. next model start). The native
+  // <dialog> supplies the focus trap, top-layer stacking and ::backdrop;
+  // Escape arrives as the cancel event. NOTHING is sent before Confirm —
+  // every cancel path only closes and keeps the drafts untouched.
   function settingsConfirm(cache, pending) {
-    var box = cache.root.querySelector("#settings-confirm");
-    if (!box) { return; }
+    var dialog = cache.root.querySelector("#settings-confirm");
+    if (!dialog) { return; }
+    if (!dialog._writeWired) {
+      dialog._writeWired = true;
+      // Key off the worker NAME, which is stable even if the cache object
+      // is rebuilt while the dialog exists.
+      var name = cache.name;
+      var cancelPending = function () {
+        settingsPending[name] = null;
+        if (dialog.open) { dialog.close(); }
+      };
+      dialog.addEventListener("cancel", function () {
+        // Escape: the browser's own dialog cancel — no write, drafts kept.
+        cancelPending();
+      });
+      dialog.addEventListener("close", function () {
+        document.body.classList.remove("modal-open");
+        if (settingsWriteFocus && settingsWriteFocus.focus) {
+          settingsWriteFocus.focus();
+        }
+        settingsWriteFocus = null;
+      });
+      dialog.addEventListener("click", function (ev) {
+        // Backdrop click (target === dialog element) cancels exactly like
+        // Cancel: the card fills the dialog box, so inner clicks never match.
+        if (ev.target === dialog) { cancelPending(); }
+      });
+    }
     if (!pending) {
-      box.innerHTML = "";
-      box.hidden = true;
+      if (dialog.open) { dialog.close(); }
       return;
     }
     var isConfig = pending.scope === "config";
@@ -3732,18 +3903,27 @@ DASHBOARD_HTML = """<!doctype html>
       rows += "<li>" + esc(change.key) + ": " + esc(fmtValue(change.from))
         + " \u2192 " + esc(fmtValue(change.to)) + "</li>";
     }
-    box.hidden = false;
-    box.innerHTML = '<div class="confirm-title">' + esc(title) + " \u00b7 "
-      + esc(cache.name) + " \u00b7 "
-      + (isConfig ? "persisted model configuration" : "shared defaults")
-      + "</div>"
-      + '<div class="confirm-note">' + esc(lifetime) + "</div>"
+    var titleEl = dialog.querySelector("#settings-confirm-title");
+    var body = dialog.querySelector("#settings-confirm-body");
+    if (!titleEl || !body) { return; }
+    // textContent, not HTML: the worker name is data, never markup.
+    titleEl.textContent = title + " \u00b7 " + cache.name + " \u00b7 "
+      + (isConfig ? "persisted model configuration" : "shared defaults");
+    body.innerHTML = '<div class="confirm-note" id="settings-confirm-note">'
+      + esc(lifetime) + "</div>"
       + '<ul class="confirm-changes">' + rows + "</ul>"
       + '<div class="settings-foot">'
       + '<button data-action="confirm-write">'
       + (pending.mode === "rollback" ? "Undo changes" : "Confirm write")
       + "</button>"
       + '<button data-action="cancel-write">Cancel</button></div>';
+    if (!dialog.open) {
+      dialog.showModal();
+      document.body.classList.add("modal-open");
+    }
+    // Keyboard accessibility: focus lands on the action that writes.
+    var confirmBtn = body.querySelector('[data-action="confirm-write"]');
+    if (confirmBtn && confirmBtn.focus) { confirmBtn.focus(); }
   }
 
   function settingsBusy(cache, scope) {
@@ -3853,7 +4033,7 @@ DASHBOARD_HTML = """<!doctype html>
     loadSettings(cache);                // refresh both groups from the worker
   }
 
-  function saveSettings(cache, scope) {
+  function saveSettings(cache, scope, trigger) {
     if (settingsBusy(cache, scope)) { return; }
     var out = collectChanges(cache, scope);
     if (out.invalid.length) {
@@ -3870,10 +4050,12 @@ DASHBOARD_HTML = """<!doctype html>
     settingsPending[cache.name] = { scope: scope, mode: "save",
                                     changes: out.changes,
                                     summary: out.summary };
+    // Focus returns to this exact button when the dialog closes.
+    settingsWriteFocus = trigger || settingsWriteFocus;
     settingsConfirm(cache, settingsPending[cache.name]);
   }
 
-  function rollbackSettings(cache, scope) {
+  function rollbackSettings(cache, scope, trigger) {
     if (settingsBusy(cache, scope)) { return; }
     var undo = undoFor(cache.name, scope);
     var values = (undo && undo.values) || {};
@@ -3892,6 +4074,7 @@ DASHBOARD_HTML = """<!doctype html>
     }
     settingsPending[cache.name] = { scope: scope, mode: "rollback",
                                     summary: summary };
+    settingsWriteFocus = trigger || settingsWriteFocus;
     settingsConfirm(cache, settingsPending[cache.name]);
   }
 

@@ -1691,46 +1691,80 @@ def test_public_offline_label(tmp_path):
 def test_settings_writes_send_only_changed_keys(tmp_path):
     """The Apply/Save write path (admin-settings-writes harness scenario).
 
-    The complete settings vocabulary renders even though the worker's
-    defaults object holds only one key; an untouched form submits NOTHING; a
-    changed numeric string is coerced to its declared type and shown in an
-    explicit confirmation (worker, scope, old -> new, lifetime effect) before
-    exactly ONE request carrying ONLY the changed key; the save buttons are
-    disabled while that write is in flight; a 422 states its per-key problems
-    and keeps the draft; a 401 redirects to the unlock page; a 409 resyncs
+    The complete settings vocabulary renders with metadata-typed controls
+    even though the worker's defaults object holds only two keys; an
+    untouched form submits NOTHING; a changed numeric string opens the
+    NATIVE confirmation dialog — exact title, focus on Confirm, background
+    locked — and Cancel, Escape and the backdrop all close without writing
+    while keeping the draft and restoring focus to the Save button (a stale
+    Confirm after Escape sends nothing); Confirm then sends exactly ONE
+    request carrying ONLY the changed key; the save buttons are disabled
+    while that write is in flight; a 422 states its per-key problems and
+    keeps the draft; a 401 redirects to the unlock page; a 409 resyncs
     instead of wedging; a network failure is reported as uncertain and never
-    replayed; and the config scope stays strictly isolated — it sends only
-    its own changed persisted key, never a shared key and never a null for an
-    untouched field (which is what used to clear unrelated persisted model
-    configuration)."""
+    replayed; and the config scope stays strictly isolated — it opens its
+    own exact title and sends only its own changed persisted key, never a
+    shared key and never a null for an untouched field (which is what used
+    to clear unrelated persisted model configuration)."""
     from gateway.app import _dashboard_html
     out = _run_harness("admin-settings-writes",
                        _extract_script(_dashboard_html(True)), tmp_path)
     w = out["writes"]
 
-    # 1. Complete vocabulary from a nearly-empty defaults object.
-    v = w["vocabulary"]
-    assert v["temperature_kind"] == "number"
-    assert v["effort_choices"] == "low,medium,high"   # enum published
-    assert v["inherited_tagged"]                      # absent key marked
+    # 1. Complete vocabulary with controls typed by their declared metadata.
+    v = w["controls"]
+    assert v["dialog_tag"] == "DIALOG"                     # native <dialog>
+    assert v["dialog_labelledby"] == "settings-confirm-title"
+    assert v["temperature_type"] == "number"               # decimals allowed
+    assert v["temperature_step"] == "any" and v["temperature_kind"] == "number"
+    assert v["seed_type"] == "number" and v["seed_step"] == "1"
+    assert v["seed_placeholder"] == "inherited"            # absent key marked
+    assert v["effort_tag"] == "SELECT"                     # enum -> select
+    assert v["effort_choices"] == "low,medium,high"        # every choice
+    assert v["effort_options"] == 4 and v["effort_blank"] == "inherited"
+    assert v["bool_tag"] == "SELECT" and v["bool_options"] == 3
+    assert v["path_type"] == "text" and v["alias_type"] == "text"
+    assert v["alias_value"] == "llama,qwen"                # names form
+    assert v["attn_tag"] == "SELECT" and v["attn_options"] == 4
+    assert v["attn_value"] == "auto"                       # native choices
 
-    # 2. An untouched form submits nothing at all.
+    # 2. An untouched form submits nothing at all — the dialog never opens.
     u = w["untouched"]
     assert u["msg"] == "nothing to save" and "err" in u["msg_class"]
-    assert u["confirm_hidden"] and u["posts"] == 0
+    assert not u["dialog_open"] and u["posts"] == 0
 
-    # 3. The confirmation names the worker, the scope, old -> new and the
-    #    lifetime effect, and sends nothing before it is confirmed.
+    # 3. The dialog names the worker, the scope, old -> new and the
+    #    lifetime effect, focuses Confirm, locks the background, and sends
+    #    nothing before it is confirmed.
     c = w["confirm"]
     assert c["shown"] and c["posts"] == 0
+    assert c["title"] == "Apply to request \u00b7 alpha \u00b7 shared defaults"
     assert "Apply to request" in c["text"] and "alpha" in c["text"]
     assert "shared defaults" in c["text"]
-    assert "temperature: 0.7 → 0.5" in c["text"]
+    assert "temperature: 0.7 \u2192 0.5" in c["text"]
     assert "subsequent requests" in c["text"]
+    assert c["focus_on_confirm"] and c["body_locked"]
 
-    # 4. While the (delayed) write is in flight the buttons are disabled and
-    #    the confirmation panel is closed; exactly ONE request follows.
-    assert w["inflight"]["save_disabled"] and w["inflight"]["confirm_hidden"]
+    # 4. Cancel: closes with no write, keeps the draft, unlocks the
+    #    background and returns focus to the Save button.
+    x = w["cancel"]
+    assert not x["open"] and x["posts"] == 0
+    assert x["draft_kept"] and x["focus_restored"] and x["body_unlocked"]
+
+    # 5. Escape (the dialog's native cancel event): same close, and the
+    #    stale Confirm button left in the closed dialog sends NOTHING.
+    e = w["escape"]
+    assert not e["open"] and e["posts"] == 0 and e["stale_confirm_sent"] == 0
+    assert e["draft_kept"] and e["focus_restored"]
+
+    # 6. A backdrop click cancels exactly like Cancel.
+    b = w["backdrop"]
+    assert not b["open"] and b["posts"] == 0
+    assert b["draft_kept"] and b["focus_restored"]
+
+    # 7. While the (delayed) write is in flight the buttons are disabled and
+    #    the dialog is closed; exactly ONE request follows.
+    assert w["inflight"]["save_disabled"] and not w["inflight"]["dialog_open"]
     a = w["apply"]
     assert a["posts"] == 1
     assert a["body"]["confirm"] is True and a["body"]["revision"] == 1
@@ -1742,40 +1776,135 @@ def test_settings_writes_send_only_changed_keys(tmp_path):
     assert "err" not in a["msg_class"]
     assert a["save_reenabled"]
 
-    # 5. A refused write (422) states its per-key problems, keeps the typed
+    # 8. A refused write (422) states its per-key problems, keeps the typed
     #    draft and never reports success.
     r = w["rejected"]
     assert r["posts"] == 2 and "err" in r["msg_class"]
     assert "expected a number" in r["msg"] and "temperature" in r["msg"]
-    assert r["draft_kept"] and r["confirm_hidden"]
+    assert r["draft_kept"] and not r["dialog_open"]
 
-    # 6. An expired session redirects to the unlock page — never "saved".
+    # 9. An expired session redirects to the unlock page — never "saved".
     un = w["unauthorized"]
     assert un["posts"] == 3 and un["redirected"]
     assert "session expired" in un["msg"] and "err" in un["msg_class"]
 
-    # 7. A stale revision (409) is reported and resynced, never wedged.
+    # 10. A stale revision (409) is reported and resynced, never wedged.
     s = w["stale"]
     assert s["posts"] == 4 and "err" in s["msg_class"]
     assert "revision moved on" in s["msg"]
 
-    # 8. A network failure is UNCERTAIN (never success) and never replayed.
+    # 11. A network failure is UNCERTAIN (never success) and never replayed.
     n = w["network"]
     assert n["posts"] == 5 and n["replayed"] == 0
     assert "may or may not" in n["msg"] and "err" in n["msg_class"]
 
-    # 9. The config scope: its own confirmation names the next model start,
-    #    and its request carries ONLY its changed persisted key — no shared
-    #    key, no nulls, no scope crossover.
+    # 12. The config scope: its OWN dialog with the exact title and the
+    #     next-model-start lifetime, and a request carrying ONLY its changed
+    #     persisted key — no shared key, no untouched field, no scope
+    #     crossover.
     cc = w["config_confirm"]
-    assert cc["shown"]
+    assert cc["shown"] and cc["posts"] == 0
+    assert cc["title"] == ("Save for next start \u00b7 alpha \u00b7 "
+                           "persisted model configuration")
     assert "Save for next start" in cc["text"] and "alpha" in cc["text"]
     assert "persisted model configuration" in cc["text"]
     assert "NEXT model start" in cc["text"]
-    assert "model_path: /models/alpha.gguf → /models/new.gguf" in cc["text"]
+    assert "model_path: /models/alpha.gguf \u2192 /models/new.gguf" in cc["text"]
     cfg = w["config"]
     assert cfg["posts"] == 1
     assert cfg["body"] == {"confirm": True, "revision": 2,
                            "changes": {"model_path": "/models/new.gguf"}}
     assert "saved revision 3" in cfg["msg"] and "err" not in cfg["msg_class"]
     assert w["console_errors"] == []
+
+
+@requires_node
+def test_settings_typed_controls_and_explicit_reset(tmp_path):
+    """Metadata-driven controls (admin-settings-controls harness scenario).
+
+    Every declared kind renders its control — number (step any) and integer
+    (step 1) inputs, enum and bool selects with every allowed choice, a
+    native-choices select and a names text input — and a save submits only
+    the edited keys with their COERCED types: 0.5 as a number, an explicit
+    0 preserved (never null, never omitted), the enum as its word and the
+    bool select as a real boolean, while the untouched inherited top_p is
+    omitted from the payload. An invalid numeric value is rejected locally
+    with a per-key message and ZERO requests (the dialog never opens and
+    the typed text stays). An explicit Reset on a held persisted value is
+    sent as null, and the config payload carries only its two edited keys —
+    the untouched model_path stays out."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-settings-controls",
+                       _extract_script(_dashboard_html(True)), tmp_path)
+    c = out["controls"]
+
+    # 1. Controls rendered from kind/choices metadata.
+    r = c["rendered"]
+    assert r["temperature"] == {"tag": "INPUT", "type": "number",
+                                "step": "any"}
+    assert r["top_p"]["tag"] == "INPUT" and r["top_p"]["type"] == "number"
+    assert r["top_p"]["value"] == "0.9"          # held value rendered
+    assert r["top_p"]["placeholder"] is None     # NOT inherited
+    assert r["seed"] == {"tag": "INPUT", "type": "number", "step": "1",
+                         "placeholder": "inherited"}   # absent -> inherited
+    assert r["effort"]["tag"] == "SELECT"
+    assert r["effort"]["options"] == ["", "low", "medium", "high"]
+    assert r["effort"]["blank_label"] == "inherited"
+    assert r["effort"]["value"] == "" and not r["effort"]["selected"]
+    assert r["bool"]["tag"] == "SELECT"
+    assert r["bool"]["options"] == ["", "true", "false"]
+    assert r["bool"]["value"] == ""
+    assert r["aliases"] == {"tag": "INPUT", "type": "text",
+                            "value": "llama,qwen"}
+    assert r["attention"]["tag"] == "SELECT"
+    assert r["attention"]["options"] == ["", "auto", "sdpa", "flash"]
+    assert r["attention"]["value"] == "auto"     # native choices rendered
+
+    # 2. Coerced payload types behind the confirmation; untouched top_p
+    #    omitted; nothing sent before Confirm.
+    conf = c["settings_confirm"]
+    assert conf["open"] and conf["posts"] == 0
+    assert "temperature: 0.7 \u2192 0.5" in conf["text"]
+    assert "seed: (clear / inherit) \u2192 0" in conf["text"]
+    assert "reasoning_effort: (clear / inherit) \u2192 high" in conf["text"]
+    assert ("experimental_speed_projection: (clear / inherit) \u2192 false"
+            in conf["text"])
+    w = c["settings_write"]
+    assert w["posts"] == 1 and "err" not in w["msg_class"]
+    body = w["body"]
+    assert body["confirm"] is True and body["revision"] == 1
+    changes = body["changes"]
+    assert set(changes) == {"temperature", "seed", "reasoning_effort",
+                            "experimental_speed_projection"}
+    assert changes["temperature"] == 0.5 and isinstance(changes["temperature"],
+                                                        float)
+    assert changes["seed"] == 0                  # explicit zero survives
+    assert isinstance(changes["seed"], int) and changes["seed"] is not None
+    assert changes["reasoning_effort"] == "high"
+    assert changes["experimental_speed_projection"] is False  # real boolean
+
+    # 3. An invalid numeric value: local per-key rejection, ZERO new
+    #    requests, the dialog never opens and the typed text stays.
+    inv = c["invalid"]
+    assert inv["posts"] == 1                     # unchanged: nothing sent
+    assert "invalid value" in inv["msg"] and "expected a number" in inv["msg"]
+    assert "err" in inv["msg_class"] and not inv["dialog_open"]
+    assert inv["field_kept"]
+
+    # 4. Explicit Reset clears the control in place before the save.
+    assert c["reset"]["aliases_tag"] == "INPUT"
+    assert c["reset"]["aliases_value"] == ""
+
+    # 5. The config save confirms old -> new (clear/inherit labels) and
+    #    sends ONLY its two edited keys: the explicit clear as null and the
+    #    native-choice change; untouched model_path stays out.
+    cc = c["config_confirm"]
+    assert cc["open"] and cc["posts"] == 0
+    assert "aliases: llama, qwen \u2192 (clear / inherit)" in cc["text"]
+    assert "attention: auto \u2192 flash" in cc["text"]
+    cfg = c["config_write"]
+    assert cfg["posts"] == 1 and "err" not in cfg["msg_class"]
+    assert cfg["body"] == {"confirm": True, "revision": 2,
+                           "changes": {"aliases": None,
+                                       "attention": "flash"}}
+    assert c["console_errors"] == []

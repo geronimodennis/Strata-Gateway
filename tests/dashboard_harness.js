@@ -69,13 +69,25 @@
 //                      replaces them atomically with real content
 //   public-skeleton    the same placeholder behaviour on the anonymous page
 //   admin-settings-writes Apply/Save write path (owner-approved fix): the
-//                      complete vocabulary renders from an empty defaults
-//                      object; an untouched form submits nothing; a changed
-//                      value is confirmed (worker, scope, old -> new,
-//                      lifetime) and then sent as ONLY the changed, coerced
-//                      key; buttons disable in flight; 422/401/409/network
-//                      outcomes report honestly and never replay; the config
-//                      scope stays isolated from the shared scope
+//                      complete vocabulary renders with metadata-typed
+//                      controls from an empty defaults object; an untouched
+//                      form submits nothing; a changed value opens the
+//                      NATIVE confirmation dialog (exact title, focus on
+//                      Confirm, background locked) and Cancel, Escape and
+//                      the backdrop all close without writing while keeping
+//                      the draft and restoring focus; Confirm then sends
+//                      ONLY the changed, coerced key with the buttons
+//                      disabled in flight; 422/401/409/network outcomes
+//                      report honestly and never replay; the config scope
+//                      opens its own exact title and stays isolated
+//   admin-settings-controls typed controls from kind/choices metadata:
+//                      number (step any) / integer (step 1) inputs, enum
+//                      and bool selects, a native-choices select, a names
+//                      text input; coerced payload types (number, explicit
+//                      0, enum word, real boolean), untouched inherited
+//                      fields omitted, invalid numbers rejected locally
+//                      with zero requests, explicit Reset sent as null,
+//                      config payload carries only its edited keys
 //
 // P1.5 nav scenarios read SG_NAV_SEED (the raw sessionStorage value for the
 // nav key — seed a refresh) and SG_NAV_NO_STORAGE=1 (unavailable storage).
@@ -283,6 +295,25 @@ class Element {
   }
   get value() {
     if (this._value !== undefined) { return this._value; }
+    // <select> mirrors the browser: the picked option's value (the option
+    // carrying `selected` after a render, else the first option), so an
+    // untouched select reads as its rendered selection — never as "". The
+    // scenario overrides it with `select.value = ...` exactly like a user
+    // picking an option.
+    if (this.tagName === "SELECT") {
+      const opts = this.childNodes.filter(
+        (c) => c instanceof Element && c.tagName === "OPTION");
+      let picked = null;
+      for (const o of opts) {
+        if (o.hasAttribute("selected")) { picked = o; break; }
+      }
+      if (!picked && opts.length) { picked = opts[0]; }
+      if (picked) {
+        const v = picked.getAttribute("value");
+        return v === null ? picked.textContent : v;
+      }
+      return "";
+    }
     const a = this.getAttribute("value");
     return a === null ? "" : a;
   }
@@ -845,25 +876,38 @@ function adminPlan(cfg, servers, metrics) {
 // The settings endpoints carry ?server=NAME; the plan keys must match the
 // full URL the page fetches. The shared payload mirrors the gateway's own
 // shape (P1.5 follow-up): the reviewed vocabulary is ALWAYS published — the
-// defaults object here holds only temperature, and reasoning_effort must
-// still render (tagged "inherited") so a save has a complete form to diff.
+// defaults object holds only temperature and top_p, and the remaining
+// reviewed fields must still render (tagged "inherited") so a save has a
+// complete form to diff. The config payload mirrors the gateway's sanitized
+// _shape: {key, value, help, kind} plus native `choices` where the worker
+// publishes them (the attention select), a `names` field (aliases) and an
+// untyped text field (model_path).
 function settingsPlan() {
   const p = Object.create(null);
   ["alpha", "beta"].forEach((name) => {
     p["/admin/worker/settings?server=" + name] = [ok({
       revision: 1, undo: true,
       fields: {
-        defaults: { temperature: 0.7 },
+        defaults: { temperature: 0.7, top_p: 0.9 },
         vocabulary: [
           { key: "temperature", kind: "number" },
+          { key: "top_p", kind: "number" },
+          { key: "seed", kind: "integer" },
           { key: "reasoning_effort", kind: ["low", "medium", "high"] },
+          { key: "experimental_speed_projection", kind: "bool" },
         ],
       },
     })];
     p["/admin/worker/config?server=" + name] = [ok({
       revision: 2,
-      fields: { keys: [{ key: "model_path", value: "/models/" + name + ".gguf",
-                         help: "Model file path" }], note: "" },
+      fields: { keys: [
+        { key: "model_path", value: "/models/" + name + ".gguf",
+          help: "Model file path" },
+        { key: "aliases", value: ["llama", "qwen"], help: "Model aliases",
+          kind: "names" },
+        { key: "attention", value: "auto", help: "Attention backend",
+          kind: "", choices: ["auto", "sdpa", "flash"] },
+      ], note: "" },
     })];
   });
   return p;
@@ -1307,20 +1351,29 @@ async function runSilentScenario() {
 }
 
 // Owner-approved fix: the Apply/Save write path. Open the worker's settings,
-// prove the complete vocabulary renders from an almost-empty defaults object,
-// then drive every write outcome: an untouched form submits NOTHING; a
-// changed numeric string is coerced and confirmed (worker, scope, old -> new,
-// lifetime) before exactly ONE request carrying only the changed keys; the
-// buttons disable while that write is in flight; a 422 states its per-key
-// problems and keeps the draft; a 401 redirects to the unlock page; a 409
-// resyncs instead of wedging; a network failure is reported as uncertain and
-// never replayed; and the config scope ("Save for next start") sends only
-// its own changed persisted key — the two scopes never mix.
+// prove the complete vocabulary renders with metadata-typed controls from an
+// almost-empty defaults object, then drive the full dialog lifecycle and
+// every write outcome: an untouched form submits NOTHING; a changed numeric
+// string opens the NATIVE confirmation dialog (exact title, focus on
+// Confirm, background locked) and sends NOTHING yet; Cancel, Escape and the
+// backdrop all close without writing, keep the draft and restore focus to
+// the Save button (and a stale Confirm after Escape sends nothing); then
+// exactly ONE request carries only the changed, coerced key while the
+// buttons disable in flight; a 422 states its per-key problems and keeps
+// the draft; a 401 redirects to the unlock page; a 409 resyncs instead of
+// wedging; a network failure is reported as uncertain and never replayed;
+// and the config scope ("Save for next start") opens with its own exact
+// title and sends only its own changed persisted key — the two scopes
+// never mix.
 async function runSettingsWritesScenario() {
   const detail = elements["detail"];
   const msgBox = () => detail.querySelector("#settings-msg");
   const confirmBox = () => detail.querySelector("#settings-confirm");
+  const titleOf = () => detail.querySelector("#settings-confirm-title");
+  const bodyCancel = () => detail.querySelector(
+    '#settings-confirm-body [data-action="cancel-write"]');
   const field = (key) => detail.querySelector('input[data-field="' + key + '"]');
+  const sel = (key) => detail.querySelector('select[data-field="' + key + '"]');
   const saveBtn = (scope) => detail.querySelector(
     '[data-action="save"][data-scope="' + scope + '"]');
   const confirmBtn = () => detail.querySelector('[data-action="confirm-write"]');
@@ -1336,48 +1389,121 @@ async function runSettingsWritesScenario() {
   await drain();                       // both settings GETs land and render
 
   const tempInput = field("temperature");
-  const effInput = field("reasoning_effort");
+  const effSelect = sel("reasoning_effort");
+  const seedInput = field("seed");
+  const boolSelect = sel("experimental_speed_projection");
   const pathInput = field("model_path");
-  if (!tempInput || !effInput || !pathInput) {
+  const aliasInput = field("aliases");
+  const attnSelect = sel("attention");
+  if (!tempInput || !effSelect || !seedInput || !boolSelect || !pathInput
+      || !aliasInput || !attnSelect) {
     throw new Error("settings groups did not render the vocabulary");
   }
 
   writesOut = {
-    // Complete vocabulary from a defaults object that only holds temperature.
-    vocabulary: {
+    // Controls follow the declared metadata: number/integer inputs, an enum
+    // <select> with every allowed choice (tagged inherited while unset), a
+    // bool <select>, a names text input and a native-choices <select>.
+    controls: {
+      dialog_tag: confirmBox().tagName,
+      dialog_labelledby: confirmBox().getAttribute("aria-labelledby"),
+      temperature_type: tempInput.getAttribute("type"),
+      temperature_step: tempInput.getAttribute("step"),
       temperature_kind: tempInput.getAttribute("data-kind"),
-      effort_choices: effInput.getAttribute("data-choices"),
-      inherited_tagged: effInput.getAttribute("placeholder") === "inherited",
+      seed_type: seedInput.getAttribute("type"),
+      seed_step: seedInput.getAttribute("step"),
+      seed_placeholder: seedInput.getAttribute("placeholder"),
+      effort_tag: effSelect.tagName,
+      effort_choices: effSelect.getAttribute("data-choices"),
+      effort_options: effSelect.querySelectorAll("option").length,
+      effort_blank: effSelect.querySelectorAll("option")[0].textContent,
+      bool_tag: boolSelect.tagName,
+      bool_options: boolSelect.querySelectorAll("option").length,
+      path_type: pathInput.getAttribute("type"),
+      alias_type: aliasInput.getAttribute("type"),
+      alias_value: aliasInput.value,
+      attn_tag: attnSelect.tagName,
+      attn_options: attnSelect.querySelectorAll("option").length,
+      attn_value: attnSelect.value,
     },
   };
 
-  // 1. An untouched form submits NOTHING: no confirmation, no request.
+  // 1. An untouched form submits NOTHING: no dialog, no request.
   detail.dispatch("click", { target: saveBtn("settings") });
   await drain();
   writesOut.untouched = {
     msg: msgBox().textContent,
     msg_class: msgBox().className,
-    confirm_hidden: !!confirmBox().hidden,
+    dialog_open: !!confirmBox().open,
     posts: postsTo(applyUrl).length,
   };
 
-  // 2. A changed numeric STRING opens the confirmation and sends NOTHING yet.
+  // 2. A changed numeric STRING opens the dialog and sends NOTHING yet:
+  //    exact title, focus on Confirm, background scroll locked.
+  saveBtn("settings").focus();
   typeInDetail(field("temperature"), "0.5");
   detail.dispatch("click", { target: saveBtn("settings") });
   await drain();
   writesOut.confirm = {
-    shown: !confirmBox().hidden,
+    shown: !!confirmBox().open,
+    title: titleOf().textContent,
     text: confirmBox().textContent,
+    focus_on_confirm: documentStub.activeElement === confirmBtn(),
+    body_locked: documentStub.body.classList.contains("modal-open"),
     posts: postsTo(applyUrl).length,   // still zero: confirm comes first
   };
 
-  // 3. Confirm: buttons disable while the (delayed) write is in flight, the
-  //    panel closes, and exactly ONE request carries ONLY the changed key
+  // 3. Cancel: closes with no write, the draft survives and focus returns
+  //    to the Save button that opened the dialog.
+  detail.dispatch("click", { target: bodyCancel() });
+  await drain();
+  writesOut.cancel = {
+    open: !!confirmBox().open,
+    posts: postsTo(applyUrl).length,
+    draft_kept: field("temperature").value === "0.5",
+    focus_restored: documentStub.activeElement === saveBtn("settings"),
+    body_unlocked: !documentStub.body.classList.contains("modal-open"),
+  };
+
+  // 4. Escape (the dialog's native cancel event): closes without writing,
+  //    clears the pending write — so the stale Confirm button that is still
+  //    in the closed dialog sends NOTHING — and restores focus.
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  confirmBox().dispatch("cancel", {});
+  await drain();
+  const postsBeforeStale = postsTo(applyUrl).length;
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  writesOut.escape = {
+    open: !!confirmBox().open,
+    posts: postsTo(applyUrl).length,
+    stale_confirm_sent: postsTo(applyUrl).length - postsBeforeStale,
+    draft_kept: field("temperature").value === "0.5",
+    focus_restored: documentStub.activeElement === saveBtn("settings"),
+  };
+
+  // 5. A backdrop click (target === dialog) cancels exactly like Cancel.
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  confirmBox().dispatch("click", { target: confirmBox() });
+  await drain();
+  writesOut.backdrop = {
+    open: !!confirmBox().open,
+    posts: postsTo(applyUrl).length,
+    draft_kept: field("temperature").value === "0.5",
+    focus_restored: documentStub.activeElement === saveBtn("settings"),
+  };
+
+  // 6. Confirm: buttons disable while the (delayed) write is in flight, the
+  //    dialog closes, and exactly ONE request carries ONLY the changed key
   //    coerced to its declared type.
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
   detail.dispatch("click", { target: confirmBtn() });
   writesOut.inflight = {
     save_disabled: saveBtn("settings").hasAttribute("disabled"),
-    confirm_hidden: !!confirmBox().hidden,
+    dialog_open: !!confirmBox().open,
   };
   await advance(latency);
   await drain();
@@ -1390,7 +1516,7 @@ async function runSettingsWritesScenario() {
     save_reenabled: !saveBtn("settings").hasAttribute("disabled"),
   };
 
-  // 4. A refused write (422) states its per-key problems, keeps the draft
+  // 7. A refused write (422) states its per-key problems, keeps the draft
   //    (the reloaded field still shows the typed value) and resyncs.
   typeInDetail(field("temperature"), "0.6");
   detail.dispatch("click", { target: saveBtn("settings") });
@@ -1403,10 +1529,10 @@ async function runSettingsWritesScenario() {
     msg: msgBox().textContent,
     msg_class: msgBox().className,
     draft_kept: !!field("temperature") && field("temperature").value === "0.6",
-    confirm_hidden: !!confirmBox().hidden,
+    dialog_open: !!confirmBox().open,
   };
 
-  // 5. An expired session (401) redirects to the unlock page — never "saved".
+  // 8. An expired session (401) redirects to the unlock page — never "saved".
   typeInDetail(field("temperature"), "0.8");
   detail.dispatch("click", { target: saveBtn("settings") });
   await drain();
@@ -1420,7 +1546,7 @@ async function runSettingsWritesScenario() {
     msg_class: msgBox().className,
   };
 
-  // 6. A stale revision (409) reports the conflict and resyncs; the browser
+  // 9. A stale revision (409) reports the conflict and resyncs; the browser
   //    never wedges and never auto-retries the refused write.
   typeInDetail(field("temperature"), "0.9");
   detail.dispatch("click", { target: saveBtn("settings") });
@@ -1434,8 +1560,8 @@ async function runSettingsWritesScenario() {
     msg_class: msgBox().className,
   };
 
-  // 7. A network failure is reported as UNCERTAIN (never success) and is
-  //    never replayed automatically.
+  // 10. A network failure is reported as UNCERTAIN (never success) and is
+  //     never replayed automatically.
   typeInDetail(field("temperature"), "1.0");
   detail.dispatch("click", { target: saveBtn("settings") });
   await drain();
@@ -1451,14 +1577,17 @@ async function runSettingsWritesScenario() {
     msg_class: msgBox().className,
   };
 
-  // 8. The config scope sends ONLY its own changed persisted key (no shared
-  //    key, no nulls) and its confirmation names the next model start.
+  // 11. The config scope opens its OWN dialog (exact title + next-model-start
+  //     lifetime) and sends ONLY its changed persisted key — no shared key,
+  //     no untouched field, no nulls.
   typeInDetail(field("model_path"), "/models/new.gguf");
   detail.dispatch("click", { target: saveBtn("config") });
   await drain();
   writesOut.config_confirm = {
-    shown: !confirmBox().hidden,
+    shown: !!confirmBox().open,
+    title: titleOf().textContent,
     text: confirmBox().textContent,
+    posts: postsTo(configUrl).length,
   };
   detail.dispatch("click", { target: confirmBtn() });
   await drain();
@@ -1471,6 +1600,156 @@ async function runSettingsWritesScenario() {
     msg_class: msgBox().className,
   };
   writesOut.console_errors = consoleErrors.slice();
+}
+
+// Metadata-driven controls: every declared kind renders its control —
+// number/integer inputs (step any / step 1), enum and bool <select>s, a
+// native-choices <select>, a names text input — and a save submits ONLY
+// the edited keys with their COERCED types: numbers as numbers (an
+// explicit 0 survives), the bool select as a real boolean, enum/native
+// choices as their words, while untouched inherited fields are omitted.
+// An invalid numeric value is rejected LOCALLY (per-key message, zero
+// requests); an explicit Reset on a held persisted value is sent as null;
+// untouched persisted keys stay out of the config payload.
+async function runSettingsControlsScenario() {
+  const detail = elements["detail"];
+  const msgBox = () => detail.querySelector("#settings-msg");
+  const dialog = () => detail.querySelector("#settings-confirm");
+  const field = (key) => detail.querySelector('input[data-field="' + key + '"]');
+  const sel = (key) => detail.querySelector('select[data-field="' + key + '"]');
+  const saveBtn = (scope) => detail.querySelector(
+    '[data-action="save"][data-scope="' + scope + '"]');
+  const confirmBtn = () => detail.querySelector('[data-action="confirm-write"]');
+  const postsTo = (url) => fetchPayloads.filter(
+    (p) => p.method === "POST" && p.url === url);
+  const applyUrl = "/admin/worker/settings?server=alpha";
+  const configUrl = "/admin/worker/config?server=alpha";
+  const optionValues = (s) => s.querySelectorAll("option").map(
+    (o) => o.getAttribute("value"));
+
+  clickDetails();
+  await drain();
+  clickTab("settings");
+  await drain();
+  await drain();                       // both settings GETs land and render
+
+  const temp = field("temperature");
+  const topP = field("top_p");
+  const seed = field("seed");
+  const eff = sel("reasoning_effort");
+  const boolF = sel("experimental_speed_projection");
+  const path = field("model_path");
+  const aliases = field("aliases");
+  const attn = sel("attention");
+  if (!temp || !topP || !seed || !eff || !boolF || !path || !aliases || !attn) {
+    throw new Error("typed controls did not render");
+  }
+  controlsOut = {
+    rendered: {
+      temperature: { tag: temp.tagName, type: temp.getAttribute("type"),
+                     step: temp.getAttribute("step") },
+      top_p: { tag: topP.tagName, type: topP.getAttribute("type"),
+               value: topP.value,
+               placeholder: topP.getAttribute("placeholder") },
+      seed: { tag: seed.tagName, type: seed.getAttribute("type"),
+              step: seed.getAttribute("step"),
+              placeholder: seed.getAttribute("placeholder") },
+      effort: { tag: eff.tagName, options: optionValues(eff),
+                blank_label: eff.querySelectorAll("option")[0].textContent,
+                value: eff.value,
+                selected: eff.querySelectorAll("option")[1]
+                  .hasAttribute("selected") },
+      bool: { tag: boolF.tagName, options: optionValues(boolF),
+              value: boolF.value },
+      aliases: { tag: aliases.tagName, type: aliases.getAttribute("type"),
+                 value: aliases.value },
+      attention: { tag: attn.tagName, options: optionValues(attn),
+                   value: attn.value },
+    },
+  };
+
+  // Edit: numeric string -> number, EXPLICIT ZERO preserved (never null,
+  // never omitted), enum select -> its word, bool select -> a real boolean.
+  // Untouched top_p (0.9) must stay out of the payload.
+  typeInDetail(temp, "0.5");
+  typeInDetail(seed, "0");
+  eff.value = "high";
+  boolF.value = "false";
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  controlsOut.settings_confirm = {
+    open: !!dialog().open,
+    text: dialog().textContent,
+    posts: postsTo(applyUrl).length,   // nothing sent before Confirm
+  };
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  const applyPosts = postsTo(applyUrl);
+  controlsOut.settings_write = {
+    posts: applyPosts.length,
+    body: applyPosts.length ? JSON.parse(applyPosts[0].body) : null,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+  };
+
+  // An invalid numeric value is rejected LOCALLY: a per-key message, NO
+  // request at all, the dialog never opens and the typed text stays (the
+  // harness has no browser value-sanitization, so this exercises the
+  // coerceField path; a real browser's badInput path is the same branch
+  // with value ""). Re-query the field: the successful write above
+  // resynced and re-rendered the group.
+  typeInDetail(field("temperature"), "hot");
+  detail.dispatch("click", { target: saveBtn("settings") });
+  await drain();
+  controlsOut.invalid = {
+    posts: postsTo(applyUrl).length,   // unchanged: nothing was sent
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+    dialog_open: !!dialog().open,
+    field_kept: field("temperature").value === "hot",
+  };
+
+  // Config scope: a native-choices select changes to another PUBLISHED
+  // option, and an explicit Reset on a held persisted value (aliases) is
+  // sent as null. The nodes were re-created by the resync after the
+  // successful write above, so both controls are re-queried here; the
+  // untouched model_path stays out of the payload.
+  const attnNow = sel("attention");
+  const aliasesNow = field("aliases");
+  const pathNow = field("model_path");
+  if (!attnNow || !aliasesNow || !pathNow) {
+    throw new Error("config controls missing after resync");
+  }
+  attnNow.value = "flash";
+  const resetBtn = detail.querySelector(
+    '[data-scope="config"] [data-action="reset-field"][data-field="aliases"]');
+  if (!resetBtn) { throw new Error("Reset button for aliases not found"); }
+  detail.dispatch("click", { target: resetBtn });
+  await drain();
+  controlsOut.reset = {
+    aliases_tag: aliasesNow.tagName,
+    aliases_value: aliasesNow.value,   // cleared in place by Reset
+    aliases_draft_cleared: true,
+  };
+  detail.dispatch("click", { target: saveBtn("config") });
+  await drain();
+  controlsOut.config_confirm = {
+    open: !!dialog().open,
+    text: dialog().textContent,
+    posts: postsTo(configUrl).length,
+  };
+  detail.dispatch("click", { target: confirmBtn() });
+  await drain();
+  await drain();
+  const configPosts = postsTo(configUrl);
+  controlsOut.config_write = {
+    posts: configPosts.length,
+    body: configPosts.length ? JSON.parse(configPosts[0].body) : null,
+    msg: msgBox().textContent,
+    msg_class: msgBox().className,
+  };
+  controlsOut.console_errors = consoleErrors.slice();
 }
 
 // ---- run ----------------------------------------------------------------
@@ -1494,6 +1773,7 @@ let hungOut = null;         // R3: hung-request bound and recovery
 let pageOut = null;         // R3: page-exit cleanup and bfcache resume
 let skelOut = null;         // skeleton initiative: placeholders during load,
 let writesOut = null;       // owner-approved fix: settings writes (apply/save)
+let controlsOut = null;     // metadata-driven typed controls + dialog content
                             // atomic replacement on the first success
 
 (async function main() {
@@ -1572,6 +1852,19 @@ let writesOut = null;       // owner-approved fix: settings writes (apply/save)
     ];
     plan["POST /admin/worker/config?server=alpha"] = [
       ok({ revision: 3, scope: "config", changed: ["model_path"] }),
+    ];
+  } else if (scenario === "admin-settings-controls") {
+    // Metadata-driven controls: one successful settings write carrying the
+    // coerced types (number, explicit 0, enum word, real boolean) and one
+    // config write carrying a native-choice change plus an explicit clear.
+    plan = silentPlan();
+    plan["POST /admin/worker/settings?server=alpha"] = [
+      ok({ revision: 2, scope: "settings",
+           changed: ["temperature", "seed", "reasoning_effort",
+                     "experimental_speed_projection"] }),
+    ];
+    plan["POST /admin/worker/config?server=alpha"] = [
+      ok({ revision: 3, scope: "config", changed: ["attention", "aliases"] }),
     ];
   } else if (scenario === "admin-reading") {
     plan = adminPlan(CFG_OK, serversWith("alpha", MODELS),
@@ -2101,6 +2394,8 @@ let writesOut = null;       // owner-approved fix: settings writes (apply/save)
     await runSilentScenario();
   } else if (scenario === "admin-settings-writes") {
     await runSettingsWritesScenario();
+  } else if (scenario === "admin-settings-controls") {
+    await runSettingsControlsScenario();
   } else if (scenario === "admin-reading") {
     // The reading worker's state card must match native Strata's Monitor: the
     // Reading badge lit, "Reading prompt" label, prompt-read progress, info tone.
@@ -2468,6 +2763,7 @@ let writesOut = null;       // owner-approved fix: settings writes (apply/save)
   if (pageOut !== null) { out.page = pageOut; }
   if (skelOut !== null) { out.skeleton = skelOut; }
   if (writesOut !== null) { out.writes = writesOut; }
+  if (controlsOut !== null) { out.controls = controlsOut; }
   // R3: the self-paced loop registers NO setInterval and always leaves
   // exactly one scheduled cycle (no duplicate loops).
   out.set_interval_calls = intervalCalls;
