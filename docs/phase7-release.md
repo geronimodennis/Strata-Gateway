@@ -1,5 +1,29 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.11 — 27 December 2026
+
+This release completes the owner-only model settings workflow:
+
+- Adds a native model-settings confirmation dialog for **Apply to request** and
+  **Save for next start**, including scope, worker, lifetime and changed-value
+  details before any write.
+- Renders settings controls from native metadata: numeric inputs, boolean and
+  enum dropdowns, inherited/default states, and explicit reset behavior.
+- Sanitizes worker-published setting metadata and preserves changed-key-only
+  writes, draft state, scope isolation and uncertain-write safety.
+- Uses the loaded model's native `reasoning_effort` vocabulary instead of
+  offering unsupported values such as `max` or `medium`; the safe fallback is
+  `off`, `low`, `high`, and `xhigh`.
+
+Validation:
+
+- Full strict suite: **562 passed, 0 failed**
+- `-W error::DeprecationWarning`
+- `node --check tests/dashboard_harness.js`
+- `git diff --check`
+- No production `gateway.json`, runtime state, or identifier secret changes
+- No live Strata settings writes
+
 ## 0.2.10 — 26 December 2026
 
 This release adds accessible skeleton loading states to the dashboard. Fleet
