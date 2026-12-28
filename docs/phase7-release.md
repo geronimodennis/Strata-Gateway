@@ -1,5 +1,30 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.12 — 29 December 2026
+
+This release makes model discovery adaptive and resilient across the worker
+fleet:
+
+- Uses independent per-worker discovery schedules with healthy-worker cadence,
+  bounded exponential backoff, jitter and slow offline recovery probes.
+- Coalesces immediate identity-triggered refreshes and prevents overlapping
+  probes across concurrent triggers or hot-reload generations.
+- Retains last-known catalogs during transient failures and replaces them only
+  after complete successful discovery, including model swaps.
+- Documents the new `discovery_healthy_interval_seconds` and
+  `discovery_max_interval_seconds` configuration fields.
+
+Validation:
+
+- Full strict suite: **579 passed, 0 failed**
+- `-W error::DeprecationWarning`
+- Focused review suite: **214 passed**
+- `git diff --check`
+- No production `gateway.json`, runtime state, or identifier secret changes
+- No live Strata writes
+
+Release verification will be recorded after GitHub Actions and PyPI complete.
+
 ## 0.2.11 — 27 December 2026
 
 This release completes the owner-only model settings workflow:
