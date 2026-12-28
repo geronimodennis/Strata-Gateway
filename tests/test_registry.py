@@ -17,7 +17,8 @@ from gateway.registry import (Registry, ServerInfo, ServerState, ServerUnavailab
                               WORKER_IDENTITY_UNKNOWN,
                               _effort_levels_from_template, _native_caps_from_props,
                               _selected_effort)
-from tests.conftest import ID_SECRET, pid, start_app, start_broken, start_mock
+from tests.conftest import (ID_SECRET, free_port, pid, start_app, start_broken,
+                            start_mock, start_mock_on_port)
 
 
 async def probe_until(reg, predicate, timeout=5.0):
@@ -447,6 +448,396 @@ async def test_background_loop_reflects_changes(two_servers, make_config):
         await reg.stop()
 
 
+async def test_monitoring_auth_anomaly_after_swap_publishes_fresh_catalog(
+        make_config):
+    """P1.8 follow-up (28 December 2026) — the stale-catalog reproduction:
+    the worker swaps A -> B while its OPTIONAL /status channel answers 401
+    (discovery keeps succeeding). Discovery is the authority for routes:
+    the fresh model B must reach the catalog on THIS probe and survive every
+    following cycle — the retained model A must never win — while the auth
+    anomaly keeps the worker out of routing until a probe confirms."""
+    runner, origin, st = await start_mock(
+        MockState(label="alpha", models=[MockModel("model-a")]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        snap = await reg.probe_all()
+        assert pid("alpha", "model-a") in snap.routes
+
+        # The worker loads model B; its monitoring channel rejects the
+        # configured credentials (independent of discovery auth).
+        st.models = [MockModel("model-b")]
+        st.status_override = (401, None)
+        snap = await reg.probe_all()
+        info = snap.server("alpha")
+        assert info.state == ServerState.UNAUTHORIZED
+        assert info.monitoring == "unauthorized"
+        # Fresh discovery evidence replaces the retained catalog...
+        assert [r.public_id for r in info.routes] == [pid("alpha", "model-b")]
+        assert reg.catalog_route(pid("alpha", "model-b")) is not None
+        # ... while the anomaly keeps the worker out of routing.
+        assert pid("alpha", "model-b") not in snap.routes
+        with pytest.raises(ServerUnavailable):
+            await reg.admit(pid("alpha", "model-b"))
+
+        # The NEXT discovery cycle must not resurrect the stale model A
+        # (this is where the retained catalog used to win, indefinitely).
+        snap = await reg.probe_all()
+        info = snap.server("alpha")
+        assert [r.public_id for r in info.routes] == [pid("alpha", "model-b")]
+        assert info.consecutive_failures == 2      # the anomaly stays visible
+
+        # Recovery: a healthy /status restores READY and admission.
+        st.status_override = (200, {"busy": False, "phase": "idle"})
+        snap = await reg.probe_all()
+        info = snap.server("alpha")
+        assert info.state is ServerState.READY
+        assert info.consecutive_failures == 0
+        route, _server = await reg.admit(pid("alpha", "model-b"))
+        assert route.model_id == "model-b"
+        assert pid("alpha", "model-a") not in snap.routes
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
+async def test_worker_restart_with_new_model_replaces_catalog(make_config):
+    """A -> B through a worker restart at the SAME origin: through the
+    outage the catalog keeps the last-known model (a transient failure
+    never empties it), and the first successful discovery after the restart
+    publishes the new model and drops the old one everywhere."""
+    port = free_port()
+    runner_a, origin, _st = await start_mock_on_port(
+        MockState(label="alpha", models=[MockModel("model-a")]), port)
+    cfg = make_config([{"name": "alpha", "origin": origin}],
+                      probe_timeout_seconds=1.0)
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    runner_b = None
+    try:
+        snap = await reg.probe_all()
+        assert pid("alpha", "model-a") in snap.routes
+
+        # The worker goes down (restart begins): last-known retention — the
+        # catalog keeps model A and the discovery failure does not flash the
+        # unchanged endpoint OFFLINE.
+        await runner_a.cleanup()
+        runner_a = None
+        snap = await reg.probe_all()
+        info = snap.server("alpha")
+        assert info.state == ServerState.READY         # retained routable state
+        assert [r.public_id for r in info.routes] == [pid("alpha", "model-a")]
+        assert pid("alpha", "model-a") in snap.routes  # still advertised
+        assert info.consecutive_failures == 1          # the failure is visible
+        last_success = info.last_success
+
+        # The worker comes back with model B: the fresh catalog replaces the
+        # retained one; model A leaves the list, the detail lookup and
+        # admission, and the stable public ID of the surviving route is
+        # unchanged.
+        runner_b, _origin_b, _stb = await start_mock_on_port(
+            MockState(label="alpha", models=[MockModel("model-b")]), port)
+        snap = await reg.probe_all()
+        info = snap.server("alpha")
+        assert info.state == ServerState.READY
+        assert [r.public_id for r in info.routes] == [pid("alpha", "model-b")]
+        assert pid("alpha", "model-a") not in snap.routes
+        assert reg.catalog_route(pid("alpha", "model-a")) is None
+        assert info.consecutive_failures == 0
+        assert info.last_success is not None
+        assert info.last_success >= last_success
+        route, _server = await reg.admit(pid("alpha", "model-b"))
+        assert route.model_id == "model-b"
+        with pytest.raises(UnknownModel):
+            await reg.admit(pid("alpha", "model-a"))
+    finally:
+        await reg.stop()
+        for runner in (runner_a, runner_b):
+            if runner is not None:
+                await runner.cleanup()
+
+
+async def test_catalog_probes_of_one_server_never_overlap(make_config):
+    """DESIGN section 3: never two overlapping catalog probes for the same
+    worker. A discovery round and an adaptive due-tick join an in-flight
+    refresh probe instead of stacking a second one, a burst of refresh
+    triggers costs exactly one probe, and the published catalog stays
+    coherent either way."""
+    runner, origin, _st = await start_mock(
+        MockState(label="alpha", models=[MockModel("model-a")]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        await reg.probe_all()
+        real_probe = reg._probe_server
+        counts = {"calls": 0, "active": 0, "max": 0}
+        gate = asyncio.Event()
+
+        async def counting_probe(server):
+            counts["calls"] += 1
+            counts["active"] += 1
+            counts["max"] = max(counts["max"], counts["active"])
+            try:
+                if counts["calls"] == 1:
+                    await gate.wait()        # hold ONLY the first probe open
+                return await real_probe(server)
+            finally:
+                counts["active"] -= 1
+
+        reg._probe_server = counting_probe
+
+        # An immediate refresh is held open; a discovery round and an
+        # adaptive due-tick (with the server marked stale by an identity
+        # mismatch) all JOIN it instead of starting a second probe of the
+        # same worker.
+        refresh = asyncio.ensure_future(reg.refresh("alpha"))
+        await asyncio.sleep(0.05)
+        reg._mark_stale("alpha")               # catalog-identity mismatch
+        discovery = asyncio.ensure_future(reg.probe_all())
+        tick = asyncio.ensure_future(reg._tick())
+        await asyncio.sleep(0.05)
+        assert counts["calls"] == 1           # three triggers, ONE probe
+        gate.set()
+        await refresh
+        snap = await discovery
+        await tick
+        assert pid("alpha", "model-a") in snap.routes
+
+        # A burst of refresh triggers (identity mismatch, failed worker
+        # check, stale admission) shares ONE probe.
+        before = counts["calls"]
+        await asyncio.gather(*(reg.refresh("alpha") for _ in range(5)))
+        assert counts["calls"] == before + 1
+        assert counts["max"] == 1             # never two at once, ever
+
+        # The published world stays coherent with no probe left in flight.
+        snap = reg.snapshot()
+        assert pid("alpha", "model-a") in snap.routes
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
+async def test_hot_replacement_drains_obsolete_probe_before_new_one(
+        make_config):
+    """Review finding 1 (28 December 2026): across config generations ONE
+    worker, ONE probe — a new-generation probe cancels and DRAINS the
+    obsolete old-origin probe before starting its own (the displaced task
+    can never overlap its replacement or outlive ``stop()``), and the old
+    generation's discovery round yields without publishing."""
+    runner_a, origin_a, st_a = await start_mock(
+        MockState(label="alpha", models=[MockModel("old-model")]))
+    runner_b, origin_b, _st_b = await start_mock(
+        MockState(label="alpha", models=[MockModel("new-model")]))
+    cfg = make_config([{"name": "alpha", "origin": origin_a}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    gate = asyncio.Event()
+    counts = {"calls": 0, "active": 0, "max": 0, "events": []}
+    real_probe = reg._probe_server
+
+    async def held_probe(server):
+        counts["calls"] += 1
+        counts["active"] += 1
+        counts["max"] = max(counts["max"], counts["active"])
+        call = counts["calls"]
+        counts["events"].append(f"start-{call}")
+        try:
+            if call <= 2:
+                await gate.wait()          # hold BOTH probes open
+            return await real_probe(server)
+        except asyncio.CancelledError:
+            counts["events"].append(f"cancelled-{call}")
+            raise
+        finally:
+            counts["active"] -= 1
+
+    reg._probe_server = held_probe
+    try:
+        inflight = asyncio.create_task(reg.probe_all())   # generation 0
+        await asyncio.sleep(0.05)
+        assert counts["events"] == ["start-1"]            # obsolete probe held
+
+        replacement = asyncio.create_task(reg.apply_config(
+            make_config([{"name": "alpha", "origin": origin_b}])))
+        await asyncio.sleep(0.1)
+        # The obsolete probe was cancelled AND drained before the
+        # replacement's probe started: never two at once across
+        # generations, and the displaced task is already finished.
+        assert counts["events"] == ["start-1", "cancelled-1", "start-2"]
+        assert counts["active"] == 1                      # only the new probe
+        assert counts["max"] == 1                         # never overlapping
+
+        gate.set()
+        await replacement                                 # generation 1 publishes
+        yielded = await inflight                          # the old round yields
+        assert pid("alpha", "old-model") not in yielded.routes
+        assert counts["active"] == 0                      # both probes drained
+        assert counts["max"] == 1
+        assert reg._probe_tasks == {}                     # nothing left behind
+        assert reg._discovery["alpha"].in_flight is False
+        snap = reg.snapshot()
+        assert pid("alpha", "new-model") in snap.routes   # replacement live
+        assert pid("alpha", "old-model") not in snap.routes
+        # Credentials stay with their own endpoint after the drain.
+        route, server = await reg.admit(pid("alpha", "new-model"))
+        assert server.origin == origin_b
+        assert route.model_id == "new-model"
+    finally:
+        await reg.stop()
+        await runner_a.cleanup()
+        await runner_b.cleanup()
+
+
+async def test_stop_drains_every_probe_across_generations(make_config):
+    """Review finding 1: shutdown drains EVERY probe — the obsolete
+    generation's probe at replacement time and the replacement's probe at
+    ``stop()`` (plus the refresh coroutine waiting on it) — leaving no
+    registered task, no running probe and no refresh behind; ``stop()``
+    never hangs on a held probe."""
+    runner_a, origin_a, _st_a = await start_mock(
+        MockState(label="alpha", models=[MockModel("old-model")]))
+    runner_b, origin_b, _st_b = await start_mock(
+        MockState(label="alpha", models=[MockModel("new-model")]))
+    cfg = make_config([{"name": "alpha", "origin": origin_a}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    gate = asyncio.Event()
+    counts = {"calls": 0, "active": 0, "events": []}
+    real_probe = reg._probe_server
+
+    async def held_probe(server):
+        counts["calls"] += 1
+        counts["active"] += 1
+        call = counts["calls"]
+        counts["events"].append(f"start-{call}")
+        try:
+            await gate.wait()              # EVERY probe stays held open
+            return await real_probe(server)
+        except asyncio.CancelledError:
+            counts["events"].append(f"cancelled-{call}")
+            raise
+        finally:
+            counts["active"] -= 1
+
+    reg._probe_server = held_probe
+    try:
+        inflight = asyncio.create_task(reg.probe_all())   # generation 0
+        await asyncio.sleep(0.05)
+        replacement = asyncio.create_task(reg.apply_config(
+            make_config([{"name": "alpha", "origin": origin_b}])))
+        await asyncio.sleep(0.1)
+        # The replacement drained the obsolete probe and now waits on its
+        # own held probe. A refresh coroutine joins that same probe.
+        assert counts["events"] == ["start-1", "cancelled-1", "start-2"]
+        reg._refresh_soon("alpha")
+        await asyncio.sleep(0.05)
+        assert len(reg._refresh_tasks) == 1
+        assert counts["calls"] == 2                         # join, not stack
+
+        await reg.stop()               # drains: refresh first, then probe 2
+        assert counts["events"] == ["start-1", "cancelled-1",
+                                    "start-2", "cancelled-2"]
+        assert counts["active"] == 0                       # every probe finished
+        assert reg._probe_tasks == {}                      # nothing registered
+        assert reg._refresh_tasks == {}                    # no refresh left
+        # Both discovery rounds complete instead of hanging on the gates.
+        await inflight
+        await replacement
+    finally:
+        await reg.stop()
+        await runner_a.cleanup()
+        await runner_b.cleanup()
+
+
+async def test_repeated_refresh_triggers_share_one_task_and_publication(
+        make_config):
+    """Review finding 2 (28 December 2026): a burst of identity-failure
+    triggers creates ONE refresh coroutine and ONE publication (the probe
+    was already coalesced), the single-flight guard cleans itself up on
+    completion AND on cancellation, and ``stop()`` drains a refresh left
+    in flight."""
+    runner, origin, _st = await start_mock(
+        MockState(label="alpha", models=[MockModel("model-a")]))
+    cfg = make_config([{"name": "alpha", "origin": origin}])
+    reg = Registry(cfg, id_secret=ID_SECRET)
+    try:
+        await reg.probe_all()
+
+        gate1, gate2 = asyncio.Event(), asyncio.Event()
+        held = {"n": 0}
+        real_probe = reg._probe_server
+
+        async def held_probe(server):
+            held["n"] += 1
+            if held["n"] == 1:
+                await gate1.wait()
+            elif held["n"] == 2:
+                await gate2.wait()
+            return await real_probe(server)
+
+        reg._probe_server = held_probe
+        runs = {"n": 0}
+        merges = {"n": 0}
+        real_refresh = reg._refresh
+        real_merge = reg._merge
+
+        async def counting_refresh(name):
+            runs["n"] += 1
+            return await real_refresh(name)
+
+        def counting_merge(probed, config):
+            merges["n"] += 1
+            return real_merge(probed, config)
+
+        reg._refresh = counting_refresh
+        reg._merge = counting_merge
+
+        # Ten identity failures in a row: ONE coroutine, ONE probe.
+        for _ in range(10):
+            reg._refresh_soon("alpha")
+        await asyncio.sleep(0.05)
+        assert runs["n"] == 1
+        assert held["n"] == 1
+        assert len(reg._refresh_tasks) == 1
+        first = reg._refresh_tasks["alpha"]
+
+        gate1.set()
+        await first                     # completes: one publication, guard clear
+        assert reg._refresh_tasks == {}
+        assert runs["n"] == 1
+        assert merges["n"] == 1                     # exactly one publication
+        assert pid("alpha", "model-a") in reg.snapshot().routes
+
+        # Five more triggers: ONE new coroutine again (probe 2 held).
+        for _ in range(5):
+            reg._refresh_soon("alpha")
+        await asyncio.sleep(0.05)
+        assert runs["n"] == 2
+        assert len(reg._refresh_tasks) == 1
+        second = reg._refresh_tasks["alpha"]
+
+        # Cancellation cleans the guard: the next trigger starts fresh,
+        # while the shielded probe keeps running and stays shared.
+        second.cancel()
+        await asyncio.sleep(0.05)
+        assert "alpha" not in reg._refresh_tasks
+        for _ in range(5):
+            reg._refresh_soon("alpha")
+        await asyncio.sleep(0.05)
+        assert runs["n"] == 3
+        third = reg._refresh_tasks["alpha"]
+        assert third is not second
+        assert held["n"] == 2                        # probe 2 shared, not restacked
+
+        # stop() drains the refresh left in flight (and the probe it
+        # shields), leaving nothing behind and no extra publication.
+        await reg.stop()
+        assert reg._refresh_tasks == {}
+        assert reg._probe_tasks == {}
+        assert merges["n"] == 1                     # cancelled refresh never published
+    finally:
+        await reg.stop()
+        await runner.cleanup()
+
+
 def test_merge_collision_defense(make_config):
     cfg = make_config([{"name": "a", "origin": "http://127.0.0.1:9"},
                        {"name": "b", "origin": "http://127.0.0.1:10"}])
@@ -494,12 +885,17 @@ async def test_inflight_probe_yields_to_replaced_same_name_backend(two_servers, 
     try:
         gate = asyncio.Event()
         first = {"done": False}
+        cancelled = {"n": 0}
         real_probe = reg._probe_server
 
         async def slow_probe(server):
             if not first["done"]:
                 first["done"] = True
-                await gate.wait()          # hold ONLY the in-flight probe open
+                try:
+                    await gate.wait()      # hold ONLY the in-flight probe open
+                except asyncio.CancelledError:
+                    cancelled["n"] += 1    # ... until replacement cancels it
+                    raise
             return await real_probe(server)
 
         reg._probe_server = slow_probe
@@ -513,10 +909,18 @@ async def test_inflight_probe_yields_to_replaced_same_name_backend(two_servers, 
         assert snap.server("alpha").origin == origin_b
         assert pid("alpha", "qwen4-iq3-s") in snap.routes
 
-        # Release the stale probe: its old-backend results must yield.
+        # The obsolete probe was cancelled AND drained before the
+        # replacement's probe started (review fix, 28 December 2026): it
+        # never even reached the old backend, and no two probes of this
+        # worker ran at once.
+        assert cancelled["n"] == 1
+        assert st_a.request_log == []
+
+        # Releasing the gate is a no-op now; the stale round yields
+        # without publishing old-backend results of its own.
         gate.set()
         yielded = await inflight
-        assert yielded is reg.snapshot()                # returned, not published
+        assert pid("alpha", "old-model") not in yielded.routes  # not published
         final = reg.snapshot()
         assert pid("alpha", "old-model") not in final.routes   # stale results discarded
         assert pid("alpha", "qwen4-iq3-s") in final.routes

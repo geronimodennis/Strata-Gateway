@@ -1027,6 +1027,212 @@ Worker reorder and duplicate model names are covered structurally: navigation ke
 
 **Upstream semantics blocker.** The native Strata checkout (`D:\Development\Strata`) is NOT present on this machine, so the exact worker `POST /config`/`POST /settings` contract cannot be verified here - in particular whether a `null` value clears a key or is ignored, and whether the body is a full replacement or a delta. The gateway therefore behaves only under conservative, documented assumptions, all exercised against mock/stub workers: (1) `null` means "clear this one key" and is sent ONLY for a key the owner deliberately blanked while the worker held a value; (2) a blank input where the worker holds nothing is omitted, never sent as null; (3) only changed keys are sent, so an untouched key cannot be affected under EITHER upstream interpretation; (4) readable and opaque model IDs continue to resolve to the same published route. **Next step:** re-verify the real contract (and perform an authorized live write) once the Strata checkout is available. Until then no live write was made - owner constraint: no live writes to production `gateway.json`/`gateway.state.json`/secrets without explicit authorization.
 
+## Discovery follow-up — stale `/v1/models` catalog after a model swap (28 December 2026)
+
+**Reproduction (deterministic, mock worker).** With prior knowledge of model
+A, the worker swaps to model B while its OPTIONAL `/status` channel answers
+`401` (discovery keeps succeeding on `/v1/models`). Every subsequent probe
+took `Registry._merge`'s retention branch, which kept the RETAINED model-A
+routes and discarded the fresh model-B routes this probe had just proved —
+the catalog served stale model A indefinitely (re-discarded each cycle), and
+the admin server view showed the old routes. The first-probe path already
+kept the fresh catalog (P1.8), so the defect only appeared once knowledge
+existed; the existing P1.8 parametrized test probed from a fresh registry
+and never hit it.
+
+**Fix (`gateway/registry.py`).** Discovery is the authority for routes:
+in the retention branch, when THIS probe's discovery succeeded (non-empty
+routes — the monitoring-only auth-anomaly case), the fresh routes replace
+the retained ones and `last_success` advances; a failed discovery (no
+routes: unreachable, discovery 401/403, incompatible schema) keeps the
+previous catalog exactly as before, so transient-failure retention is
+unchanged. State, monitoring evidence, `busy_detail` and the
+`consecutive_failures` increment are untouched — the anomaly still takes the
+worker out of routing until a probe confirms, and the stale model A leaves
+list, detail lookup and admission together.
+
+**Probe safety (`gateway/registry.py`).** Implements the recorded DESIGN
+section 3 rule "never two catalog probes for the same server": a new
+generation-tagged in-flight map (`_probe_tasks`) lets `probe_all` and the
+immediate `_refresh` JOIN the in-flight probe of the same config generation
+instead of stacking a second probe (a different generation is never joined —
+P0.2 replacement credentials stay fresh); joins are shielded so one caller's
+cancellation never kills another's probe; `stop()` cancels and drains any
+in-flight probe. The discovery interval is unchanged (owner decision), and
+`GET /v1/models` still serves the snapshot with no network wait — catalog
+reads never probe.
+
+**Regression tests (5 new).**
+- `tests/test_registry.py::test_monitoring_auth_anomaly_after_swap_publishes_fresh_catalog`
+  — A→B with `/status` 401: fresh B on this probe and every following cycle,
+  A never resurrected, out of routing while anomalous, recovery restores
+  READY/admission.
+- `tests/test_registry.py::test_worker_restart_with_new_model_replaces_catalog`
+  — same-origin restart: last-known A retained through the outage (state
+  kept routable, failure count visible), first probe after restart publishes
+  B and drops A from list/detail/admission; stable IDs unchanged.
+- `tests/test_registry.py::test_catalog_probes_of_one_server_never_overlap`
+  — a discovery round joins a held refresh probe (one probe), a burst of five
+  refresh triggers costs exactly one probe, max concurrency 1.
+- `tests/test_proxy.py::test_models_catalog_survives_outage_and_republishes_after_restart`
+  — private listener: A through the outage, one refresh → B (list+detail
+  agree, stale detail 404), catalog reads trigger zero probes, anonymous
+  `/v1/models` still 401.
+- `tests/test_dialects.py::test_catalog_republishes_after_model_swap_single_port`
+  — single-port listener: anonymous discovery open and fresh after one
+  coalesced refresh, reads never probe, anonymous inference still 401.
+
+**Validation.** Focused `tests/test_registry.py tests/test_proxy.py
+tests/test_dialects.py` → **138 passed**; full strict suite
+`.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider -W error::DeprecationWarning`
+→ **567 passed, 0 failed, 0 skipped in 127.01 s**; `git diff --check` clean.
+Scratch reproduction removed. Not done (by directive): no commits, no live
+Strata writes, no production config/state changes. Deferred by owner
+decision: adaptive per-server intervals/backoff from DESIGN section 3 (the
+10 s discovery interval is preserved; evidence did not require a change).
+
+## Adaptive per-server discovery — DESIGN section 3 (28 December 2026)
+
+**Scope (owner directive).** Beyond the stale-catalog fix: implement the
+full best-practice model-discovery optimization from DESIGN section 3 —
+per-server adaptive schedule, bounded backoff, jitter, offline recovery
+probes, immediate coalesced refresh — while preserving route IDs,
+revision safety, auth, listener behavior, in-flight requests and
+zero-network-wait catalog reads.
+
+**Implementation (`gateway/registry.py`).**
+- Per-server `_DiscoveryState` (module dataclass): `next_probe_at`,
+  `last_attempt`, `last_success`, `consecutive_failures`, `stale`,
+  `identities` (last proven model-id set) and an `in_flight` mirror of the
+  single-flight `_probe_tasks` entry. Created on first sight (due
+  immediately); updated EXACTLY ONCE per probe from the probe's completion
+  callback (`_probe_forgotten`), so coalesced joiners never double-count.
+- `_run` rewritten: full discovery at startup, then the loop wakes for the
+  EARLIEST due server (`_next_wake_in`) and `_tick` probes exactly the
+  due set (`_due_servers`) through the same generation-tagged single-flight
+  helper — non-due servers are carried over from the published snapshot
+  untouched, so a slow/failing worker can neither delay nor starve a
+  healthy one and publication stays complete. Both periodic paths share
+  the R1 `AmbiguousIdError` guard (`_guarded`).
+- Cadence: healthy = `discovery_healthy_interval_seconds` (default None →
+  3 × `discovery_interval_seconds` base = 30 s, clamped into [base,
+  `discovery_max_interval_seconds`]); failure backoff = base doubling per
+  consecutive failure, capped at the maximum (10 → 20 → 40 → 80 → 160 →
+  300 s with the defaults) — offline workers therefore leave normal
+  discovery and keep only slow bounded recovery probes; the first probe
+  that succeeds publishes the new complete catalog and resets the
+  schedule. Every scheduled delay is scaled by ±20 %
+  (`DISCOVERY_JITTER`) from the injectable `Registry._random` source;
+  `Registry._clock` (injectable monotonic clock) drives all schedule
+  arithmetic.
+- Identity contradictions (`verify_worker_model` mismatch/failure, stale
+  admission) now go through `_refresh_soon` → `_mark_stale` (flag + due
+  immediately) plus the existing coalesced `_refresh`; only a successful
+  probe clears the flag. Discovery remains the authority for routes
+  (the 28 December `_merge` fix), and `GET /v1/models` still serves the
+  snapshot with zero network wait.
+
+**Config (`gateway/config.py`, `gateway.json.example`).** New optional
+keys `discovery_healthy_interval_seconds` (default null = 3× base) and
+`discovery_max_interval_seconds` (default 300); `discovery_interval_seconds`
+keeps its name as the base/minimum. A maximum below the base raises a
+naming `ConfigError` at validation. `example_config()` and
+`gateway.json.example` updated in sync.
+
+**Tests (9 new assertions' worth — 6 registry-schedule tests + 1
+extended + 3 config checks).**
+- `tests/test_adaptive_discovery.py` (6, all clock/jitter-injected, no
+  real waiting): healthy worker skips the old fixed 10 s rate (30 s
+  cadence, full state recorded); failing worker backs off 10→20→40 s and
+  is probed only on its own schedule while the healthy worker keeps 30 s;
+  offline worker gets slow bounded recovery probes (10→…→300 cap, none
+  before due) then a complete catalog replacement on recovery; jitter
+  bounds exact (0.8/1.0/1.2 pinned) and in-bounds/varied with a seeded
+  source, applied to healthy AND backoff delays; identity mismatch → one
+  immediate coalesced refresh (stale flag, single probe shared with a
+  concurrent tick, fresh catalog, schedule reset); last-known catalog
+  retained complete through three failing ticks then replaced wholesale
+  (list/detail/admission agree, old models gone).
+- `tests/test_registry.py::test_catalog_probes_of_one_server_never_overlap`
+  extended: refresh + discovery round + due-tick with a stale flag =
+  ONE probe (max concurrency still 1).
+- `tests/test_config.py`: new `test_adaptive_discovery_bounds` (defaults,
+  example pins, max<base rejected by name) + 2 invalid-number cases.
+
+**Validation.** Focused `tests/test_registry.py tests/test_proxy.py
+tests/test_dialects.py tests/test_adaptive_discovery.py
+tests/test_config.py tests/test_redaction.py tests/test_reload.py` →
+**253 passed**; full strict suite
+`.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider -W error::DeprecationWarning`
+→ **576 passed, 0 failed, 0 skipped in 102.92 s**; `git diff --check`
+clean. No commits, no live Strata writes; production
+`gateway.json`/`gateway.state.json`/secrets untouched.
+
+**Limitations.** The loop's wake timer is captured before a hot reload;
+reload itself re-probes everything (`apply_config` → `probe_all`), so a
+config added mid-sleep is discovered by the reload, not the sleep. Jitter
+is ±20 % fixed (not configurable). A refresh probe started just before a
+worker swap can still return the pre-swap catalog once (its evidence was
+already in flight); the next scheduled probe corrects it. Live two-worker
+confirmation stays open with the Phase 4/6 live work.
+
+**Code/security review findings (28 December 2026) — all three fixed.**
+1. **Cross-generation probe overlap** — `_probe_shared` started a
+   new-generation probe while an obsolete-generation probe of the same
+   server still ran (both recorded in `_probe_tasks`, one displaced key per
+   replacement): the old origin/credentials could be probed beside the
+   replacement's. Fix: a newer generation's caller CANCELS and DRAINS the
+   obsolete task (`asyncio.gather(..., return_exceptions=True)`) before
+   starting its own, then re-checks the map (never two probes, never an
+   orphaned one); an obsolete caller instead joins the replacement's fresh
+   probe (its publication is discarded by its own generation guard).
+   `stop()` therefore only ever sees live-generation probes, and no
+   displaced task can outlive the registry.
+2. **Refresh coroutine stacking** — `_refresh_soon` called
+   `asyncio.ensure_future(_refresh(name))` per trigger, so a burst of
+   identity failures created one waiting coroutine each (only the probes
+   were coalesced). Fix: per-server single-flight `_refresh_tasks` map —
+   `_start_refresh` creates one task per server and hands the live one to
+   later triggers; a completion callback (`_refresh_forgotten`) clears it
+   on success, failure, cancellation and generation change (identity check
+   so a newer trigger's entry is never dropped); the public `refresh()`
+   awaits the shared task through a shield; `stop()` cancels and drains
+   every refresh left in flight (before the probes they shield, so
+   cancelling one never kills the probe another awaits); tasks started
+   after `stop()` are refused (`_stop` guard), never orphaned.
+3. **Config-key documentation** — `discovery_healthy_interval_seconds`
+   and `discovery_max_interval_seconds` were undocumented. Fix:
+   `docs/installation.md` records both keys in the field table (defaults
+   `null`→3× base and `300`, bounds, the max<base rejection) plus an
+   **Adaptive discovery** paragraph describing the healthy cadence, the
+   10→20→40→80→160→300 s backoff, offline recovery probes, last-known
+   catalog retention, ±20 % jitter, the coalesced immediate refresh,
+   zero-network-wait catalog reads and hot-reload scope.
+
+**Review-fix tests (3 new in `tests/test_registry.py`).**
+- `test_hot_replacement_drains_obsolete_probe_before_new_one` — held
+  probes across a config replacement: events exactly
+  `start-1, cancelled-1, start-2`, max concurrency 1, both rounds
+  complete, `_probe_tasks`/`in_flight` empty, credentials stay with their
+  own endpoint, old routes never published.
+- `test_stop_drains_every_probe_across_generations` — refresh joins the
+  held replacement probe; `stop()` drains refresh then probe, both maps
+  empty, no probe left running, both discovery rounds complete instead of
+  hanging, `stop()` never hangs on a held probe.
+- `test_repeated_refresh_triggers_share_one_task_and_publication` — 10
+  triggers → ONE `_refresh` run, ONE probe, ONE `_merge` publication;
+  guard clears on completion and on cancellation (next trigger starts
+  fresh, shielded probe stays shared); `stop()` drains the in-flight
+  refresh with no extra publication.
+
+**Validation (after review fixes).** Focused
+`tests/test_registry.py tests/test_adaptive_discovery.py
+tests/test_config.py` → **135 passed**; full strict suite
+`.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider -W error::DeprecationWarning`
+→ **579 passed, 0 failed, 0 skipped in 125.03 s**; `git diff --check`
+clean (LF/CRLF notices only). No commits, no live Strata writes;
+production `gateway.json`/`gateway.state.json`/secrets untouched.
+
 ## Release verification
 
 **27 December 2026 — v0.2.11 released and verified.** Commit
@@ -1118,3 +1324,5 @@ Append one row per attempt. Add longer notes below the table when needed. Use th
 | 2026-12-22 / implementation-agent | P1.13 + P2.7 (native model names, approved display labels, verified tool/reasoning capabilities) | 72ee10e dirty · Windows 11 · Python 3.12.15 | Owner directive (21 December 2026): native Strata is the source of truth for model metadata. gateway/config.py (`servers[].models[].display_name` — the approved human-readable label; non-empty string stored stripped; duplicates across servers allowed), gateway/registry.py (`Route.native` — the sanitized native model object kept server-side; `Route.native_label` — the safe human-readable label from the native id; `public_label` priority: approved label → native name → safe native id → opaque ID, with the approved server display name appended as `"label (worker)"`; `_id_label` for the readable ID's model component: native name → safe native id → approved label), gateway/proxy.py (the catalog entry IS the native model object, sanitized at discovery, carrying only the gateway-required overrides), capability discovery from the worker's OWN reports: `_native_caps_from_props` (`/props.chat_template_caps` — supports_tool_calls → tool_calling, supports_preserve_reasoning → reasoning; real booleans only; matched to the loaded model via `/props.model_alias`), `_effort_levels_from_template` (the template's own `reasoning_effort` membership check — model-family vocabulary, template never executed or published, only the derived level words leave), `_selected_effort` (`/settings` `defaults.reasoning_effort` verbatim, distinct from support), config declarations fill only what native evidence leaves unknown (an explicit native false precedes a config true); `/props`/`/settings` failures never gate the catalog; replacement publishes fresh capabilities; tests/test_config.py (+1), tests/test_registry.py (+6), tests/test_dialects.py (+11), docs/installation.md | `.venv\Scripts\python.exe -m pytest -q -W error::DeprecationWarning -p no:cacheprovider` (full suite); live catalog probes on :8081 | +18 tests. Live: all three workers publish `name`/`display_name` = "qwen4_iq3_xxs (Strata-zf13)" etc. and `tool_calling: true`, `reasoning: true`, `reasoning_effort: {"supported": ["xhigh","high","low","off"], "selected": null}`; raw `/props` never reaches a client. | Client-side end-to-end verification (what OpenCode actually imports vs manual overrides) stays open under P2.7/P1.15. |
 | 2026-12-22 / implementation-agent | Readable public model IDs (owner decision, 21 December 2026) | 72ee10e dirty · Windows 11 · Python 3.12.15 | Owner decision: the catalog advertises `{model-name}-{server-display-name}-{computed-id}` by default; the opaque `m_` IDs remain valid routing keys. gateway/ids.py (`normalize_id_component` — lowercase, spaces/underscores → hyphens, unsafe characters dropped, repeated/edge hyphens collapsed, bounded 64/32; `readable_model_id` — components + the FULL token with the `m_` prefix stripped, never truncated; empty components omitted, bare-token fallback), gateway/registry.py (`Route.readable_id`/`Route.server_display`/`RegistrySnapshot.readable`; computed ONCE per publication in `_merge`, never per request; `admit` and `catalog_route` resolve opaque, readable and alias identifiers to the SAME route by the FULL identifier only — readable parts never parsed or trusted), gateway/proxy.py (`catalog_entry` advertises the readable ID), gateway/app.py + gateway/dashboard.py + gateway/cli.py (admin fleet payload, public overview, model card and CLI listing carry the readable ID; the CLI prints the opaque token alongside), tools/parity.py (targets carry `readable_id`; catalog/detail comparisons accept either identifier; capabilities shape reconciled with `reasoning_effort`), tests/test_ids.py (+4), tests/test_registry.py (+4), tests/test_dialects.py (+1), tests/test_auth.py + tests/test_proxy.py + tests/test_dashboard.py (assertions reconciled), docs/installation.md, docs/review/REVIEW-TRACKER.md (follow-up section) | `.venv\Scripts\python.exe -m pytest -q -W error::DeprecationWarning -p no:cacheprovider` (full suite); live verification on :8081 (three workers) | +9 tests; full suite **447 passed, 0 failed, 0 skipped**. Live: `GET /v1/models` advertises `qwen4-iq3-xxs-strata-zf13-xqopmnvnutux4cyw` / `-strata-mf-iv5d46lk6uyrtd4l` / `-strata-ally-udpti4ew2ildulze`; `GET /v1/models/{readable}` and `/{opaque}` return the same entry; a chat completion via the readable ID → 200 "PONG" with the native model translated upstream; `/public/overview` and `--list-models` carry the readable IDs; IDs stable across republish/rotation/rename; impostor, truncated and extended IDs never route. | Receiving-worker trace proof under the new IDs remains open under P1.13; the P1.15 picker round trip stays open. |
 | 2026-12-27 / implementation-agent | P1.5 follow-up (Apply to request / Save for next start write path) | eed0358 dirty · Windows 11 · Python 3.12.15 | Owner directive: the settings write buttons must transmit only changed, coerced keys behind an explicit confirmation. gateway/dashboard.py (`collectChanges` — changed-keys-only diff, blank where the worker holds a value = explicit clear, blank where it holds nothing = omitted, only `input[data-field]` read so the Reset button is never a value; `coerceField`/`canonical`/`displayOf`; `settingsConfirm` — worker, scope, every changed key old → new and the lifetime effect, before any request; `performSettingsWrite`/`settingsPost`/`reportSettingsResult` — 401 → unlock redirect, 409/refusal → revision resync, non-JSON/missing-revision → malformed error, network → "may or may not have applied" never replayed, drafts preserved and only the written scope retired; `setSettingsBusy` — save/rollback disabled in flight; Reset empties the field in place), gateway/worker_settings.py (`check_value` coerces form strings (`"0.7"`, `"42"`, `"true"`/`"false"`/`"1"`/`"0"`) to the declared type, non-parsing values stay rejected per key, empty string = explicit clear, zero/false preserved; `_shape` publishes the reviewed vocabulary even from an empty defaults object and types config keys with the reviewed kind), tests/dashboard_harness.js (new `admin-settings-writes` scenario with `fetchPayloads`/`writesOut` tracking of every POST), tests/test_dashboard.py (+1), tests/test_worker_settings.py (+2) | `.venv\Scripts\python.exe -m pytest -q -W error::DeprecationWarning -p no:cacheprovider` (full suite); standalone `node dashboard_harness.js admin-settings-writes` run | +3 tests; full suite **557 passed, 0 failed, 0 skipped in 116.23 s**. Harness: untouched form → 0 posts + "nothing to save"; confirm shows `temperature: 0.7 → 0.5` and the lifetime effect with 0 posts; exactly ONE post `{"confirm": true, "revision": 1, "changes": {"temperature": 0.5}}` (NUMBER, no nulls, changed key only) with buttons disabled while in flight; 422 per-key problems + draft kept; 401 → unlock redirect; 409 reported + resynced; network failure "may or may not" + `replayed == 0`; config scope sends only `{"model_path": "/models/new.gguf"}` at revision 2; `console_errors == []`. No live writes: upstream `D:\Development\Strata` checkout absent — blocker documented in the new tracker section. | Re-verify the real worker POST semantics and one authorized live write once the Strata checkout is available. |
+| 2026-12-28 / implementation-agent | Discovery follow-up (stale `/v1/models` after model swap) | eed0358 dirty · Windows 11 · Python 3.12.15 | Root cause + fix in gateway/registry.py: `_merge` retention discarded FRESH discovery-proven routes whenever the optional `/status` answered 401/403 after prior knowledge existed (stale model A re-won every cycle); retention now prefers this probe's fresh routes when discovery succeeded (failed discovery keeps the retained catalog exactly as before). Probe safety: new generation-tagged in-flight map — `probe_all` and `_refresh` join the same-generation in-flight probe of a server (never overlapping; different generation never joined, P0.2), joins shielded, `stop()` cancels+drains. Discovery interval unchanged; catalog reads still never probe. tests/conftest.py (`free_port`, `start_mock_on_port` same-origin restart helpers), tests/test_registry.py (+3: monitoring-anomaly A→B freshness + recovery, same-origin restart A→outage-retained-A→B, non-overlapping probes/one-probe burst), tests/test_proxy.py (+1: private-listener catalog outage retention → refresh → list/detail/admission agreement, reads never probe, anonymous 401), tests/test_dialects.py (+1: single-port anonymous catalog freshness after one coalesced refresh, anonymous inference 401), docs/review/REVIEW-TRACKER.md (this section + row) | `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests\test_registry.py tests\test_proxy.py tests\test_dialects.py` then full `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider -W error::DeprecationWarning`; `git diff --check` | Focused **138 passed**; full suite **567 passed, 0 failed, 0 skipped in 127.01 s**; `git diff --check` clean (LF/CRLF notices only). Reproduction removed with its scratch file. No commits, no live Strata writes, production gateway.json/gateway.state.json/secrets untouched. | Adaptive per-server intervals/backoff (DESIGN section 3) deferred — owner decision preserves the 10 s interval; live two-worker A→B confirmation stays open with the Phase 4/6 live work. |
+| 2026-12-28 / implementation-agent | Adaptive per-server discovery (DESIGN section 3, owner directive — supersedes the 28 December deferral above) | 86391df dirty · Windows 11 · Python 3.12.15 | gateway/registry.py: `_DiscoveryState` per server (next_probe_at, last_attempt, last_success, consecutive_failures, stale, identities, in_flight) recorded exactly once per single-flight probe from its completion callback; `_run` rewritten to wake for the earliest due server and `_tick` to probe only the due set (non-due servers carried over untouched — one worker can neither delay nor starve another), both periodic paths sharing the R1 AmbiguousIdError guard; healthy cadence = `discovery_healthy_interval_seconds` (default 3× the `discovery_interval_seconds` base = 30 s, clamped [base, max]); bounded backoff = base doubling capped at `discovery_max_interval_seconds` (10→20→40→80→160→300 s) so offline workers leave normal discovery for slow bounded recovery probes; ±20 % jitter from injectable `Registry._random`, all schedule arithmetic on injectable `Registry._clock`; `_refresh_soon`/`_mark_stale` wire identity contradictions to one immediate coalesced refresh cleared only by success; discovery stays the authority for routes (28 December `_merge` fix retained) and `GET /v1/models` stays zero-network-wait. gateway/config.py (+`discovery_healthy_interval_seconds` null→3× base, +`discovery_max_interval_seconds` 300, max<base rejected by name), gateway.json.example + example_config() in sync. tests/test_adaptive_discovery.py (6 new: old fixed rate skipped + full state; failing worker backs off 10→20→40 without touching the healthy 30 s cadence; offline slow bounded recovery 10→300 then complete replacement; jitter exact 0.8/1.0/1.2 pinned + seeded in-bounds/varied, applied to healthy and backoff; mismatch → one immediate coalesced refresh shared with a concurrent tick; last-known catalog retained complete then replaced wholesale), tests/test_registry.py (overlap test extended: refresh + discovery + stale due-tick = ONE probe), tests/test_config.py (+`test_adaptive_discovery_bounds`, +2 invalid-number cases), docs/implementation/DESIGN.md §3 reconciled to the implemented schedule, docs/review/REVIEW-TRACKER.md (this section + row) | Focused `tests/test_registry.py tests/test_proxy.py tests/test_dialects.py tests/test_adaptive_discovery.py tests/test_config.py tests/test_redaction.py tests/test_reload.py` then full `.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider -W error::DeprecationWarning`; `git diff --check` | Focused **253 passed**; full suite **576 passed, 0 failed, 0 skipped in 102.92 s**; `git diff --check` clean (LF/CRLF notices only). No commits, no live Strata writes, production gateway.json/gateway.state.json/secrets untouched. | Jitter span fixed at ±20 % (not configurable); a refresh probe already in flight at swap time may return the pre-swap catalog once (next scheduled probe corrects); live two-worker confirmation stays open with the Phase 4/6 live work. |

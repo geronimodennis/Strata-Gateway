@@ -70,7 +70,19 @@ DEFAULTS = {
     # of every page. Omitted -> DEFAULT_PAGE_TITLE. Read per request from the
     # live config, so it hot-reloads like every other field.
     "pageTitle": DEFAULT_PAGE_TITLE,
+    # Adaptive discovery (DESIGN section 3, 28 December 2026):
+    # ``discovery_interval_seconds`` is the per-server BASE — the minimum
+    # catalog spacing and the first backoff delay. Healthy, unchanged
+    # workers are probed at ``discovery_healthy_interval_seconds``
+    # (None -> three times the base: 30 s with the default base, longer
+    # than the old fixed 10 s all-worker poll). Failing workers back off
+    # exponentially from the base up to ``discovery_max_interval_seconds``,
+    # which is also the slow recovery-probe cap for offline workers. Every
+    # scheduled delay carries +/-20% jitter so workers never drift into
+    # synchronized discovery bursts.
     "discovery_interval_seconds": 10.0,
+    "discovery_healthy_interval_seconds": None,
+    "discovery_max_interval_seconds": 300.0,
     "probe_timeout_seconds": 3.0,
     "servers": [],
 }
@@ -432,6 +444,32 @@ def validate_config(data, env=None):
             )
         )
 
+    # Adaptive discovery bounds (DESIGN section 3): the base interval is
+    # the per-server minimum and first backoff delay; the healthy cadence
+    # is an explicit target or three times the base when omitted; the
+    # maximum caps both backoff growth and the slow recovery probes of
+    # offline workers. A maximum below the base is contradictory and
+    # fails closed at validation, never at probe time.
+    discovery_base = float(
+        _check_positive_number(merged["discovery_interval_seconds"],
+                               "discovery_interval_seconds")
+    )
+    discovery_max = float(
+        _check_positive_number(merged["discovery_max_interval_seconds"],
+                               "discovery_max_interval_seconds")
+    )
+    if discovery_max < discovery_base:
+        raise ConfigError(
+            f"discovery_max_interval_seconds ({discovery_max:g}) must be at "
+            f"least discovery_interval_seconds ({discovery_base:g})"
+        )
+    healthy_raw = merged["discovery_healthy_interval_seconds"]
+    discovery_healthy = (
+        None if healthy_raw is None else
+        float(_check_positive_number(healthy_raw,
+                                     "discovery_healthy_interval_seconds"))
+    )
+
     return GatewayConfig(
         listen=listen,
         port=port,
@@ -453,9 +491,9 @@ def validate_config(data, env=None):
             merged["max_streams_per_client_per_server"],
             "max_streams_per_client_per_server"),
         api_key=api_key,
-        discovery_interval_seconds=float(
-            _check_positive_number(merged["discovery_interval_seconds"], "discovery_interval_seconds")
-        ),
+        discovery_interval_seconds=discovery_base,
+        discovery_healthy_interval_seconds=discovery_healthy,
+        discovery_max_interval_seconds=discovery_max,
         probe_timeout_seconds=float(
             _check_positive_number(merged["probe_timeout_seconds"], "probe_timeout_seconds")
         ),
@@ -535,6 +573,13 @@ class GatewayConfig:
     discovery_interval_seconds: float
     probe_timeout_seconds: float
     servers: tuple[ServerConfig, ...]
+    #: Adaptive discovery (DESIGN section 3): healthy catalog cadence —
+    #: None means three times ``discovery_interval_seconds`` (30 s with
+    #: the default base). Clamped into [base, maximum] at probe time.
+    discovery_healthy_interval_seconds: float | None = None
+    #: Upper bound for backoff growth and offline recovery probes
+    #: (>= ``discovery_interval_seconds``, enforced at validation).
+    discovery_max_interval_seconds: float = 300.0
     #: Presentation title for every rendered page (browser tab + header).
     #: Omitted from gateway.json -> DEFAULT_PAGE_TITLE.
     page_title: str = DEFAULT_PAGE_TITLE
@@ -619,6 +664,8 @@ def example_config() -> dict:
           "api_key": "owner-secret",
           "pageTitle": "Strata Gateway",
           "discovery_interval_seconds": 10,
+          "discovery_healthy_interval_seconds": 30,
+          "discovery_max_interval_seconds": 300,
           "probe_timeout_seconds": 3,
            "servers": [
              {

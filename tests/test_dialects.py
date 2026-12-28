@@ -942,6 +942,55 @@ async def test_anonymous_can_read_catalog_and_image_files_single_port(make_confi
         await h.close()
 
 
+async def test_catalog_republishes_after_model_swap_single_port(make_config):
+    """A -> B on the single-port listener: anonymous model discovery stays
+    open and serves the fresh catalog after ONE coalesced refresh (a catalog
+    read alone never probes the worker), while anonymous inference stays
+    closed — listener and auth behavior unchanged."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="alpha",
+                                           models=[MockModel("model-a")]),
+                      single_port=True)
+    probe_calls = {"n": 0}
+    real_probe = h.registry._probe_server
+
+    async def counting(server):
+        probe_calls["n"] += 1
+        return await real_probe(server)
+
+    h.registry._probe_server = counting
+
+    def has(data, model):
+        suffix = pid("alpha", model)[len("m_"):]
+        return any(entry["id"].endswith(suffix) for entry in data)
+
+    try:
+        # The worker swaps to model B (it stays up).
+        await control(h.mock_origin, "load_model", model="model-b")
+        async with aiohttp.ClientSession() as s:
+            # Without a refresh the coherent snapshot still shows model A...
+            async with s.get(h.origin + "/v1/models") as resp:   # anonymous
+                assert resp.status == 200
+                data = (await resp.json())["data"]
+            assert has(data, "model-a") and not has(data, "model-b")
+            assert probe_calls["n"] == 0         # reads never probe
+
+            # ... and ONE coalesced refresh publishes B and drops A.
+            await h.registry.refresh("alpha")
+            assert probe_calls["n"] == 1
+            async with s.get(h.origin + "/v1/models") as resp:
+                assert resp.status == 200
+                data = (await resp.json())["data"]
+            assert has(data, "model-b") and not has(data, "model-a")
+
+            # Listener/auth behavior unchanged: anonymous inference 401.
+            async with s.post(h.origin + "/v1/chat/completions",
+                              json=chat_body(pid("alpha", "model-b"))) as resp:
+                assert resp.status == 401
+    finally:
+        await h.close()
+
+
 # --- P2.7 follow-up: native tool/reasoning discovery (21 December 2026) ------
 #
 # The worker's OWN /props evidence fills tool calling and reasoning: the

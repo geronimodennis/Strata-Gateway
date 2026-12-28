@@ -190,6 +190,8 @@ def test_unknown_keys_rejected():
     {"port": 0}, {"port": 70000}, {"port": "8080"}, {"port": True},
     {"public_read_only_port": 8080},
     {"metrics_interval_seconds": 0}, {"discovery_interval_seconds": -1},
+    {"discovery_healthy_interval_seconds": 0},
+    {"discovery_max_interval_seconds": -1},
     {"probe_timeout_seconds": 0}, {"history_seconds": 0},
     {"max_public_streams": 1.5}, {"public_requests_per_minute_per_ip": 0},
 ])
@@ -197,6 +199,31 @@ def test_bad_numbers_and_ports(overrides):
     data = example_config()
     data.update(overrides)
     with pytest.raises(ConfigError):
+        validate_config(data, env=ENV)
+
+
+def test_adaptive_discovery_bounds():
+    """DESIGN section 3 config: the base interval is the per-server
+    minimum/first-backoff delay, the healthy cadence defaults to three
+    times the base when omitted (None), the maximum caps backoff and
+    recovery probes — and a maximum below the base fails closed."""
+    # Omitted keys -> defaults: base 10 s, healthy auto (None), max 300 s.
+    cfg = validate_config({"api_key": "k", "servers": []}, env=ENV)
+    assert cfg.discovery_interval_seconds == 10.0
+    assert cfg.discovery_healthy_interval_seconds is None
+    assert cfg.discovery_max_interval_seconds == 300.0
+
+    # The shipped example pins an explicit healthy cadence.
+    cfg = validate_config(example_config(), env=ENV)
+    assert cfg.discovery_healthy_interval_seconds == 30.0
+    assert cfg.discovery_max_interval_seconds == 300.0
+
+    # A maximum below the base is contradictory — named, never silent.
+    data = example_config()
+    data["discovery_max_interval_seconds"] = 5
+    with pytest.raises(ConfigError,
+                       match="discovery_max_interval_seconds.*"
+                             "discovery_interval_seconds"):
         validate_config(data, env=ENV)
 
 

@@ -186,12 +186,30 @@ Key fields:
 | `api_key` | The one owner key (top level only). No environment or CLI override, no fallback. |
 | `pageTitle` | **Optional.** The title rendered in the browser tab and the page header of every page (unlock, dashboard and public monitoring). Omitted (the default) uses `Strata Gateway`. Must be a non-empty string. Read per request from the live config, so it hot-reloads without a restart; the setup wizard also asks for it. |
 | `max_streams_per_client_per_server` | **Optional.** Gateway inference cap per client identity and resolved backend server. All models on one server share the limit; different servers have independent limits. `0` (the default) disables the duplicate gateway cap so Strata Serve controls inference admission. The setup wizard also asks for it explicitly and always writes this canonical key (default `0`). The value hot-reloads for new requests. The legacy key `max_streams_per_ip` is accepted when the canonical key is absent; specifying both is rejected. |
+| `discovery_interval_seconds` | **Optional.** The per-worker discovery BASE (seconds): the minimum spacing between catalog probes of one worker and the first retry delay after a failed probe. Default `10`. Healthy workers are probed less often than this base — see the two keys below. |
+| `discovery_healthy_interval_seconds` | **Optional.** Catalog interval for a healthy, unchanged worker (seconds). Default `null` → three times the base (30 s with the default base — longer than a fixed 10 s poll), clamped into [`discovery_interval_seconds`, `discovery_max_interval_seconds`]. |
+| `discovery_max_interval_seconds` | **Optional.** Upper bound (seconds) for failure backoff and the slow recovery probes of an offline worker. Default `300`. Must be at least `discovery_interval_seconds` — a smaller value is rejected at validation with an error naming both fields. |
 | `servers[].name` | Internal label (unique). Sanitized into the approved server display name — published on the public overview and as the server component of readable model IDs (see below); a name that carries infrastructure never becomes a display label (opaque `s_` fallback). The routing label stays an opaque token derived from a dedicated local secret. |
 | `servers[].origin` | Strata server base URL (`http://` or `https://`). |
 | `servers[].api_key_env` | Name of the environment variable holding that server's key. |
 | `servers[].api_key` | Inline server key (alternative to `api_key_env`). |
 | `servers[].expected_model` | Opt-in identity guard: the gateway proves the worker's currently loaded model before dispatching (worker check under its model-change lock). A different load answers `409 stale_identity` and an unprovable worker `503 identity_unverified` — never generation with the wrong model — and discovery refreshes. |
 | `servers[].models[]` | **Optional.** Per-model policy: `alias` (config-level routing name pinned to this (server, model) pair; unique config-wide), `enabled` (`false` persists an exclusion across rediscovery), `monitor` (`false` opts the model out of telemetry sampling) and `display_name` — the explicitly approved human-readable public label (P1.13). Native Strata is the source of truth for model names: with `display_name` omitted, clients see the native model's own name (the safe native id when the native reports no name). A label that carries infrastructure itself never becomes a public label — it falls back with a local warning. Duplicates across servers are allowed. |
+
+**Adaptive discovery.** After startup each worker is probed on its own
+schedule instead of on a fixed tick: healthy workers at
+`discovery_healthy_interval_seconds` (default 30 s), failing workers with
+exponential backoff from the base up to the maximum (10 → 20 → 40 → 80 →
+160 → 300 s with the defaults), and offline workers only slow, bounded
+recovery probes — a transient failure never empties the catalog: the
+last-known models stay published until one complete successful discovery
+response replaces them. Every scheduled delay carries ±20 % jitter so
+workers are never probed in synchronized bursts, and a model-identity
+mismatch or a recovery triggers one immediate coalesced refresh.
+`GET /v1/models` always serves the last coherent snapshot without waiting
+on the network. All three keys hot-reload with the config; only the
+healthy/backoff schedule of future probes changes — in-flight probes and
+published catalogs are unaffected.
 
 **Example** (excerpt — the full sample is `gateway.json.example`):
 

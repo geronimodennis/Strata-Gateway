@@ -1,6 +1,8 @@
 """Shared fixtures: in-process mock Strata servers on real sockets."""
 from __future__ import annotations
 
+import socket
+
 import pytest
 from aiohttp import web
 
@@ -37,6 +39,24 @@ async def start_mock(state: MockState):
     """Start a mock server on an ephemeral port. Returns (runner, origin, state)."""
     app, st = make_app(state)
     return await start_app(app) + (st,)
+
+
+def free_port() -> int:
+    """A free loopback TCP port — a 'worker restart' rebinds the SAME one."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def start_mock_on_port(state: MockState, port: int):
+    """Start a mock on an explicit port. Returns (runner, origin, state) —
+    used to restart a worker at the same origin (A -> B through a restart)."""
+    app, st = make_app(state)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", port)
+    await site.start()
+    return runner, f"http://127.0.0.1:{port}", st
 
 
 async def start_broken():

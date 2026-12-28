@@ -1,9 +1,17 @@
 """Server registry: discovery, health states and the immutable route snapshot.
 
 Plan Phase 2 behaviour:
-- Poll every origin's ``GET /v1/models`` concurrently on startup and every
-  ``discovery_interval_seconds``; a short ``GET /status`` distinguishes ready
-  from busy. Probes never trigger generation.
+- Poll every origin's ``GET /v1/models`` concurrently on startup; afterwards
+  each worker is probed on its own ADAPTIVE schedule (DESIGN section 3):
+  healthy workers at the longer catalog interval
+  (``discovery_healthy_interval_seconds``, default three times the
+  ``discovery_interval_seconds`` base), failing workers on bounded
+  exponential backoff up to ``discovery_max_interval_seconds``, offline
+  workers as slow bounded recovery probes only, and one coalesced immediate
+  refresh on recovery or a model-identity mismatch — every scheduled delay
+  jittered +/-20% so workers never probe in synchronized bursts. A short
+  ``GET /status`` distinguishes ready from busy. Probes never trigger
+  generation.
 - Publish opaque secret-derived public IDs (``gateway.ids``, P0.6) and verified
   limits; accept only valid model IDs; reject collisions defensively.
 - P1.17/P2.7: every route carries sanitized per-model capabilities — the
@@ -61,6 +69,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -89,6 +98,17 @@ class ServerState(str, Enum):
 
 #: States whose routes accept new traffic. Busy workers stay visible and routable.
 ROUTABLE_STATES = frozenset({ServerState.READY, ServerState.BUSY, ServerState.UNLOADED})
+
+#: DESIGN section 3: with no explicit ``discovery_healthy_interval_seconds``,
+#: a healthy worker is probed this many times the ``discovery_interval_seconds``
+#: base apart (10 s base -> 30 s catalog interval — inside the design's
+#: 30-60 s target range, and longer than the old fixed 10 s all-worker poll).
+DISCOVERY_HEALTHY_FACTOR = 3.0
+
+#: Jitter applied to every scheduled probe delay (DESIGN section 3): the
+#: delay scales into [1-0.2, 1+0.2] of its value from the injected random
+#: source, so independent workers never drift into synchronized bursts.
+DISCOVERY_JITTER = 0.2
 
 #: Outcomes of the opt-in worker identity check (P0.5). ``verify_worker_model``
 #: returns one of these; the proxy maps stale -> 409 ``stale_identity`` and
@@ -437,6 +457,32 @@ def _limits_from_model(entry: dict) -> tuple[int | None, int | None]:
             output if type(output) is int and 0 <= output < 2**63 else None)
 
 
+@dataclass
+class _DiscoveryState:
+    """Per-server adaptive discovery state (DESIGN section 3).
+
+    One entry per configured worker, created on first sight (due
+    immediately) and kept across probe rounds. ``next_probe_at`` is the
+    monotonic due time of the next scheduled catalog probe;
+    ``last_attempt`` / ``last_success`` bracket the probe history;
+    ``consecutive_failures`` drives the bounded exponential backoff;
+    ``stale`` records a catalog-identity contradiction whose first retry
+    is due immediately (cleared only by the next successful probe);
+    ``identities`` is the sorted model-id set of the last proven catalog;
+    ``in_flight`` mirrors whether a catalog probe of this worker is
+    running right now — the single-flight probe itself lives in
+    ``Registry._probe_tasks``, and every probe updates this state exactly
+    once when its task finishes."""
+
+    next_probe_at: float = 0.0
+    last_attempt: float | None = None
+    last_success: float | None = None
+    consecutive_failures: int = 0
+    stale: bool = False
+    identities: tuple[str, ...] = ()
+    in_flight: bool = False
+
+
 class Registry:
     def __init__(self, config: GatewayConfig, session: aiohttp.ClientSession | None = None,
                  id_secret: bytes | None = None):
@@ -458,6 +504,29 @@ class Registry:
         self._lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._task: asyncio.Task | None = None
+        #: In-flight catalog probes keyed by server name -> (generation,
+        #: task): ONE catalog probe per server at a time (DESIGN section 3 —
+        #: two catalog probes of the same worker never overlap). Concurrent
+        #: discovery rounds join the in-flight probe of the SAME generation;
+        #: a different generation is never joined (P0.2: replacement origins
+        #: and credentials must be proven fresh).
+        self._probe_tasks: dict[str, tuple[int, asyncio.Task]] = {}
+        #: Single-flight immediate-refresh tasks keyed by server name: a
+        #: burst of identity failures shares ONE refresh coroutine and one
+        #: publication per server instead of one coroutine per trigger
+        #: (review finding, 28 December 2026). Cleared by its completion
+        #: callback on success, failure, cancellation and generation
+        #: change; ``stop()`` cancels and drains whatever is left.
+        self._refresh_tasks: dict[str, asyncio.Task] = {}
+        #: Adaptive discovery state per server (DESIGN section 3): schedule,
+        #: backoff, stale flag, known model identities and in-flight
+        #: mirror. Updated exactly once per finished single-flight probe.
+        self._discovery: dict[str, _DiscoveryState] = {}
+        #: Injectable monotonic clock and jitter source: tests drive the
+        #: schedule deterministically without waiting real seconds and pin
+        #: the jitter factor to prove its bounds.
+        self._clock = time.monotonic
+        self._random = random.Random()
         #: Bumped on every config replacement. In-flight probes capture the
         #: generation before they start and yield their results when the
         #: generation has moved on, so an old probe can never overwrite the
@@ -662,30 +731,70 @@ class Registry:
             except (asyncio.CancelledError, Exception):
                 pass
             self._task = None
+        # Refresh coroutines and catalog probes still in flight must not
+        # outlive the registry (or the outbound session it would otherwise
+        # keep open). Awaiters see the cancellation through their shield;
+        # each shared task itself is cancelled exactly once here.
+        # Refreshes first — cancelling one never kills the probe it
+        # shields — then every registered probe. With the single-flight
+        # invariant of _probe_shared (a displaced task is always drained
+        # before its replacement starts), every live probe of every
+        # generation is in this map.
+        refreshes = list(self._refresh_tasks.values())
+        self._refresh_tasks.clear()
+        for task in refreshes:
+            task.cancel()
+        if refreshes:
+            await asyncio.gather(*refreshes, return_exceptions=True)
+        inflight = [task for _generation, task in self._probe_tasks.values()]
+        self._probe_tasks.clear()
+        for task in inflight:
+            task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
 
     async def _run(self) -> None:
+        """Adaptive discovery loop (DESIGN section 3).
+
+        Startup probes every worker once. Afterwards each server is probed
+        on ITS OWN schedule: healthy servers at the longer catalog
+        interval, failing servers on bounded exponential backoff, offline
+        servers as slow recovery probes only. The loop wakes for the
+        EARLIEST due server and probes exactly the due ones (each joinable
+        through the single-flight probe), so a slow or failing worker
+        never delays or multiplies the probing of healthy workers. Every
+        scheduled delay carries jitter, so workers never drift into
+        synchronized discovery bursts. Immediate refreshes (identity
+        mismatch, stale admission, recovery) bypass the schedule and
+        coalesce into one probe of the same worker."""
         await self._probe_all_guarded()
-        interval = self._config.discovery_interval_seconds
         while not self._stop.is_set():
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+                await asyncio.wait_for(self._stop.wait(),
+                                       timeout=self._next_wake_in())
             except asyncio.TimeoutError:
                 pass
             if self._stop.is_set():
                 break
-            await self._probe_all_guarded()
+            await self._tick_guarded()
 
     async def _probe_all_guarded(self) -> None:
+        await self._guarded(self.probe_all)
+
+    async def _tick_guarded(self) -> None:
+        await self._guarded(self._tick)
+
+    async def _guarded(self, operation) -> None:
         """R1: discovery that survives an ambiguous-ID rejection — the
         previous published world stays intact and the next cycle retries,
         logged once per distinct rejection (never an unbounded history).
         Only :class:`AmbiguousIdError` is held here; any other failure
         propagates as before."""
         try:
-            await self.probe_all()
+            await operation()
             self._last_probe_error = None
         except AmbiguousIdError as exc:
             sig = str(exc)
@@ -700,6 +809,220 @@ class Registry:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
+
+    async def _probe_shared(self, server: ServerConfig,
+                            generation: int) -> ServerInfo:
+        """Run one catalog probe per server at a time (DESIGN section 3:
+        never two overlapping catalog probes for the same worker).
+
+        Concurrent discovery rounds — the periodic tick, an immediate
+        stale-identity refresh, a config re-probe of the same revision —
+        JOIN the in-flight probe of the same generation instead of stacking
+        another one, so a burst of refresh triggers costs one bounded probe.
+        Across configuration generations (P0.2, review finding 28 December
+        2026): a NEWER generation's caller cancels and DRAINS the obsolete
+        probe before starting its own — the old origin/credentials never
+        run beside the replacement's, and no displaced task can outlive
+        ``stop()`` — while an obsolete caller joins the replacement's fresh
+        probe instead of disturbing it (its publication is discarded by its
+        own generation guard anyway). The join is shielded, so one caller's
+        cancellation never kills the probe other callers wait on. Catalog
+        reads never enter here — ``GET /v1/models`` serves the published
+        snapshot with no network wait."""
+        while True:
+            entry = self._probe_tasks.get(server.name)
+            if entry is None or entry[1].done():
+                break                       # start a fresh probe below
+            if entry[0] >= generation:
+                # Same generation joins; an obsolete caller joins the
+                # replacement's probe rather than stack or cancel it.
+                self._discovery_for(server.name).in_flight = True
+                return await asyncio.shield(entry[1])
+            # A NEWER generation meets an obsolete probe: cancel and drain
+            # it FIRST — two probes of one worker never overlap across
+            # config generations, and the displaced task is finished
+            # before its replacement (or stop()) can look for it.
+            obsolete = entry[1]
+            obsolete.cancel()
+            # return_exceptions absorbs the EXPECTED cancellation of the
+            # obsolete probe; cancellation of THIS caller still propagates
+            # (never swallowed — the caller stops without starting a probe).
+            await asyncio.gather(obsolete, return_exceptions=True)
+            # Re-check: another caller may have registered a probe while
+            # we drained (never two probes, never an orphaned one).
+        if self._stop.is_set():
+            # stop() has already run: a probe created now would outlive
+            # the registry and its session. Refuse instead of orphaning it.
+            raise RuntimeError("registry is stopped")
+        task = asyncio.ensure_future(self._probe_server(server))
+        self._probe_tasks[server.name] = (generation, task)
+        task.add_done_callback(
+            lambda done, name=server.name: self._probe_forgotten(name, done))
+        self._discovery_for(server.name).in_flight = True
+        return await asyncio.shield(task)
+
+    def _probe_forgotten(self, name: str, task: asyncio.Task) -> None:
+        """Drop a finished probe from the in-flight map and record its
+        outcome in the server's discovery state — exactly once per probe.
+
+        Only when the task is still the registered one (a newer probe may
+        have replaced the entry while this one ran): a superseded probe's
+        outcome no longer describes the schedule, and probes cancelled by
+        :meth:`stop` are dropped with the cleared map itself."""
+        entry = self._probe_tasks.get(name)
+        if entry is None or entry[1] is not task:
+            if task.done() and not task.cancelled():
+                # Retrieve defensively so a cancelled creator can never
+                # surface "exception never retrieved" for a probe whose
+                # failure is already handled there.
+                task.exception()
+            return
+        del self._probe_tasks[name]
+        state = self._discovery.get(name)
+        if state is not None:
+            state.in_flight = False
+        if task.done() and not task.cancelled():
+            exc = task.exception()          # retrieves; never raises
+            self._note_outcome(name, task.result() if exc is None else exc)
+
+    # -- adaptive schedule (DESIGN section 3) -----------------------------
+
+    def _discovery_for(self, name: str) -> _DiscoveryState:
+        """The server's discovery state, created on first sight (due now)."""
+        state = self._discovery.get(name)
+        if state is None:
+            state = _DiscoveryState()
+            self._discovery[name] = state
+        return state
+
+    def _jitter(self, delay: float) -> float:
+        """Scale ``delay`` by +/-``DISCOVERY_JITTER`` from the injected
+        random source (tests pin the source to prove the exact bounds)."""
+        return delay * (1.0 + DISCOVERY_JITTER
+                        * (2.0 * self._random.random() - 1.0))
+
+    def _healthy_interval(self) -> float:
+        """The catalog interval of a healthy, unchanged server: the
+        configured ``discovery_healthy_interval_seconds`` (or three times
+        the base when omitted), clamped into [base, maximum]."""
+        base = self._config.discovery_interval_seconds
+        configured = self._config.discovery_healthy_interval_seconds
+        target = (base * DISCOVERY_HEALTHY_FACTOR
+                  if configured is None else configured)
+        return min(max(target, base),
+                   self._config.discovery_max_interval_seconds)
+
+    def _backoff_delay(self, failures: int) -> float:
+        """Bounded exponential backoff for a failing server: the base
+        doubles per consecutive failure and never exceeds the configured
+        maximum (10 s -> 20 -> 40 -> 80 -> 160 -> 300 with the defaults)."""
+        base = self._config.discovery_interval_seconds
+        growth = 2 ** min(max(failures, 1) - 1, 30)
+        return min(base * growth, self._config.discovery_max_interval_seconds)
+
+    def _note_outcome(self, name: str, outcome) -> None:
+        """Record ONE finished catalog probe in the server's discovery
+        state (called exactly once per single-flight probe, from its
+        completion callback).
+
+        A probe whose DISCOVERY succeeded — a non-empty catalog, or a
+        reachable worker whose optional monitoring channel failed — resets
+        the backoff, clears the stale flag and schedules the healthy
+        cadence. A failed discovery grows the bounded backoff and keeps
+        the last-known identities; the published catalog itself is only
+        ever replaced by a complete successful response (:meth:`_merge`)."""
+        state = self._discovery_for(name)
+        now = self._clock()
+        state.last_attempt = now
+        ok = not isinstance(outcome, BaseException) and (
+            bool(outcome.routes)
+            or outcome.state not in (ServerState.UNREACHABLE,
+                                     ServerState.UNAUTHORIZED,
+                                     ServerState.INCOMPATIBLE)
+        )
+        if ok:
+            state.consecutive_failures = 0
+            state.last_success = now
+            state.stale = False
+            if outcome.routes:
+                state.identities = tuple(
+                    sorted(r.model_id for r in outcome.routes))
+            state.next_probe_at = now + self._jitter(self._healthy_interval())
+        else:
+            state.consecutive_failures += 1
+            state.next_probe_at = now + self._jitter(
+                self._backoff_delay(state.consecutive_failures))
+
+    def _mark_stale(self, name: str) -> None:
+        """Record a catalog-identity contradiction (DESIGN section 3): the
+        server becomes due IMMEDIATELY, so the next wake probes it right
+        away; concurrent triggers coalesce into that one single-flight
+        probe. Only the next successful probe clears the flag (and with it
+        the contradiction); failed retries follow the normal backoff."""
+        state = self._discovery_for(name)
+        state.stale = True
+        state.next_probe_at = self._clock()
+
+    def _due_servers(self, now: float) -> list[ServerConfig]:
+        """The servers whose own schedule says probe now."""
+        return [server for server in self._config.servers
+                if self._discovery_for(server.name).next_probe_at <= now]
+
+    def _next_wake_in(self) -> float:
+        """Seconds until the earliest server is due (0.0 = due now); the
+        configured base interval when no server is configured."""
+        servers = self._config.servers
+        if not servers:
+            return self._config.discovery_interval_seconds
+        now = self._clock()
+        return max(0.0, min(self._discovery_for(server.name).next_probe_at
+                            - now for server in servers))
+
+    async def _tick(self) -> RegistrySnapshot:
+        """Probe exactly the servers that are due on their own schedule.
+
+        Servers that are not due are carried over from the published
+        snapshot untouched — never re-probed, never re-classified — so a
+        slow or failing worker cannot delay, duplicate or starve the
+        probing of healthy workers, and publication stays complete either
+        way. Each due server probes through the single-flight helper, so a
+        tick concurrent with an immediate refresh joins the same probe
+        instead of stacking a second one."""
+        generation = self._generation
+        config = self._config
+        due = self._due_servers(self._clock())
+        if not due:
+            async with self._lock:
+                return self._snapshot
+        results = await asyncio.gather(
+            *(self._probe_shared(server, generation) for server in due),
+            return_exceptions=True,
+        )
+        probed: dict[str, ServerInfo] = {}
+        for server, result in zip(due, results):
+            if isinstance(result, BaseException):
+                log.warning("probe of %s raised %r", server.name, result)
+                probed[server.name] = ServerInfo(
+                    name=server.name, origin=server.origin,
+                    state=ServerState.UNREACHABLE, last_error=repr(result),
+                    last_probe=time.monotonic())
+            else:
+                probed[server.name] = result
+        previous = {info.name: info for info in self._snapshot.servers}
+        assembled = [info for info in
+                     (probed.get(server.name) or previous.get(server.name)
+                      for server in config.servers)
+                     if info is not None]
+        snapshot = self._merge(assembled, config)
+        async with self._lock:
+            if generation != self._generation:
+                # A newer configuration replaced this one while probing; the
+                # stale results yield instead of overwriting the new state.
+                log.debug("discarding probe results of generation %d (now %d)",
+                          generation, self._generation)
+                return self._snapshot
+            self._publish(snapshot, config, generation)
+        return snapshot
 
     async def probe_all(self) -> RegistrySnapshot:
         generation = self._generation
@@ -717,7 +1040,7 @@ class Registry:
                 self._publish(snapshot, config, generation)
                 return snapshot
         results = await asyncio.gather(
-            *(self._probe_server(server) for server in servers),
+            *(self._probe_shared(server, generation) for server in servers),
             return_exceptions=True,
         )
         infos = []
@@ -746,7 +1069,10 @@ class Registry:
         """Combine probe results with previous knowledge.
 
         A server whose probe failed keeps its previous routes and last success
-        time (visible, excluded from routing). A valid probe replaces routes.
+        time (visible, excluded from routing). A valid probe replaces routes —
+        and a probe whose DISCOVERY succeeded publishes its fresh routes even
+        when the optional monitoring channel failed (a 401/403 auth anomaly on
+        /status must never discard the catalog this probe just proved).
 
         Owner decision (21 December 2026): readable public model IDs are
         computed HERE, once per publication — never per client request. The
@@ -776,13 +1102,25 @@ class Registry:
                             and info.origin == old.origin
                             and old.state in ROUTABLE_STATES):
                         state = old.state
+                    # P1.8 follow-up (28 December 2026): discovery is the
+                    # authority for routes. When THIS probe's discovery
+                    # succeeded — a monitoring-only auth anomaly (401/403 on
+                    # /status while /v1/models proved the catalog) — the
+                    # fresh routes replace the retained ones and the last
+                    # success advances; otherwise the retained catalog would
+                    # pin a stale model after a worker swap, re-discarded at
+                    # every cycle (the stale-catalog reproduction). A failed
+                    # discovery (no routes) keeps the previous catalog
+                    # exactly as before.
+                    fresh = bool(info.routes)
                     info = ServerInfo(
                         name=info.name,
                         origin=info.origin,
                         state=state,
-                        routes=old.routes,
+                        routes=info.routes if fresh else old.routes,
                         last_probe=info.last_probe,
-                        last_success=old.last_success,
+                        last_success=(info.last_success if fresh
+                                      else old.last_success),
                         consecutive_failures=old.consecutive_failures + 1,
                         last_error=info.last_error,
                         busy_detail=old.busy_detail,
@@ -1212,7 +1550,7 @@ class Registry:
             if (model_guard and server is not None and server.expected_model
                     and route.model_id != server.expected_model):
                 # Stale route: refresh discovery outside the lock.
-                asyncio.ensure_future(self._refresh(route.server))
+                self._refresh_soon(route.server)
                 raise StaleIdentity(route, server.expected_model)
             if info is None:
                 info = self._snapshot.server(route.server)
@@ -1248,25 +1586,25 @@ class Registry:
             async with session.get(server.origin + "/health", headers=headers,
                                    timeout=timeout, allow_redirects=False) as resp:
                 if resp.status != 200:
-                    asyncio.ensure_future(self._refresh(server.name))
+                    self._refresh_soon(server.name)
                     return WORKER_IDENTITY_UNKNOWN, None
                 payload = await resp.json(content_type=None)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             log.debug("identity probe of %s failed: %r", server.name, exc)
-            asyncio.ensure_future(self._refresh(server.name))
+            self._refresh_soon(server.name)
             return WORKER_IDENTITY_UNKNOWN, None
         if not isinstance(payload, dict):
-            asyncio.ensure_future(self._refresh(server.name))
+            self._refresh_soon(server.name)
             return WORKER_IDENTITY_UNKNOWN, None
         loaded = payload.get("model")
         if (payload.get("loaded") is False or not isinstance(loaded, str)
                 or not loaded.strip()):
             # Nothing loaded where a model is expected: stale, never a guess.
-            asyncio.ensure_future(self._refresh(server.name))
+            self._refresh_soon(server.name)
             return WORKER_IDENTITY_STALE, None
         loaded = loaded.strip()
         if loaded != expected:
-            asyncio.ensure_future(self._refresh(server.name))
+            self._refresh_soon(server.name)
             return WORKER_IDENTITY_STALE, loaded
         return WORKER_IDENTITY_OK, loaded
 
@@ -1277,20 +1615,79 @@ class Registry:
                 return info.name
         return None
 
+    def _refresh_soon(self, name: str) -> None:
+        """An observed contradiction schedules ONE immediate coalesced
+        refresh (DESIGN section 3): the stale flag makes the server due at
+        once, and repeated triggers share ONE refresh coroutine per server
+        (:meth:`_start_refresh`) whose probe is the already-coalesced
+        single-flight probe — a burst of identity failures costs one
+        coroutine, one probe and one publication."""
+        self._mark_stale(name)
+        self._start_refresh(name)
+
+    def _start_refresh(self, name: str) -> asyncio.Task | None:
+        """The single-flight refresh task of one server (review finding,
+        28 December 2026): create it when none is running, otherwise hand
+        back the live one — repeated triggers never stack refresh
+        coroutines for the same worker. Returns None for a server that is
+        not configured or when the registry has stopped (a refresh task
+        started after ``stop()`` would outlive it). The completion callback
+        clears the guard on success, failure, cancellation and generation
+        change, so the next trigger always starts clean."""
+        if self._stop.is_set():
+            return None
+        task = self._refresh_tasks.get(name)
+        if task is not None and not task.done():
+            return task
+        if self._by_name.get(name) is None:
+            return None
+        task = asyncio.ensure_future(self._refresh(name))
+        self._refresh_tasks[name] = task
+        task.add_done_callback(
+            lambda done, n=name: self._refresh_forgotten(n, done))
+        return task
+
+    def _refresh_forgotten(self, name: str, task: asyncio.Task) -> None:
+        """Drop a finished refresh from the single-flight map — only when
+        it is still the registered one (a newer trigger may have replaced
+        the entry while this one ran)."""
+        entry = self._refresh_tasks.get(name)
+        if entry is task:
+            del self._refresh_tasks[name]
+        if task.done() and not task.cancelled():
+            # Retrieve defensively so a cancelled creator can never surface
+            # "exception never retrieved" for a refresh whose failures are
+            # already handled inside _refresh.
+            task.exception()
+
     async def refresh(self, server_name: str) -> None:
         """Public entry point for an immediate one-server re-probe (P0.2/P0.5
         stale recovery): components call this when observed state contradicts
-        the published world, outside any lock hold."""
-        await self._refresh(server_name)
+        the published world, outside any lock hold. Repeated calls share ONE
+        refresh task per server (single-flight): one probe, one publication,
+        every caller awaiting the same outcome; the join is shielded, so one
+        caller's cancellation never stops the refresh others wait on."""
+        task = self._start_refresh(server_name)
+        if task is None:
+            return
+        await asyncio.shield(task)
 
     async def _refresh(self, server_name: str) -> None:
-        """Immediate re-probe of one server (stale-identity recovery)."""
+        """Immediate re-probe of one server (stale-identity recovery).
+
+        Coalesced per server (DESIGN section 3): concurrent triggers — an
+        identity mismatch, a failed worker check, a stale admission — join
+        ONE in-flight probe instead of stacking overlapping probes of the
+        same worker, and :meth:`_start_refresh` guarantees only ONE of
+        these coroutines runs per server at a time. The caller always
+        falls back to the published snapshot; a catalog read never enters
+        here."""
         server = self._by_name.get(server_name)
         if server is None:
             return
         generation = self._generation
         try:
-            info = await self._probe_server(server)
+            info = await self._probe_shared(server, generation)
         except Exception as exc:  # noqa: BLE001
             log.warning("refresh of %s failed: %r", server_name, exc)
             return

@@ -9,6 +9,8 @@
   "api_key": "owner-secret",
   "pageTitle": "Strata Gateway",
   "discovery_interval_seconds": 10,
+  "discovery_healthy_interval_seconds": 30,
+  "discovery_max_interval_seconds": 300,
   "probe_timeout_seconds": 3,
   "servers": [
     {

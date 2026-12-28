@@ -26,7 +26,7 @@ from gateway.mock_server import MockModel, MockState
 from gateway.proxy import Proxy, new_session
 from gateway.registry import Registry
 from gateway.state import RuntimeState
-from tests.conftest import ID_SECRET, pid, start_app, start_mock
+from tests.conftest import ID_SECRET, pid, start_app, start_mock, start_mock_on_port
 
 AUTH = {"Authorization": "Bearer test-owner-key"}
 
@@ -845,6 +845,69 @@ async def test_models_endpoint_lists_public_ids(make_config):
         assert data[0]["limit"]["output"] == 131064
         assert h.mock_origin not in text       # no addresses
         assert "test-owner-key" not in text    # no secrets
+    finally:
+        await h.close()
+
+
+async def test_models_catalog_survives_outage_and_republishes_after_restart(
+        make_config):
+    """GET /v1/models across an A -> B worker restart (private listener):
+    the catalog keeps the last-known model through the outage, one coalesced
+    refresh after the restart publishes the new model and drops the old one
+    from list, detail and admission — and a catalog read never probes the
+    worker itself. Owner-key auth on the private listener is unchanged."""
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="alpha",
+                                           models=[MockModel("model-a")]))
+    probe_calls = {"n": 0}
+    real_probe = h.registry._probe_server
+
+    async def counting(server):
+        probe_calls["n"] += 1
+        return await real_probe(server)
+
+    h.registry._probe_server = counting
+
+    def has(data, model):
+        suffix = pid("alpha", model)[len("m_"):]
+        return any(entry["id"].endswith(suffix) for entry in data)
+
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                assert resp.status == 200
+                data = (await resp.json())["data"]
+            assert has(data, "model-a") and not has(data, "model-b")
+            # The private catalog never serves anonymous clients.
+            async with s.get(h.origin + "/v1/models") as resp:
+                assert resp.status == 401
+
+            # The worker restarts on the SAME origin with model B loaded.
+            port = int(h.mock_origin.rsplit(":", 1)[1])
+            await h.mock_runner.cleanup()
+            h.mock_runner, _origin, _st = await start_mock_on_port(
+                MockState(label="alpha", models=[MockModel("model-b")]), port)
+
+            # Through the outage the catalog keeps the last-known model...
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                data = (await resp.json())["data"]
+            assert has(data, "model-a")
+            assert probe_calls["n"] == 0       # ... and the READ never probes
+
+            # ... and one refresh after the restart publishes model B
+            # everywhere: list, detail and admission agree; A is gone.
+            await h.registry.refresh("alpha")
+            assert probe_calls["n"] == 1       # exactly one probe, no storm
+            async with s.get(h.origin + "/v1/models", headers=AUTH) as resp:
+                data = (await resp.json())["data"]
+            assert has(data, "model-b") and not has(data, "model-a")
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "model-a"),
+                             headers=AUTH) as resp:
+                assert resp.status == 404      # stale detail never survives
+            async with s.get(h.origin + "/v1/models/" + pid("alpha", "model-b"),
+                             headers=AUTH) as resp:
+                assert resp.status == 200
+            assert probe_calls["n"] == 1       # reads never probe
     finally:
         await h.close()
 

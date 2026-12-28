@@ -76,7 +76,39 @@ The owner authorizes the two fixed, validated worker settings adapters described
 
 ## 3. Discovery, admission and forwarding
 
-Poll GET /v1/models and /status concurrently across workers at startup and every 10 seconds by default. Use fixed validated origins including path prefixes, TLS verification, worker-specific credentials and disabled redirects. Reject self-routing and duplicate identities. Never probe with generation.
+At startup, poll GET /v1/models and /status concurrently across workers. After
+startup, use adaptive per-server discovery rather than probing every worker on
+every fixed tick. A healthy, unchanged server uses a longer catalog interval
+than the fixed poll (implemented: `discovery_healthy_interval_seconds`,
+default three times the `discovery_interval_seconds` base — 30 seconds with
+the default 10-second base, inside the 30–60 second target range; the base is
+the configurable minimum, `discovery_max_interval_seconds` the configurable
+maximum); a server with a model-identity mismatch, recovery, or explicit
+stale-catalog signal gets one coalesced immediate refresh. Keep the existing
+validated origins including path prefixes, TLS verification, worker-specific
+credentials and disabled redirects. Reject self-routing and duplicate
+identities. Never probe with generation.
+
+Maintain independent discovery state per server: last successful catalog time,
+last attempt, consecutive failure count, next allowed probe time, catalog-stale
+flag, known model identities and whether a refresh is in flight. Never allow
+two catalog probes for the same server to overlap, and never let a slow or
+failed server delay healthy workers: the loop wakes for the earliest due
+server and probes exactly the due ones, while servers that are not due are
+carried over from the published snapshot untouched.
+
+Use bounded exponential backoff after catalog failures (implemented: the base
+interval doubles per consecutive failure and caps at the maximum — 10, 20, 40,
+80, 160, then 300 seconds with the defaults). Every scheduled delay — healthy
+cadence, backoff and recovery alike — carries ±20% jitter from an injectable
+random source, so independent workers never drift into synchronized discovery
+bursts. An offline or unreachable server keeps its last-known catalog and is
+excluded from normal catalog probing; only its slow, bounded recovery probes
+remain scheduled so recovery is detected. When the recovery probe succeeds,
+immediately publish the new complete catalog and reset the backoff. A
+transient failure never replaces a known catalog with an empty or partial
+one. The outcome of each single-flight probe is recorded exactly once, from
+the probe's completion callback.
 
 | Observation | State and admission |
 |---|---|
@@ -87,7 +119,20 @@ Poll GET /v1/models and /status concurrently across workers at startup and every
 | Timeout or transport failure | Unreachable, withdraw routes |
 | Invalid schema or unsupported readiness | Incompatible, withdraw routes |
 
-Keep last successful time and private diagnostics on failure. A failed status probe cannot manufacture readiness. Publish only complete snapshots. Discard late results from prior revisions, including same-name replacements. Removing the last server clears routes and telemetry immediately. Already admitted work keeps its original connection.
+Keep last successful time and private diagnostics on failure. A failed status
+probe cannot manufacture readiness. Publish only complete snapshots. Discard
+late results from prior revisions, including same-name replacements. A
+successful discovery response that reports a different model replaces the old
+model in the catalog; an outage, timeout or unload retains the last-known model
+until a valid replacement or an explicit removal is proven. Removing the last
+server clears routes and telemetry immediately. Already admitted work keeps its
+original connection.
+
+`GET /v1/models` serves the current coherent snapshot without starting an
+unbounded probe storm. If a catalog read detects a stale server, it may
+schedule the server's already-coalesced background refresh, but it must not
+launch a duplicate probe or block unrelated servers. Identity checks and
+inference failures may schedule the same refresh; requests are never replayed.
 
 **Public identity.** Separate internal worker keys from approved public labels. Use stable server-qualified IDs for safe labels. For sensitive names or paths, persist an approved opaque mapping through local management or derive deterministic opaque IDs using a dedicated persistent local secret independent of the owner key. Document any schema addition first. Never expose raw internal IDs through fallback fields. Enforce uniqueness across canonical IDs and aliases. Preserve IDs through restarts and key rotation. An alias pins one worker and one model.
 
