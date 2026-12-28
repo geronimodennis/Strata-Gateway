@@ -1235,6 +1235,15 @@ production `gateway.json`/`gateway.state.json`/secrets untouched.
 
 ## Release verification
 
+**29 December 2026 — v0.2.12 released and verified.** Commit
+`dfe19c58ca88ddf8aee11a6ad61586613ea0bdd7`, tag
+[`v0.2.12`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.12),
+and [GitHub Actions run 52340377506](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52340377506).
+The Ubuntu, macOS and Windows suites passed; the build, Trusted Publishing and
+PyPI metadata, distribution-hash and clean-install verification all passed.
+The published package is
+[strata-gateway 0.2.12](https://pypi.org/project/strata-gateway/0.2.12/).
+
 **27 December 2026 — v0.2.11 released and verified.** Commit
 `42925bc`, tag [`v0.2.11`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.11),
 and [GitHub Actions run 52052897811](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52052897811).

@@ -23,7 +23,14 @@ Validation:
 - No production `gateway.json`, runtime state, or identifier secret changes
 - No live Strata writes
 
-Release verification will be recorded after GitHub Actions and PyPI complete.
+Release verification:
+
+- Commit: `dfe19c58ca88ddf8aee11a6ad61586613ea0bdd7`
+- Tag: [`v0.2.12`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.12)
+- GitHub Actions: [run 52340377506](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52340377506)
+- PyPI: [strata-gateway 0.2.12](https://pypi.org/project/strata-gateway/0.2.12/)
+- Ubuntu, macOS and Windows tests, build, Trusted Publishing and PyPI
+  metadata/hash/clean-install verification: passed
 
 ## 0.2.11 — 27 December 2026
 
