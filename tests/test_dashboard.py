@@ -304,6 +304,90 @@ def test_missing_and_stale_values_are_marked():
     assert "metrics_missing" in DASHBOARD_HTML
 
 
+def _theme_css_vars(block_start: str) -> dict[str, str]:
+    """``--name: value;`` pairs of the CSS block opening at ``block_start``
+    in DASHBOARD_HTML — the dark ``:root`` palette or the light
+    ``[data-theme="light"]`` palette. Comments are stripped first so a
+    brace inside one cannot truncate the block."""
+    start = DASHBOARD_HTML.index(block_start)
+    open_brace = DASHBOARD_HTML.index("{", start)
+    depth, end = 0, open_brace
+    for i in range(open_brace, len(DASHBOARD_HTML)):
+        if DASHBOARD_HTML[i] == "{":
+            depth += 1
+        elif DASHBOARD_HTML[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    block = re.sub(r"/\*.*?\*/", "", DASHBOARD_HTML[open_brace:end + 1],
+                   flags=re.S)
+    return dict(re.findall(r"(--[\w-]+):\s*([^;]+);", block))
+
+
+def _rgb(value: str) -> tuple[int, int, int]:
+    value = value.strip().lstrip("#")
+    return (int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16))
+
+
+def test_context_gauge_uses_distinct_cache_read_and_answer_colors():
+    """Context gauge segments keep the requested visual mapping in BOTH
+    themes (owner correction, 29 December 2026): Reading is blue (the
+    theme's own ``--blue``), Answer is green (the theme's own ``--mint``),
+    Cached is a clearly distinct purple and Free stays charcoal. The legend
+    swatches and the SVG gauge arcs read the SAME variables — the arcs from
+    stylesheet rules, never from an SVG presentation attribute: ``var()``
+    there is unspecified (W3C SVG issue #1031) and Chromium only partially
+    implements it, so ``stroke="var(--ctx-cache)"`` can render black."""
+    dark = _theme_css_vars(":root {")
+    light = _theme_css_vars('[data-theme="light"] {')
+    assert dark and light
+    for theme_name, theme in (("dark", dark), ("light", light)):
+        # Reading blue, Answer green — the segment colour IS the theme's
+        # semantic blue/green, so it cannot drift from the rest of the UI.
+        assert theme["--ctx-reading"] == theme["--blue"], theme_name
+        assert theme["--ctx-answer"] == theme["--mint"], theme_name
+        # Free remains charcoal; Cached is present and distinct from every
+        # other segment colour in the same theme.
+        assert theme["--charcoal"], theme_name
+        assert theme["--ctx-cache"] != theme["--charcoal"], theme_name
+        assert theme["--ctx-cache"] != theme["--ctx-reading"], theme_name
+        assert theme["--ctx-cache"] != theme["--ctx-answer"], theme_name
+        # Clearly a purple: blue dominant with red above green — the blues
+        # are green-over-red and the greens are green-dominant, so Cached
+        # can never be mistaken for Reading or Answer.
+        cache_r, cache_g, cache_b = _rgb(theme["--ctx-cache"])
+        read_r, read_g, read_b = _rgb(theme["--ctx-reading"])
+        answer_r, answer_g, answer_b = _rgb(theme["--ctx-answer"])
+        assert cache_b > cache_r > cache_g, (theme_name, theme["--ctx-cache"])
+        assert read_b > read_g > read_r, (theme_name, theme["--ctx-reading"])
+        assert answer_g > answer_b > answer_r, (theme_name,
+                                                theme["--ctx-answer"])
+
+    # The legend swatch rules and the gauge arc rules reference the SAME
+    # variable per segment, so swatch and arc can never disagree.
+    for seg, var in (("cached", "--ctx-cache"), ("read", "--ctx-reading"),
+                     ("answer", "--ctx-answer"), ("free", "--charcoal")):
+        swatch_cls = {"cached": "cache", "read": "reading",
+                      "answer": "answer", "free": "charcoal"}[seg]
+        assert (f".sw--{swatch_cls} {{ background: var({var}); }}"
+                in DASHBOARD_HTML), seg
+        assert (f'.ctx-gauge circle[data-seg="{seg}"] '
+                f"{{ stroke: var({var}); }}") in DASHBOARD_HTML, seg
+
+    # Regression: no var() ever rides in an SVG presentation attribute —
+    # that is the Chrome-renders-black defect this test guards against.
+    assert 'stroke="var(' not in DASHBOARD_HTML
+    # The arcs carry a literal dark-palette hex as the no-CSS fallback,
+    # matching the :root values above.
+    for seg, hexval in (("cached", "#a78bfa"), ("read", "#3aa9ff"),
+                        ("answer", "#34d399"), ("free", "#3a4048")):
+        assert f'["{seg}", "{hexval}"]' in DASHBOARD_HTML, seg
+    # The legend rows built in JS use the matching swatch classes.
+    for cls in ("sw--cache", "sw--reading", "sw--answer", "sw--charcoal"):
+        assert f'"{cls}"' in DASHBOARD_HTML, cls
+
+
 def test_pages_reconnect_by_polling():
     """Failed polls are caught and retried by the next tick; a revoked
     session returns to the unlock page (P1.5 reconnect). M09: one shared
@@ -779,6 +863,32 @@ def test_dashboard_vram_and_ram_convert_bytes_to_gb(tmp_path):
     assert "23085449216" not in d                # raw bytes never displayed
     assert "15032385536" not in d
     assert "spark--mint" in d                    # tone set via class attribute
+    assert out["console_errors"] == []           # nothing threw anywhere
+
+
+@requires_node
+def test_context_gauge_renders_four_segments_with_matching_legend(tmp_path):
+    """The rendered detail pane actually builds the corrected gauge: one
+    circle per segment keyed by ``data-seg``, each with a literal hex stroke
+    (never a ``var()`` presentation attribute, which Chromium may render
+    black — W3C SVG issue #1031), and a legend row per segment whose swatch
+    class matches the segment. The stylesheet rules — not the attribute —
+    carry the themed colour."""
+    from gateway.app import _dashboard_html
+    out = _run_harness("admin-vram", _extract_script(_dashboard_html(True)),
+                       tmp_path)
+    d = out["detail"]
+    assert 'data-ref="ctx-card"' in d            # the gauge card rendered
+    for seg, hexval in (("cached", "#a78bfa"), ("read", "#3aa9ff"),
+                        ("answer", "#34d399"), ("free", "#3a4048")):
+        assert f'<circle data-seg="{seg}"' in d, seg
+        assert f'stroke="{hexval}"' in d, seg
+    assert 'stroke="var(' not in d               # no var() in an attribute
+    # Legend rows: one swatch class per segment, in gauge order.
+    for cls in ("sw--cache", "sw--reading", "sw--answer", "sw--charcoal"):
+        assert cls in d, cls
+    for label in ("Cached", "Reading", "Answer", "Free"):
+        assert label in d, label
     assert out["console_errors"] == []           # nothing threw anywhere
 
 

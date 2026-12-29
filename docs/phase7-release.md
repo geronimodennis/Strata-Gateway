@@ -1,5 +1,21 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.13 — release preparation
+
+Prepared but **not released or published**. This candidate updates the context
+gauge presentation so the semantic colors are easier to distinguish:
+
+- Reading is blue.
+- Answer is green.
+- Cached is purple.
+- Free remains charcoal.
+- Dark and light themes use matching legend and SVG gauge colors, with a
+  browser-safe stylesheet fallback for SVG custom properties.
+
+Validation and publication evidence will be recorded after owner acceptance,
+tagging and the GitHub/PyPI release workflow. No tag, GitHub Release, or PyPI
+publication has been created for v0.2.13.
+
 ## 0.2.12 — 29 December 2026
 
 This release makes model discovery adaptive and resilient across the worker

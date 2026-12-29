@@ -37,8 +37,8 @@ calculation reference:
   units, session averages, min/max for the displayed window and explicit
   unavailable states; zero is a valid reading; missing samples make gaps in
   the traces.
-- L06/M04–M05: an open-bottom segmented context gauge (cached mint, reading
-  dark green, answer blue, free charcoal) with a centered percent and
+- L06/M04–M05: an open-bottom segmented context gauge (cached purple, reading
+  blue, answer green, free charcoal) with a centered percent and
   used/capacity, experts/RAM/temperature bars beneath it, and the recent
   requests table (newest first, sticky header, default 12 rows, expansion to
   the retained window, scroll and focus preserved through refresh).
@@ -315,6 +315,7 @@ DASHBOARD_HTML = """<!doctype html>
     --bg: #14161a; --surface: #1a1e24; --surface-2: #22262d; --line: #2a2e36;
     --line-soft: #22262d; --ink: #e8eaee; --muted: #8a919e;
     --mint: #34d399; --mint-dark: #1f7a5a; --blue: #3aa9ff; --amber: #f5b53d;
+    --ctx-cache: #a78bfa; --ctx-reading: #3aa9ff; --ctx-answer: #34d399;
     --red: #ff5a6e; --charcoal: #3a4048;
     /* Skeleton shimmer highlight (owner directive, 26 December 2026); the
        light palette overrides it below so the sweep stays visible on both. */
@@ -335,6 +336,7 @@ DASHBOARD_HTML = """<!doctype html>
     --bg: #eef0f4; --surface: #ffffff; --surface-2: #e4e7ee; --line: #c3c9d4;
     --line-soft: #d6dae2; --ink: #171a20; --muted: #4c5566;
     --mint: #0c7a55; --mint-dark: #0c7a55; --blue: #155fc0; --amber: #8a5d00;
+    --ctx-cache: #6d28d9; --ctx-reading: #155fc0; --ctx-answer: #0c7a55;
     --red: #c2263a; --charcoal: #5c6470;
     --sk-glint: rgba(23, 26, 32, 0.07);
   }
@@ -690,10 +692,22 @@ DASHBOARD_HTML = """<!doctype html>
                 margin-top: 0.5rem; font-size: 0.75rem; color: var(--muted); }
   .ctx-legend .sw { display: inline-block; width: 10px; height: 10px;
                     border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
-  .sw--mint { background: var(--mint); }
-  .sw--darkgreen { background: var(--mint-dark); }
-  .sw--blue { background: var(--blue); }
+  .sw--cache { background: var(--ctx-cache); }
+  .sw--reading { background: var(--ctx-reading); }
+  .sw--answer { background: var(--ctx-answer); }
   .sw--charcoal { background: var(--charcoal); }
+  /* The gauge arcs read the SAME variables as the legend swatches, from a
+     stylesheet rule: custom-property substitution inside an SVG stroke
+     presentation attribute is still unspecified — W3C SVG issue #1031,
+     open since November 2025 — and Chromium implements it only partially,
+     so such an attribute can silently render black. Each circle keeps a
+     literal dark-theme hex in its stroke attribute purely as the no-CSS
+     fallback; these rules override it and re-theme per theme exactly like
+     the swatches above. */
+  .ctx-gauge circle[data-seg="cached"] { stroke: var(--ctx-cache); }
+  .ctx-gauge circle[data-seg="read"] { stroke: var(--ctx-reading); }
+  .ctx-gauge circle[data-seg="answer"] { stroke: var(--ctx-answer); }
+  .ctx-gauge circle[data-seg="free"] { stroke: var(--charcoal); }
   .ctx-legend .is-now { color: var(--ink); font-weight: 700; }
   .ctx-overflow { color: var(--red); font-size: 0.78rem; margin-top: 0.4rem; }
   .ctx-bars { margin-top: 0.7rem; text-align: left; }
@@ -2701,8 +2715,8 @@ DASHBOARD_HTML = """<!doctype html>
     updateHardwareCards(pane, refs, met);
   }
   // ---- context gauge (L06 / M04) --------------------------------------
-  // Open-bottom segmented gauge: cached mint, newly read dark green, answer
-  // blue, free charcoal. Center shows the percent and used/capacity; the
+  // Open-bottom segmented gauge: cached purple, newly read blue, answer
+  // green, free charcoal. Center shows the percent and used/capacity; the
   // active phase's segment is highlighted. Experts, RAM and temperature bars
   // sit beneath it.
   function contextParts(met) {
@@ -2751,16 +2765,21 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   function ctxShell() {
-    var segs = [["cached", "#34d399"], ["read", "#1f7a5a"],
-                ["answer", "#3aa9ff"], ["free", "#3a4048"]];
+    // Literal dark-theme hex (the :root values above) as the no-CSS
+    // fallback only: var() does not reliably resolve in SVG presentation
+    // attributes (W3C SVG issue #1031), so the stylesheet rules
+    // `.ctx-gauge circle[data-seg=...]` — not this attribute — carry the
+    // themed colour for both themes, exactly as the legend swatches do.
+    var segs = [["cached", "#a78bfa"], ["read", "#3aa9ff"],
+                ["answer", "#34d399"], ["free", "#3a4048"]];
     var circles = segs.map(function (s) {
       return '<circle data-seg="' + s[0] + '" cx="50" cy="50" r="40"'
         + ' fill="none" stroke="' + s[1] + '" stroke-width="8"'
         + ' stroke-dasharray="0 251.33" stroke-dashoffset="0"'
         + ' transform="rotate(135 50 50)"/>';
     }).join("");
-    var legend = [["cached", "Cached", "sw--mint"], ["read", "Reading",
-      "sw--darkgreen"], ["answer", "Answer", "sw--blue"],
+    var legend = [["cached", "Cached", "sw--cache"], ["read", "Reading",
+      "sw--reading"], ["answer", "Answer", "sw--answer"],
       ["free", "Free", "sw--charcoal"]].map(function (row) {
       return '<span data-seg="' + row[0] + '"><span class="sw ' + row[2]
         + '"></span>' + row[1] + "</span>";
@@ -2826,7 +2845,7 @@ DASHBOARD_HTML = """<!doctype html>
     setText(refs.sub, parts.capacity === null
       ? "capacity unknown"
       : kfmt(parts.occupied) + " / " + kfmt(parts.capacity));
-    // Cached mint, newly read dark green, answer blue, free charcoal; the
+    // Cached purple, newly read blue, answer green, free charcoal; the
     // active phase's segment is highlighted.
     var r = 40, C = 2 * Math.PI * r, arc = 0.75 * C;
     var total = parts.occupied + (parts.free || 0);
