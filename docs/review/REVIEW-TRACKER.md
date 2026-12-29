@@ -1235,14 +1235,14 @@ production `gateway.json`/`gateway.state.json`/secrets untouched.
 
 ## Release verification
 
-**29 December 2026 — v0.2.13 release preparation.** The next release candidate
-is prepared but intentionally **not released or published**. The dashboard
-context gauge now maps Reading to blue, Answer to green, Cached to purple and
-Free to charcoal in both themes, with matching SVG arc and legend rules.
-Dashboard tests pass **80**, and the full strict suite passes **581**. No tag,
-GitHub Release, PyPI publication, production configuration, runtime state,
-identifier secrets or live Strata writes were changed. Owner acceptance is
-required before tagging and publishing.
+**29 December 2026 — v0.2.13 released and verified.** Commit
+`5849a1695f50f04d2f5c8f92c8586c9d58f738dd`, tag
+[`v0.2.13`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.13),
+and [GitHub Actions run 52462584214](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52462584214).
+The Ubuntu, macOS and Windows suites passed; the build, Trusted Publishing and
+PyPI metadata, distribution-hash and clean-install verification all passed.
+The published package is
+[strata-gateway 0.2.13](https://pypi.org/project/strata-gateway/0.2.13/).
 
 **29 December 2026 — v0.2.12 released and verified.** Commit
 `dfe19c58ca88ddf8aee11a6ad61586613ea0bdd7`, tag

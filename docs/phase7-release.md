@@ -12,9 +12,24 @@ gauge presentation so the semantic colors are easier to distinguish:
 - Dark and light themes use matching legend and SVG gauge colors, with a
   browser-safe stylesheet fallback for SVG custom properties.
 
-Validation and publication evidence will be recorded after owner acceptance,
-tagging and the GitHub/PyPI release workflow. No tag, GitHub Release, or PyPI
-publication has been created for v0.2.13.
+Validation:
+
+- Full strict suite: **581 passed, 0 failed**
+- `-W error::DeprecationWarning`
+- Dashboard suite: **80 passed**
+- Wheel and source distribution passed strict Twine and release metadata checks
+- `git diff --check`
+- No production `gateway.json`, runtime state, or identifier secret changes
+- No live Strata writes
+
+Release verification:
+
+- Commit: `5849a1695f50f04d2f5c8f92c8586c9d58f738dd`
+- Tag: [`v0.2.13`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.13)
+- GitHub Actions: [run 52462584214](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52462584214)
+- PyPI: [strata-gateway 0.2.13](https://pypi.org/project/strata-gateway/0.2.13/)
+- Ubuntu, macOS and Windows tests, build, Trusted Publishing and PyPI
+  metadata/hash/clean-install verification: passed
 
 ## 0.2.12 — 29 December 2026
 
