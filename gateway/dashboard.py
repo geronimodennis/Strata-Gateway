@@ -636,7 +636,10 @@ DASHBOARD_HTML = """<!doctype html>
              grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
              gap: 0.8rem; margin-bottom: 0.9rem; }
   .metric-card { display: flex; flex-direction: column; gap: 0.35rem;
-                 min-width: 0; }
+                  min-width: 0; }
+  /* Decode and Prefill each need a normal metric-card track; the combined
+     Speed portlet therefore occupies two tracks on the desktop grid. */
+  .metric-card[data-metric="speed"] { grid-column: span 2; }
   .metric-label { display: flex; align-items: center; gap: 8px;
                   color: var(--muted); font-size: 0.8rem; font-weight: 500;
                   min-width: 0; }
@@ -727,10 +730,15 @@ DASHBOARD_HTML = """<!doctype html>
   .bar-fill[data-tone="warn"] { background: var(--amber); }
 
   .req-card { min-width: 0; }
+  .req-head { display: flex; align-items: center; justify-content: space-between;
+              gap: 0.8rem; flex-wrap: wrap; }
   .req-scroll { max-height: 23rem; overflow-y: auto; overflow-x: auto;
-                border: 1px solid var(--line-soft); border-radius: 6px; }
+                 border: 1px solid var(--line-soft); border-radius: 6px; }
+  .req-table { min-width: 980px; }
   .req-table thead th { position: sticky; top: 0; background: var(--surface);
-                        z-index: 1; }
+                         z-index: 1; }
+  .req-table th, .req-table td { white-space: nowrap; }
+  .req-table .caller { color: var(--muted); }
   .req-foot { display: flex; justify-content: space-between; align-items: center;
               gap: 0.6rem; margin-top: 0.5rem; }
   .empty { padding: 0.8rem 0.2rem; }
@@ -762,6 +770,19 @@ DASHBOARD_HTML = """<!doctype html>
   .summary-card dd { margin: 0; font-variant-numeric: tabular-nums; }
   details.diag { margin-bottom: 0.5rem; }
   details.diag .inner { padding: 0.5rem 0.2rem; }
+  .diag-actions { display: flex; flex-wrap: wrap; gap: 0.7rem;
+                  margin-top: 0.8rem; }
+  .diag-button { display: inline-flex; align-items: center; gap: 0.45rem;
+                 padding: 0.35rem 0.6rem; border: 1px solid var(--line);
+                 border-radius: 6px; background: var(--surface-2);
+                 color: var(--blue); font: inherit; font-size: 0.8rem;
+                 cursor: pointer; }
+  .diag-button:hover { border-color: var(--blue); }
+  .diag-button:focus-visible { outline: 2px solid var(--blue);
+                               outline-offset: 2px; }
+  dialog.diag-modal[open] { width: min(92vw, 760px); max-width: min(92vw, 760px); }
+  .diag-modal .modal-body { padding: 0.8rem 1rem; }
+  .diag-modal .table-wrap { overflow: auto; }
 
   /* M07 settings */
   .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; }
@@ -842,6 +863,7 @@ DASHBOARD_HTML = """<!doctype html>
     .ctx-row { grid-template-columns: minmax(0, 1fr); }
     .summary-row { grid-template-columns: minmax(0, 1fr); }
     .settings-grid { grid-template-columns: minmax(0, 1fr); }
+    .metric-card[data-metric="speed"] { grid-column: span 1; }
   }
   @media (max-width: 560px) {
     .detail-head { flex-direction: column; align-items: stretch; }
@@ -1103,6 +1125,11 @@ DASHBOARD_HTML = """<!doctype html>
       + 'M19 10h3M19 14h3"/>',
     disk: '<rect x="3" y="5" width="18" height="14" rx="2"/>'
       + '<circle cx="12" cy="12" r="4"/><path d="M12 12h.01"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    diagnostics: '<path d="M4 5h16v12H7l-3 3V5z"/>'
+      + '<path d="M8 9h8M8 13h5"/>',
+    history: '<path d="M4 7v5h5"/><path d="M4.5 12a7.5 7.5 0 1 0 2-5"/>'
+      + '<path d="M12 8v4l2.5 1.5"/>',
     memory: '<rect x="4" y="8" width="16" height="8" rx="1"/>'
       + '<path d="M8 16v3M12 16v3M16 16v3"/>'
   };
@@ -1849,6 +1876,17 @@ DASHBOARD_HTML = """<!doctype html>
     setText(cache.sample, sampled);
   }
 
+  // Detaching a detail skeleton that still carries an open modal strands a
+  // dead dialog: the disconnected <dialog> keeps its open attribute but is
+  // dropped from the top layer, so a later remount would show nothing while
+  // the persisted state claims it is open. Close it on the way out — the
+  // dialog's close handler clears the persisted flag (P1.5 nav state).
+  function detachDetail(cached) {
+    var sum = cached.monitor && cached.monitor.sum;
+    if (sum && sum.closeDialogs) { sum.closeDialogs(); }
+    if (cached.root.parentNode) { cached.root.parentNode.removeChild(cached.root); }
+  }
+
   function renderDetail() {
     var box = $("detail");
     // Skeleton initiative: the detail zone keeps its placeholder until the
@@ -1858,10 +1896,7 @@ DASHBOARD_HTML = """<!doctype html>
     // beside the placeholder.
     if (!loadedOnce) {
       for (var key in detailCache) {
-        var cached = detailCache[key];
-        if (cached.root.parentNode) {
-          cached.root.parentNode.removeChild(cached.root);
-        }
+        detachDetail(detailCache[key]);
       }
       return;
     }
@@ -1869,10 +1904,7 @@ DASHBOARD_HTML = """<!doctype html>
       // Detach every cached skeleton but keep the cache: DOM identity,
       // active tab and unsaved drafts survive re-selection.
       for (var key in detailCache) {
-        var cached = detailCache[key];
-        if (cached.root.parentNode) {
-          cached.root.parentNode.removeChild(cached.root);
-        }
+        detachDetail(detailCache[key]);
       }
       return;
     }
@@ -1894,9 +1926,7 @@ DASHBOARD_HTML = """<!doctype html>
       var cached = detailCache[key];
       var mine = cached === cache;
       setHidden(cached.root, !mine);
-      if (!mine && cached.root.parentNode) {
-        cached.root.parentNode.removeChild(cached.root);
-      }
+      if (!mine) { detachDetail(cached); }
     }
     // P1.7 follow-up: the public page has no About/Settings tabs — clamp a
     // persisted private tab so the anonymous view never shows an empty pane.
@@ -1910,6 +1940,16 @@ DASHBOARD_HTML = """<!doctype html>
       setHidden(cache.panes[tab], tab !== activeTab);
       setCls(cache.tabButtons[tab],
         "tab" + (tab === activeTab ? " active" : ""));
+    }
+    // P1.5 nav persistence: re-open the persisted detail dialogs now that
+    // the skeleton is mounted (appendChild above) and the tab pass has
+    // settled pane visibility. Never earlier — showModal() on a detached
+    // dialog throws InvalidStateError — and never into a hidden pane (an
+    // invisible modal would leave the page inert; whatwg/html#12287).
+    // Idempotent: open, closed and hidden all no-op, so running on every
+    // tick is safe.
+    if (cache.monitor && cache.monitor.sum.restoreDialogs) {
+      cache.monitor.sum.restoreDialogs();
     }
     if (cache.retain && cache.retain.checked !== !!requestsAll) {
       cache.retain.checked = !!requestsAll;
@@ -2942,11 +2982,17 @@ DASHBOARD_HTML = """<!doctype html>
   // state and keyboard focus survive the 1 s refresh untouched.
   function reqShell() {
     return '<div class="card req-card" data-ref="req-card">'
-      + '<div class="card-title">Recent requests</div>'
+      + '<div class="req-head"><div class="card-title">' + icon("clock")
+      + 'Recent requests</div><div class="diag-actions">'
+      + '<button type="button" class="diag-button" data-dialog-open="diag">'
+      + icon("diagnostics") + "Request diagnostics</button>"
+      + '<button type="button" class="diag-button" data-dialog-open="hist">'
+      + icon("history") + "Sample History</button></div></div>"
       + '<div class="req-scroll" data-ref="req-scroll"><table'
-      + ' class="req-table"><thead><tr><th>Time</th><th>Status</th>'
-      + "<th>Prompt</th><th>Reused</th><th>Output</th><th>Prefill tok/s</th>"
-      + "<th>Decode tok/s</th><th>Duration</th></tr></thead>"
+      + ' class="req-table"><thead><tr><th>Time</th><th>Caller</th><th>Status</th>'
+      + "<th>Prompt</th><th>Reused</th><th>Output</th>"
+      + "<th>Prefill t/s</th><th>Decode t/s</th><th>VRAM hit rate</th>"
+      + "<th>Duration</th></tr></thead>"
       + '<tbody data-ref="req-body"></tbody></table></div>'
       + '<div class="req-foot"><span class="muted" data-ref="req-count">'
       + '</span><button type="button" data-action="expand-req" hidden>'
@@ -2969,9 +3015,9 @@ DASHBOARD_HTML = """<!doctype html>
   function buildReqRow() {
     var tr = document.createElement("tr");
     var cells = [];
-    for (var i = 0; i < 8; i++) {
+    for (var i = 0; i < 10; i++) {
       var td = document.createElement("td");
-      if (i >= 2) { td.className = "num"; }
+      if (i >= 3) { td.className = "num"; }
       tr.appendChild(td);
       cells.push(td);
     }
@@ -2980,7 +3026,7 @@ DASHBOARD_HTML = """<!doctype html>
     // a stale badge colour cannot survive: each update writes the full class.
     var badge = document.createElement("span");
     badge.className = "req-status";
-    cells[1].appendChild(badge);
+    cells[2].appendChild(badge);
     return { root: tr, cells: cells, badge: badge };
   }
 
@@ -3013,6 +3059,11 @@ DASHBOARD_HTML = """<!doctype html>
     var pre = prefillRate(r);
     var dur = durationS(r);
     setText(row.cells[0], clock(r.time));
+    // Caller identity is intentionally not relayed by the gateway metrics
+    // allowlist: upstream addresses, request ids and client identifiers stay
+    // private. Keep the native column so the layout remains comparable.
+    setCls(row.cells[1], "caller");
+    setText(row.cells[1], DASH);
     var mapped = r.finish === null || r.finish === undefined
       ? null : FINISH_BADGE[r.finish];
     var cls, text;
@@ -3026,14 +3077,21 @@ DASHBOARD_HTML = """<!doctype html>
     }
     setCls(row.badge, "req-status" + (cls ? " req-status--" + cls : ""));
     setText(row.badge, text);
-    setText(row.cells[2], numText(r.prompt_tokens, 0));
-    setText(row.cells[3], numText(r.reused, 0));
-    setText(row.cells[4], numText(r.output_tokens, 0));
+    setText(row.cells[3], numText(r.prompt_tokens, 0));
+    setText(row.cells[4], numText(r.reused, 0));
+    setText(row.cells[5], numText(r.output_tokens, 0));
     // Native precision (app.js:781): prefill is an integer, decode one
     // decimal; thousands grouping comes from fnum.
-    setText(row.cells[5], pre === null ? DASH : fnum(pre, 0));
-    setText(row.cells[6], numText(r.decode_tok_s, 1));
-    setText(row.cells[7], dur === null ? DASH : fnum(dur, 1) + " s");
+    setText(row.cells[6], pre === null ? DASH : fnum(pre, 0));
+    setText(row.cells[7], numText(r.decode_tok_s, 1));
+    var hit = r.hit_rate;
+    if (hit !== null && hit !== undefined && isFinite(hit)) {
+      hit = hit <= 1 ? hit * 100 : hit;
+      setText(row.cells[8], fnum(hit, 1) + "%");
+    } else {
+      setText(row.cells[8], DASH);
+    }
+    setText(row.cells[9], dur === null ? DASH : fnum(dur, 1) + " s");
   }
 
   function updateReqCard(refs, met) {
@@ -3061,7 +3119,7 @@ DASHBOARD_HTML = """<!doctype html>
     if (!shown.length && !refs.empty) {
       var tr = document.createElement("tr");
       var td = document.createElement("td");
-      td.setAttribute("colspan", "8");
+      td.setAttribute("colspan", "10");
       td.textContent = "No requests recorded yet.";
       tr.appendChild(td);
       refs.empty = tr;
@@ -3088,8 +3146,8 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   // Summary cards: fixed key/value rows built once, patched in place every
-  // poll. The two <details> blocks keep their open/closed state because the
-  // <details> element itself is never replaced.
+  // poll. Diagnostics and history live in modal dialogs so the dense monitor
+  // view stays compact while their contents remain live.
   function kvShell(rows) {
     return rows.map(function (label) {
       return "<dt>" + esc(label) + "</dt><dd></dd>";
@@ -3106,17 +3164,29 @@ DASHBOARD_HTML = """<!doctype html>
       + '<div class="card summary-card"><div class="card-title">'
       + 'Session totals</div><dl data-ref="totals-kv">'
       + kvShell(["Since", "Requests", "Prompt tokens", "Reused tokens",
-                 "Output tokens", "Prefill / decode time"])
+                  "Output tokens", "Prefill / decode time"])
       + "</dl></div></div>"
-      + '<details class="diag"><summary>Request diagnostics</summary>'
-      + '<div class="inner" data-ref="diag-none" hidden>Last request: '
-      + 'none</div><dl data-ref="diag-kv">'
+      + '<dialog class="rates-modal diag-modal" data-ref="diag-dialog"'
+      + ' aria-labelledby="diag-dialog-title"><div class="modal-card">'
+      + '<div class="modal-head"><span class="modal-title" id="diag-dialog-title">'
+      + icon("diagnostics") + "Request diagnostics</span>"
+      + '<button type="button" class="modal-close" data-dialog-close'
+      + ' aria-label="Close request diagnostics">&#215;</button></div>'
+      + '<div class="modal-body"><div class="inner" data-ref="diag-none" hidden>'
+      + 'Last request: none</div><dl data-ref="diag-kv">'
       + kvShell(["Request", "Finish", "First token",
-                 "Drafts offered / accepted"]) + "</dl></details>"
-      + '<details class="diag"><summary>Sample History</summary>'
-      + '<div class="inner table-wrap"><table><thead><tr><th>Time</th>'
-      + "<th>State</th><th>Prompt</th><th>Generated</th></tr></thead>"
-      + '<tbody data-ref="hist-body"></tbody></table></div></details>';
+                  "Drafts offered / accepted"]) + "</dl></div>"
+      + "</div></dialog>"
+      + '<dialog class="rates-modal diag-modal" data-ref="hist-dialog"'
+      + ' aria-labelledby="hist-dialog-title"><div class="modal-card">'
+      + '<div class="modal-head"><span class="modal-title" id="hist-dialog-title">'
+      + icon("history") + "Sample History</span>"
+      + '<button type="button" class="modal-close" data-dialog-close'
+      + ' aria-label="Close sample history">&#215;</button></div>'
+      + '<div class="modal-body"><div class="table-wrap"><table><thead><tr>'
+      + '<th>Time</th><th>State</th><th>Prompt</th><th>Generated</th></tr></thead>'
+      + '<tbody data-ref="hist-body"></tbody></table></div></div>'
+      + "</div></dialog>";
   }
 
   function kvRefs(card, key) {
@@ -3131,20 +3201,31 @@ DASHBOARD_HTML = """<!doctype html>
   function buildSumRefs(pane) {
     var cacheCard = pane.querySelector(".summary-card");
     var totalsCard = pane.querySelectorAll(".summary-card")[1];
-    var diag = pane.querySelectorAll("details.diag")[0];
-    var hist = pane.querySelectorAll("details.diag")[1];
-    // P1.5 nav persistence: every skeleton (re)built for any worker restores
-    // the saved disclosure states; toggles persist. The elements are never
-    // replaced afterwards, so silent updates keep them intact.
-    diag.open = !!navState.diag;
-    hist.open = !!navState.hist;
-    diag.addEventListener("toggle", function () {
-      navState.diag = !!diag.open;
-      navSave(navState);
+    var diag = pane.querySelector('[data-ref="diag-dialog"]');
+    var hist = pane.querySelector('[data-ref="hist-dialog"]');
+    var dialogFor = { diag: diag, hist: hist };
+    pane.querySelectorAll("[data-dialog-open]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var key = button.getAttribute("data-dialog-open");
+        var dialog = dialogFor[key];
+        if (dialog && dialog.showModal) {
+          navState[key] = true;
+          navSave(navState);
+          dialog.showModal();
+        }
+      });
     });
-    hist.addEventListener("toggle", function () {
-      navState.hist = !!hist.open;
-      navSave(navState);
+    [diag, hist].forEach(function (dialog) {
+      dialog.querySelector("[data-dialog-close]").addEventListener("click",
+        function () { dialog.close(); });
+      dialog.addEventListener("close", function () {
+        var key = dialog === diag ? "diag" : "hist";
+        navState[key] = false;
+        navSave(navState);
+      });
+      dialog.addEventListener("click", function (ev) {
+        if (ev.target === dialog) { dialog.close(); }
+      });
     });
     return {
       cacheCard: cacheCard,
@@ -3158,6 +3239,32 @@ DASHBOARD_HTML = """<!doctype html>
       diagVals: kvRefs(diag, "diag-kv"),
       histBody: hist.querySelector('[data-ref="hist-body"]'),
       histRows: Object.create(null),
+      // P1.5 nav persistence: re-open a persisted detail dialog, but only
+      // from renderDetail AFTER it has mounted this skeleton and settled
+      // the tab visibility. showModal() on a disconnected dialog throws
+      // InvalidStateError (WHATWG HTML), and a dialog inside a hidden
+      // container is never rendered while the rest of the page goes inert
+      // (whatwg/html#12287) — so the restore waits for a visible pane and
+      // runs every tick idempotently: open, explicitly closed and hidden
+      // pane all no-op.
+      restoreDialogs: function () {
+        [[diag, "diag"], [hist, "hist"]].forEach(function (pair) {
+          var dialog = pair[0];
+          if (!dialog || !dialog.showModal) { return; }
+          if (!navState[pair[1]] || dialog.open || pane.hidden) { return; }
+          dialog.showModal();
+        });
+      },
+      // Detaching a skeleton that still carries an open modal would strand
+      // a dead dialog: the disconnected <dialog> keeps its open attribute
+      // but leaves the top layer, so a later remount would claim to be open
+      // while showing nothing. Close it on the way out — the close handler
+      // clears the persisted flag.
+      closeDialogs: function () {
+        [diag, hist].forEach(function (dialog) {
+          if (dialog && dialog.close) { dialog.close(); }
+        });
+      },
     };
   }
 

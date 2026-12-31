@@ -972,6 +972,24 @@ def test_speed_portlet_separates_decode_and_prefill_within_one_card():
     assert 'sparkSvgHtml(key, "spark--mint")' in html
 
 
+def test_recent_requests_layout_and_diagnostic_dialog_controls():
+    """The request card keeps the wide native column layout and puts both
+    live diagnostic views in icon-labelled modal controls in its header."""
+    from gateway.dashboard import DASHBOARD_HTML
+
+    html = DASHBOARD_HTML
+    for heading in ("Time", "Caller", "Status", "Prompt", "Reused", "Output",
+                    "Prefill t/s", "Decode t/s", "VRAM hit rate", "Duration"):
+        assert "<th>" + heading + "</th>" in html
+    assert '<div class="req-head">' in html
+    assert 'data-dialog-open="diag"' in html
+    assert 'data-dialog-open="hist"' in html
+    assert 'data-ref="diag-dialog"' in html
+    assert 'data-ref="hist-dialog"' in html
+    # Caller identity is deliberately not read from the metrics object.
+    assert 'setText(row.cells[1], DASH)' in html
+
+
 @requires_node
 def test_dashboard_request_status_badges_match_native(tmp_path):
     """P1.5 status parity (owner directive): Recent requests shows native
@@ -1125,8 +1143,9 @@ def _seed(server=ALPHA_LABEL, rev=ALPHA_REV, tab="monitor",
 def test_nav_state_restores_selection_tab_and_disclosures(tmp_path):
     """A refresh restores the persisted navigation state BEFORE the first
     render: the saved server's detail is already mounted (no Overview flash),
-    the saved tab is active and the disclosures are open. The restoring tick
-    also fetches fresh telemetry (P1.5 acceptance 1-5)."""
+    the saved tab is active, the top-level fleet-rates modal re-opens and the
+    detail dialogs re-open as soon as their pane is visible. The restoring
+    tick also fetches fresh telemetry (P1.5 acceptance 1-5)."""
     from gateway.app import _dashboard_html
     out = _run_harness(
         "admin-nav-restore", _extract_script(_dashboard_html(True)), tmp_path,
@@ -1137,8 +1156,13 @@ def test_nav_state_restores_selection_tab_and_disclosures(tmp_path):
     assert "Server: alpha" in nav["who"]
     assert nav["panes_hidden"] == {"monitor": True, "about": False,
                                    "settings": True}   # saved tab active
-    assert nav["diag_open"] and nav["hist_open"]    # disclosures restored
-    assert nav["rates_open"]
+    # The persisted detail dialogs must NOT open into a hidden pane: a modal
+    # inside a hidden container is never rendered while the rest of the page
+    # goes inert (whatwg/html#12287), and buildSumRefs runs before the
+    # skeleton is mounted, where showModal() throws InvalidStateError (WHATWG
+    # HTML). The restore is therefore deferred until the pane is visible.
+    assert not nav["diag_open"] and not nav["hist_open"]
+    assert nav["rates_open"]                        # top-level modal restores
     assert nav["console_errors"] == []
     stored = json.loads(nav["session_storage"][NAV_KEY])
     assert stored["server"] == ALPHA_LABEL          # selection survived
@@ -1146,6 +1170,32 @@ def test_nav_state_restores_selection_tab_and_disclosures(tmp_path):
     # fresh telemetry after restoration).
     assert "/admin/servers" in out["fetch_calls"]
     assert "/admin/metrics" in out["fetch_calls"]
+    # Switching to the worker's Monitor pane completes the deferred restore:
+    # both persisted dialogs open once their pane is visible, mounted and
+    # connected (the strict showModal stub throws InvalidStateError when the
+    # dialog tree is detached).
+    after = nav["after_monitor_tab"]
+    assert not after["panes_hidden"]["monitor"]
+    assert after["diag_open"] and after["hist_open"]
+    assert after["console_errors"] == []
+
+
+@requires_node
+def test_nav_state_restores_detail_dialogs_when_monitor_visible(tmp_path):
+    """Refreshing on the worker's Monitor pane with both detail dialogs
+    persisted re-opens them on the first render: the restore runs after
+    renderDetail mounts the skeleton (showModal on a disconnected dialog
+    throws InvalidStateError, WHATWG HTML) and only while the pane is
+    visible (whatwg/html#12287)."""
+    from gateway.app import _dashboard_html
+    out = _run_harness(
+        "admin-nav-restore", _extract_script(_dashboard_html(True)), tmp_path,
+        env=_harness_env(seed=_seed(tab="monitor", diag=True, hist=True)))
+    nav = out["nav"]
+    assert nav["restored"]
+    assert not nav["panes_hidden"]["monitor"]       # Monitor pane visible
+    assert nav["diag_open"] and nav["hist_open"]    # restored on first render
+    assert nav["console_errors"] == []
 
 
 @requires_node

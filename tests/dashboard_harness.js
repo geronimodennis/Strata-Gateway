@@ -372,8 +372,19 @@ class Element {
   }
   // Native <dialog> subset (P1.5 fleet rates modal): showModal/close and the
   // close event. `open` is a plain property, mirroring how the harness
-  // already tracks <details> disclosure state.
-  showModal() { this.open = true; }
+  // already tracks <details> disclosure state. showModal mirrors the WHATWG
+  // connectivity rule — a dialog whose tree is not attached to the page
+  // throws InvalidStateError, so a restore that runs before renderDetail
+  // mounts the skeleton fails the console_errors assertions instead of
+  // passing silently behind this stub.
+  showModal() {
+    if (!inDocument(this)) {
+      const err = new Error("showModal: dialog is not connected");
+      err.name = "InvalidStateError";
+      throw err;
+    }
+    this.open = true;
+  }
   close() {
     if (this.open) { this.open = false; this.dispatch("close", {}); }
   }
@@ -454,6 +465,26 @@ function matchSelector(el, selector) {
   const parts = String(selector).trim().split(/\s+/).map(parseCompound);
   if (!parts.length) { return false; }
   return matchDesc(el, parts, parts.length - 1);
+}
+
+// WHATWG connectivity for the dialog subset: showModal() only works on a
+// connected element (InvalidStateError otherwise). The harness models "the
+// document" as the `elements` registry — every static page node lives there
+// and getElementById registers on demand — so a detached createElement tree
+// (a detail skeleton before renderDetail mounts it) is NOT connected, exactly
+// like a real browser. Only called at page runtime, after both registries
+// above/below are initialized.
+function inDocument(node) {
+  let n = node;
+  while (n) {
+    if (n === documentStub.body || n === documentStub.documentElement) {
+      return true;
+    }
+    const id = n.getAttribute ? n.getAttribute("id") : null;
+    if (id && elements[id] === n) { return true; }
+    n = n.parentNode;
+  }
+  return false;
 }
 
 const elements = Object.create(null);
@@ -1220,14 +1251,15 @@ function navRestoreSnapshot() {
   for (let i = 0; i < paneEls.length; i++) {
     panes[paneEls[i].getAttribute("data-pane")] = paneEls[i].hidden;
   }
-  const diags = detail.querySelectorAll("details.diag");
+  const diag = detail.querySelector('[data-ref="diag-dialog"]');
+  const hist = detail.querySelector('[data-ref="hist-dialog"]');
   const modal = elements["rates-modal"];
   return {
     restored: !!worker,
     who: worker ? worker.querySelector(".detail-who").textContent : null,
     panes_hidden: panes,
-    diag_open: diags.length > 0 ? !!diags[0].open : null,
-    hist_open: diags.length > 1 ? !!diags[1].open : null,
+    diag_open: diag ? !!diag.open : null,
+    hist_open: hist ? !!hist.open : null,
     rates_open: modal ? !!modal.open : null,
     session_storage: sessionStorageStub.dump(),
     console_errors: consoleErrors.slice(),
@@ -2472,16 +2504,18 @@ let controlsOut = null;     // metadata-driven typed controls + dialog content
       const out = [];
       for (let i = 0; i < trs.length; i++) {
         const tds = trs[i].querySelectorAll("td");
-        if (tds.length < 8) { continue; }        // the empty-state row
-        const badge = tds[1].querySelector(".req-status");
+        if (tds.length < 10) { continue; }        // the empty-state row
+        const badge = tds[2].querySelector(".req-status");
         out.push({
           tr: trs[i],
           row: {
-            status: badge ? badge.textContent : tds[1].textContent,
+            status: badge ? badge.textContent : tds[2].textContent,
             badgeClass: badge ? badge.getAttribute("class") : null,
-            prompt: tds[2].textContent,
-            prefill: tds[5].textContent,
-            decode: tds[6].textContent,
+            caller: tds[1].textContent,
+            prompt: tds[3].textContent,
+            prefill: tds[6].textContent,
+            decode: tds[7].textContent,
+            hitRate: tds[8].textContent,
           },
         });
       }
@@ -2608,8 +2642,18 @@ let controlsOut = null;     // metadata-driven typed controls + dialog content
   } else if (scenario === "admin-nav-restore" || scenario === "admin-nav-removed"
              || scenario === "admin-nav-replaced" || scenario === "admin-nav-offline") {
     // The page's own first tick already rendered (and restored) during the
-    // initial drain above; read the restored state.
-    navOut = navRestoreSnapshot();
+    // initial drain above; read the restored state. The restore scenario then
+    // switches to the Monitor tab: dialogs persisted while their pane was
+    // hidden (never showModal into a hidden pane — whatwg/html #12287: an
+    // invisible modal leaves the page inert) must open once visible.
+    const initial = navRestoreSnapshot();
+    if (scenario === "admin-nav-restore" && initial.restored) {
+      clickTab("monitor");
+      await drain();
+      navOut = Object.assign(initial, { after_monitor_tab: navRestoreSnapshot() });
+    } else {
+      navOut = initial;             // Overview (corrupted/absent seed): no tabs
+    }
   } else if (scenario === "admin-nav-replaced-live") {
     // Live replacement during polling (no seed): select alpha at its
     // original revision, prove a same-revision tick keeps the selection,
@@ -2653,13 +2697,11 @@ let controlsOut = null;     // metadata-driven typed controls + dialog content
     clickTab("settings");
     await drain();
     steps.after_tab = sessionStorageStub.dump();
-    // Open the disclosures exactly like a user click: the browser fires
-    // "toggle" when <details> opens.
+    // Open the diagnostics dialogs exactly like a user click.
     const detail = elements["detail"];
-    const diags = detail.querySelectorAll("details.diag");
-    for (let i = 0; i < diags.length; i++) {
-      diags[i].open = true;
-      diags[i].dispatch("toggle", {});
+    const diagButtons = detail.querySelectorAll("[data-dialog-open]");
+    for (let i = 0; i < diagButtons.length; i++) {
+      diagButtons[i].dispatch("click", { target: diagButtons[i] });
     }
     // P1.5 layout: fleet rates is a modal dialog — clicking the header
     // button opens it and persists the open state like any disclosure.

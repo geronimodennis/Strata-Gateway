@@ -165,6 +165,55 @@ Use the [backend contract](../phase1-backend-contract.md) for field meanings and
 - Overview rows show approved label, health, model, activity, queue, rates, first-token latency, errors and last probe. Private drill-down retains server selection and shows native phase progress, context, cache, speed charts, requests, expert residency and hardware where available. Count host hardware once. Reuse compatible Strata components through a gateway adapter. Record deviations with evidence.
 - Build public data from an explicit allowlist. Exclude addresses, private names, paths, versions, request IDs, raw errors, client data, prompts, generated text and tools. Seed synthetic secrets in tests. Check HTML, JSON, SSE, errors and browser traffic. Send an initial snapshot then deltas. Keep only the newest pending update per viewer, resynchronize after dropped deltas, reconnect with backoff and remove abandoned subscriptions.
 
+### 4.1 Monitor portlet presentation
+
+The private worker Monitor follows the native Strata layout while keeping the
+gateway's telemetry and isolation rules:
+
+- **Speed** remains one portlet, but Decode and Prefill are independent
+  half-columns. Each column owns its live/average label, value and min/max
+  range, plus its own sparkline. The combined portlet spans two metric-grid
+  tracks on desktop and collapses to one track on narrow screens.
+- **Recent requests** is a horizontally scrollable, sticky-header table with
+  the columns Time, Caller, Status, Prompt, Reused, Output, Prefill t/s,
+  Decode t/s, VRAM hit rate and Duration. Rows are reconciled by stable
+  request identity and patched in place during polling; no row rebuild may
+  reset scroll, focus or the expansion state.
+- The Recent requests header carries icon-labelled **Request diagnostics** and
+  **Sample History** buttons. Each opens its own theme-aware modal dialog with
+  a close button, Escape/backdrop close behavior and live in-place updates.
+  Their navigation state remains independent and may be restored per private
+  dashboard tab.
+- Missing values use the single en dash marker. Hit rate is formatted as a
+  percentage from the allowlisted metric field. Caller identity is not
+  relayed unless a future backend adapter provides a safe logical label:
+  upstream addresses, raw request IDs and client identifiers remain private
+  and are never shown merely to match native presentation.
+- Icons are inline SVGs using current theme colors; no external assets or
+  network requests are introduced. The same DOM safety rules apply as
+  elsewhere in the dashboard: telemetry is written with text setters, modal
+  labels are static, and public monitoring remains sanitized.
+- **Request hover info card:** hovering or focusing a recent-request caller/status
+  chip may show a compact, theme-aware information card with the approved
+  logical caller label, an opaque short display token (never the raw request
+  ID), the normalized HTTP operation/dialect, stream or plain response shape,
+  and bounded tool-count metadata when available. The card is non-invasive,
+  follows the chip on desktop, remains viewport-contained, and becomes a
+  focus/tap popover on touch or keyboard navigation. It must not add a network
+  request or rebuild the table row. Raw LAN addresses, upstream origins,
+  request IDs, credentials, prompts, client headers and untrusted full
+  user-agent strings are excluded; missing or unsafe fields render as `–`.
+- **UI security acceptance:** the hover card, request columns, dialogs and
+  icons must be rendered from allowlisted values with `textContent`-style
+  setters or fixed trusted templates only; no telemetry field may become an
+  HTML attribute, selector, URL or executable script. These controls exist
+  only in the authenticated private dashboard, are absent from sanitized
+  public monitoring, make no privileged API call, and store no request data
+  in browser storage. Regression tests must include hostile caller labels,
+  finish values, tool metadata and user-agent-like strings, and assert that
+  addresses, credentials, raw IDs and markup never appear in rendered HTML
+  or persisted state.
+
 ## 5. Local changes and recovery
 
 Use ConfigWriteLock only for saving. Recheck the source fingerprint while locked, validate the whole candidate, preserve permissions and supported encoding, then replace from the same directory. Cancellation and failed writes leave the original intact. Distinguish saved, activated, pending restart and rejected states. No remote editor or dashboard key management.
