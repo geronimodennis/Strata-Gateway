@@ -729,9 +729,9 @@ DASHBOARD_HTML = """<!doctype html>
   .bar-fill[data-tone="danger"] { background: var(--red); }
   .bar-fill[data-tone="warn"] { background: var(--amber); }
 
-  .req-card { min-width: 0; }
+  .req-card { min-width: 0; padding-top: 0.5rem; }
   .req-head { display: grid; grid-template-columns: minmax(0, 1fr) auto;
-              align-items: center; gap: 0.8rem; min-height: 2.35rem; }
+              align-items: center; gap: 0.8rem; min-height: 2rem; }
   .req-head .card-title { display: flex; align-items: center; gap: 8px;
                           margin-bottom: 0; align-self: center; }
   .req-head .diag-actions { margin-top: 0; align-items: center;
