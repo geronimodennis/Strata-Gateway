@@ -732,6 +732,8 @@ DASHBOARD_HTML = """<!doctype html>
   .req-card { min-width: 0; }
   .req-head { display: flex; align-items: center; justify-content: space-between;
               gap: 0.8rem; flex-wrap: wrap; }
+  .req-head .card-title { display: flex; align-items: center; gap: 8px;
+                          margin-bottom: 0; }
   .req-head .diag-actions { margin-top: 0; align-items: center;
                             align-self: center; }
   .req-scroll { max-height: 23rem; overflow-y: auto; overflow-x: auto;
