@@ -1152,6 +1152,13 @@ function reqStatusMetrics(name) {
     id: "rs-" + i, time: now - 200 + i * 25, finish,
     prompt_tokens: 1000 + i, reused: 0, output_tokens: 100,
     prompt_ms: 1000, decode_ms: 2000, decode_tok_s: 25.5 + i,
+    // One row carries the safe logical caller projection (with a raw ip
+    // beside it to prove the renderer reads client/thread ONLY); the other
+    // rows carry none, so the test pins both the rendered label and the
+    // en-dash fallback — never a raw address or identifier.
+    caller: i === 0
+      ? { client: "OpenCode", thread: "#5c4284", ip: "100.78.86.28" }
+      : undefined,
   }));
   return {
     servers: [{

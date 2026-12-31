@@ -186,9 +186,10 @@ gateway's telemetry and isolation rules:
   dashboard tab.
 - Missing values use the single en dash marker. Hit rate is formatted as a
   percentage from the allowlisted metric field. Caller identity is not
-  relayed unless a future backend adapter provides a safe logical label:
-  upstream addresses, raw request IDs and client identifiers remain private
-  and are never shown merely to match native presentation.
+  relayed raw: the adapter may publish only a validated logical client label,
+  opaque `#thread` token and normalized dialect/shape. Upstream addresses,
+  user agents, raw request IDs and other client identifiers remain private and
+  are never shown merely to match native presentation.
 - Icons are inline SVGs using current theme colors; no external assets or
   network requests are introduced. The same DOM safety rules apply as
   elsewhere in the dashboard: telemetry is written with text setters, modal

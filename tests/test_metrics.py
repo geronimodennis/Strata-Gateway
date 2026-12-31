@@ -9,7 +9,7 @@ import json
 import pytest
 
 from gateway.config import validate_config
-from gateway.metrics import MetricsCollector
+from gateway.metrics import MetricsCollector, _normalize_request
 from gateway.mock_server import MockModel, MockState
 from gateway.proxy import new_session
 from gateway.registry import Registry
@@ -29,6 +29,53 @@ def live(**kw):
     base = {"state": "idle", "generated": 0, "prompt_tokens": 0}
     base.update(kw)
     return {"engine": {"version": "mock-0.1"}, "live": base, "requests": []}
+
+
+def test_request_caller_projection_keeps_logical_label_and_drops_transport_data():
+    row = _normalize_request({
+        "id": "request-secret",
+        "caller": {
+            "client": "OpenCode",
+            "thread": "#5c4284",
+            "dialect": "chat",
+            "shape": "stream",
+            "ip": "100.78.86.28",
+            "ua": "opencode/desktop-secret",
+        },
+    })
+    assert row["caller"] == {
+        "client": "OpenCode",
+        "thread": "#5c4284",
+        "dialect": "chat",
+        "shape": "stream",
+    }
+    assert "100.78.86.28" not in json.dumps(row)
+    assert "opencode/desktop-secret" not in json.dumps(row)
+
+
+def test_request_caller_projection_rejects_hostile_labels():
+    """DESIGN.md UI security acceptance: hostile caller labels — markup,
+    address-shaped values, overlong strings, control characters — never
+    survive the projection, and a partially valid caller keeps only its
+    valid fields."""
+    hostile = [
+        {"client": "<script>alert(1)</script>"},   # markup
+        {"client": "100.78.86.28"},                # address-shaped label
+        {"client": "x" * 65},                      # over the 64-char cap
+        {"client": "evil\nX"},                     # control character
+        {"thread": "#has space"},                  # not an opaque token
+        {"dialect": "chat<script>"},
+        {"shape": "../../etc/passwd"},
+    ]
+    for caller in hostile:
+        row = _normalize_request({"id": "r1", "caller": caller})
+        assert row["caller"] is None, caller
+        assert "<script>" not in json.dumps(row)
+    # A valid client beside an invalid thread keeps only the valid field.
+    row = _normalize_request({"id": "r2", "caller": {
+        "client": "OpenCode", "thread": "#has space"}})
+    assert row["caller"] == {"client": "OpenCode"}
+    assert "has space" not in json.dumps(row)
 
 
 # --- state labels -----------------------------------------------------------

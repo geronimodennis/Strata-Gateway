@@ -441,7 +441,12 @@ async def test_public_overview_strictly_validates_worker_payload(make_config,
                 "engine": {"model": "qwen4-iq3-s", "max_context": 131072,
                            "version": "mock-0.1", "kv": "int8", "gen": 1,
                            "drafting": "leak", "cvec": 0, "spec": 5},
-                "requests": [{"time": 10, "id": "leak", "finish": "leak"},
+                "requests": [{"time": 10, "id": "leak", "finish": "leak",
+                              # The safe caller projection must stay PRIVATE:
+                              # if any of this reached the public entry the
+                              # "leak" assertion below would fire.
+                              "caller": {"client": "leak-client",
+                                         "ip": "10.0.0.leak"}},
                              {"time": float("inf"), "finish": "stop"}],
                 "live": {
                     "state": "idle", "phase": "leak", "queued": 0,

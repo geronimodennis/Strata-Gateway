@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -230,6 +231,37 @@ def _text(value, max_len: int = TEXT_MAX):
     return value[:max_len]
 
 
+_SAFE_CALLER_CLIENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _+\-/]{0,63}$")
+_SAFE_CALLER_THREAD = re.compile(r"^#[A-Za-z0-9_-]{1,64}$")
+_SAFE_CALLER_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+
+
+def _safe_caller(record) -> dict | None:
+    """Return only the logical caller fields safe for the private dashboard.
+
+    The native caller object also contains ``ip``, ``ua`` and other transport
+    data. Those are deliberately never published by the gateway. The short
+    thread token is accepted only in its opaque ``#token`` form.
+    """
+    caller = record.get("caller")
+    if not isinstance(caller, dict):
+        return None
+    client = caller.get("client")
+    thread = caller.get("thread")
+    dialect = caller.get("dialect")
+    shape = caller.get("shape")
+    out = {}
+    if isinstance(client, str) and _SAFE_CALLER_CLIENT.fullmatch(client):
+        out["client"] = client
+    if isinstance(thread, str) and _SAFE_CALLER_THREAD.fullmatch(thread):
+        out["thread"] = thread
+    if isinstance(dialect, str) and _SAFE_CALLER_TOKEN.fullmatch(dialect):
+        out["dialect"] = dialect
+    if isinstance(shape, str) and _SAFE_CALLER_TOKEN.fullmatch(shape):
+        out["shape"] = shape
+    return out or None
+
+
 def _bool(value):
     return value if isinstance(value, bool) else None
 
@@ -383,6 +415,7 @@ def _normalize_request(record) -> dict | None:
         "hit_rate": _num(record.get("hit_rate")),
         "drafts_offered": _int(record.get("drafts_offered")),
         "drafts_accepted": _int(record.get("drafts_accepted")),
+        "caller": _safe_caller(record),
     }
     prompt = out["prompt_tokens"]
     reused = out["reused"] or 0

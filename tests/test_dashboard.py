@@ -986,8 +986,14 @@ def test_recent_requests_layout_and_diagnostic_dialog_controls():
     assert 'data-dialog-open="hist"' in html
     assert 'data-ref="diag-dialog"' in html
     assert 'data-ref="hist-dialog"' in html
-    # Caller identity is deliberately not read from the metrics object.
-    assert 'setText(row.cells[1], DASH)' in html
+    assert 'var caller = r.caller || {}' in html
+    assert 'upstream addresses, user agents and raw request ids' in html
+    # Modal overflow containment: the diag dialogs cap at 85vh, the card
+    # hides overflow and the body is the bounded scrollport, so a long
+    # Sample History scrolls inside the modal instead of past the viewport.
+    assert "max-height: calc(85vh - 4.5rem)" in html
+    assert ".diag-modal .modal-card { overflow: hidden; }" in html
+    assert ".diag-modal .table-wrap { min-height: 0; overflow: auto; }" in html
 
 
 @requires_node
@@ -1016,6 +1022,13 @@ def test_dashboard_request_status_badges_match_native(tmp_path):
     done = by_status["Done"]
     assert done["prefill"] == "1,000"              # native integer precision
     assert done["decode"] == "25.5"                # one decimal
+    # Caller column: only the safe logical projection renders — the row that
+    # carries one shows "client #thread" (the renderer reads client/thread
+    # only, never a raw ip beside them); every other row is the en dash,
+    # never a raw address or identifier.
+    assert done["caller"] == "OpenCode #5c4284"
+    assert sum(1 for row in r["rows"] if row["caller"] == "\u2013") == 7
+    assert "100.78.86.28" not in json.dumps(r["rows"])
     assert r["reused_tr"]                          # the <tr> is never rebuilt
     assert r["after_change"]["status"] == "Error"
     assert (r["after_change"]["badgeClass"]

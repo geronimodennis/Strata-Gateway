@@ -732,6 +732,8 @@ DASHBOARD_HTML = """<!doctype html>
   .req-card { min-width: 0; }
   .req-head { display: flex; align-items: center; justify-content: space-between;
               gap: 0.8rem; flex-wrap: wrap; }
+  .req-head .diag-actions { margin-top: 0; align-items: center;
+                            align-self: center; }
   .req-scroll { max-height: 23rem; overflow-y: auto; overflow-x: auto;
                  border: 1px solid var(--line-soft); border-radius: 6px; }
   .req-table { min-width: 980px; }
@@ -781,8 +783,10 @@ DASHBOARD_HTML = """<!doctype html>
   .diag-button:focus-visible { outline: 2px solid var(--blue);
                                outline-offset: 2px; }
   dialog.diag-modal[open] { width: min(92vw, 760px); max-width: min(92vw, 760px); }
-  .diag-modal .modal-body { padding: 0.8rem 1rem; }
-  .diag-modal .table-wrap { overflow: auto; }
+  .diag-modal .modal-card { overflow: hidden; }
+  .diag-modal .modal-body { padding: 0.8rem 1rem; min-height: 0;
+                            max-height: calc(85vh - 4.5rem); overflow: auto; }
+  .diag-modal .table-wrap { min-height: 0; overflow: auto; }
 
   /* M07 settings */
   .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; }
@@ -3059,11 +3063,13 @@ DASHBOARD_HTML = """<!doctype html>
     var pre = prefillRate(r);
     var dur = durationS(r);
     setText(row.cells[0], clock(r.time));
-    // Caller identity is intentionally not relayed by the gateway metrics
-    // allowlist: upstream addresses, request ids and client identifiers stay
-    // private. Keep the native column so the layout remains comparable.
+    // Only the gateway's safe logical caller projection reaches the browser;
+    // upstream addresses, user agents and raw request ids are never relayed.
+    var caller = r.caller || {};
+    var callerText = caller.client || DASH;
+    if (caller.thread) { callerText += " " + caller.thread; }
     setCls(row.cells[1], "caller");
-    setText(row.cells[1], DASH);
+    setText(row.cells[1], callerText);
     var mapped = r.finish === null || r.finish === undefined
       ? null : FINISH_BADGE[r.finish];
     var cls, text;
