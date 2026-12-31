@@ -730,12 +730,12 @@ DASHBOARD_HTML = """<!doctype html>
   .bar-fill[data-tone="warn"] { background: var(--amber); }
 
   .req-card { min-width: 0; }
-  .req-head { display: flex; align-items: center; justify-content: space-between;
-              gap: 0.8rem; flex-wrap: wrap; }
+  .req-head { display: grid; grid-template-columns: minmax(0, 1fr) auto;
+              align-items: center; gap: 0.8rem; min-height: 2.35rem; }
   .req-head .card-title { display: flex; align-items: center; gap: 8px;
-                          margin-bottom: 0; }
+                          margin-bottom: 0; align-self: center; }
   .req-head .diag-actions { margin-top: 0; align-items: center;
-                            align-self: center; }
+                            align-self: center; justify-self: end; }
   .req-scroll { max-height: 23rem; overflow-y: auto; overflow-x: auto;
                  border: 1px solid var(--line-soft); border-radius: 6px; }
   .req-table { min-width: 980px; }
@@ -780,7 +780,7 @@ DASHBOARD_HTML = """<!doctype html>
                  padding: 0.35rem 0.6rem; border: 1px solid var(--line);
                  border-radius: 6px; background: var(--surface-2);
                  color: var(--blue); font: inherit; font-size: 0.8rem;
-                 cursor: pointer; }
+                 cursor: pointer; min-height: 2rem; box-sizing: border-box; }
   .diag-button:hover { border-color: var(--blue); }
   .diag-button:focus-visible { outline: 2px solid var(--blue);
                                outline-offset: 2px; }
