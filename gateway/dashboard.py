@@ -666,15 +666,21 @@ DASHBOARD_HTML = """<!doctype html>
   .spark--blue { color: var(--blue); }
   .spark--amber { color: var(--amber); }
   .spark--danger { color: var(--red); }
-  /* Speed portlet: Decode left, Prefill right (native Strata layout);
-     min/max belong under their own number. */
-  .speed-row { display: flex; justify-content: space-between; gap: 12px; }
-  .speed-row > div { display: flex; flex-direction: column; gap: 4px;
-                     min-width: 0; }
-  .speed-row > div:last-child { text-align: right; }
-  .speed-row .metric-value { font-size: clamp(20px, 2.2vw, 1.75rem); }
+  /* Speed portlet: Decode and Prefill stay in one card, but each has its own
+     column, value, range and sparkline (native Strata layout). */
+  .speed-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+               gap: 0; }
+  .speed-col { display: flex; flex-direction: column; gap: 4px; min-width: 0;
+               padding-right: 12px; }
+  .speed-col + .speed-col { border-left: 1px solid var(--line);
+                            padding-left: 16px; padding-right: 0; }
+  .speed-col .metric-value { font-size: clamp(20px, 2.2vw, 1.75rem); }
+  .speed-col .metric-sub { min-height: 1em; }
+  .speed-label { color: var(--ink); font-size: 0.78rem; font-weight: 650; }
+  .speed-spark { margin-top: 8px; }
+  .speed-spark .spark { height: 58px; }
   .speed-range { color: var(--muted); font-size: 0.7rem; margin-top: -2px;
-                min-height: 1em; }
+                 min-height: 1em; }
 
   /* L06 context gauge + requests */
   .ctx-row { display: grid; grid-template-columns: minmax(230px, 28%) minmax(0, 1fr);
@@ -2256,34 +2262,24 @@ DASHBOARD_HTML = """<!doctype html>
   }
 
   // Native Strata's Speed portlet: Decode on the left, Prefill on the
-  // right, both prominent with adjacent units, sub-lines distinguishing
-  // live readings from run averages, min/max under each number, and the
-  // historical sparkline beneath (decode + prefill traces in one chart).
-  function speedCardShell() {
-    function col(which, label) {
-      return "<div>"
-        + '<div class="metric-value"><span class="metric-num" data-speed="'
-        + which + '"></span><small>t/s</small></div>'
-        + '<div class="metric-sub" data-speed-sub="' + which + '">' + label
-        + '</div><div class="metric-sub speed-range" data-speed-range="'
-        + which + '"></div></div>';
-    }
-    function trace(key) {
-      return '<g data-spark="' + key + '"'
-        + (key === "prefill" ? ' data-tone="prefill"' : "") + ">"
-        + '<path class="area" fill="currentColor" opacity=".12" d=""/>'
-        + '<path class="line" fill="none" stroke="currentColor"'
-        + ' stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"'
-        + ' vector-effect="non-scaling-stroke" d=""/></g>';
-    }
-    return '<div class="card metric-card" data-metric="speed">'
-      + '<div class="metric-label">' + icon("gauge") + "<span>Speed</span></div>"
-      + '<div class="speed-row">' + col("decode", "Decode")
-      + col("prefill", "Prefill") + "</div>"
-      + '<div class="spark-wrap"><svg class="spark spark--mint"'
-      + ' viewBox="0 0 100 32" preserveAspectRatio="none">'
-      + trace("tok_s") + trace("prefill") + "</svg></div></div>";
-  }
+   // right, each with its own value, min/max and historical sparkline.
+   function speedCardShell() {
+     function col(which, label) {
+       var key = which === "decode" ? "tok_s" : "prefill";
+       return '<div class="speed-col">'
+         + '<div class="speed-label" data-speed-sub="' + which + '">' + label
+         + '</div><div class="metric-value"><span class="metric-num" data-speed="'
+         + which + '"></span><small>t/s</small></div>'
+         + '<div class="metric-sub speed-range" data-speed-range="' + which
+         + '"></div><div class="speed-spark">'
+         + sparkSvgHtml(key, "spark--mint") + '</div></div>';
+     }
+     return '<div class="card metric-card" data-metric="speed">'
+       + '<div class="metric-label">' + icon("gauge") + "<span>Speed</span></div>"
+       + '<div class="speed-row">' + col("decode", "Decode")
+       + col("prefill", "Prefill") + "</div>"
+       + '</div>';
+   }
 
   function metricsShell() {
     return modelCardShell()

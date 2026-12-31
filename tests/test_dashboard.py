@@ -959,6 +959,19 @@ def test_dashboard_speed_parity_native_measurements_win(tmp_path):
     assert out["console_errors"] == []            # nothing threw
 
 
+def test_speed_portlet_separates_decode_and_prefill_within_one_card():
+    """Decode and Prefill remain one Speed portlet, but each owns its column,
+    range line and sparkline so one chart cannot visually mask the other."""
+    from gateway.dashboard import DASHBOARD_HTML
+
+    html = DASHBOARD_HTML
+    assert '.speed-col + .speed-col' in html
+    assert '<div class="speed-col">' in html
+    assert 'col("decode", "Decode")' in html
+    assert 'col("prefill", "Prefill")' in html
+    assert 'sparkSvgHtml(key, "spark--mint")' in html
+
+
 @requires_node
 def test_dashboard_request_status_badges_match_native(tmp_path):
     """P1.5 status parity (owner directive): Recent requests shows native
