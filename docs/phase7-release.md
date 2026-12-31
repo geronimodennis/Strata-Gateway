@@ -1,5 +1,31 @@
 # Phase 7 release report — Strata Gateway
 
+## 0.2.14 — 31 December 2026
+
+This release updates the private Monitor dashboard and strengthens streaming
+observability:
+
+- Expands the Speed portlet to a double-width card with separate Decode and
+  Prefill values, ranges and sparklines.
+- Updates Recent requests with the native-style columns, safe logical caller
+  labels, VRAM hit rate, icons and vertically aligned header controls.
+- Adds modal Request diagnostics and Sample History views with bounded
+  scrolling, mount-safe restoration and theme-aware controls.
+- Keeps caller data allowlisted: logical client/thread/dialect/shape may appear
+  privately; IP addresses, user agents and raw request IDs never do.
+- Adds direct-vs-gateway stream timing capture and regression coverage. The
+  measurements found no gateway-induced Strix streaming overhead; worker queue
+  and prefill time remain the cause of observed pauses.
+
+Validation:
+
+- Full strict suite: **591 passed, 0 failed, 0 skipped**
+- `-W error::DeprecationWarning`
+- Dashboard suite: **83 passed**
+- Clean sdist/wheel build, strict Twine check and `tools/check_release.py`
+  metadata validation passed
+- `git diff --check`
+
 ## 0.2.13 — release preparation
 
 Prepared but **not released or published**. This candidate updates the context
