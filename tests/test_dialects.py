@@ -501,6 +501,40 @@ async def test_messages_streaming_event_order_and_terminal(make_config):
         await h.close()
 
 
+async def test_messages_streaming_pause_is_mirrored(make_config):
+    """A thinking pause between Messages events (``chunk_latency_s``) is
+    mirrored: the named-event order is preserved, the dialect's own terminal
+    ``message_stop`` arrives, and no interruption comment is injected. The
+    Messages dialect terminates differently from chat (no ``data: [DONE]``),
+    so the stall/resume regression is verified per dialect.
+    """
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           chunk_latency_s=0.25))
+    try:
+        body = {"model": pid("alpha", "qwen4-iq3-s"),
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True}
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/messages", headers=AUTH,
+                              json=body) as resp:
+                assert resp.status == 200
+                text = await resp.text()
+        names = []
+        for block in text.split("\n\n"):
+            for line in block.splitlines():
+                if line.startswith("event: "):
+                    names.append(line[len("event: "):].strip())
+        assert names == ["message_start", "content_block_start",
+                         "content_block_delta", "content_block_stop",
+                         "message_delta", "message_stop"]
+        assert "gateway: stream interrupted" not in text
+        assert "[DONE]" not in text                  # the native sends none
+    finally:
+        await h.close()
+
+
 async def test_v1_v1_aliases_route_like_the_canonical_routes(make_config):
     h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}])
     try:

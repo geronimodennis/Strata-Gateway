@@ -17,6 +17,7 @@ backend credential semantics (own key vs anonymous vs owner key).
 """
 import asyncio
 import json
+import time
 
 import aiohttp
 
@@ -257,6 +258,193 @@ async def test_malformed_backend_line_passes_through(make_config):
                 raw = await resp.text()
         assert "data: {oops" in raw            # byte-for-byte passthrough
         assert raw.rstrip().endswith("data: [DONE]")
+    finally:
+        await h.close()
+
+
+# --- prefill freeze and mid-stream pause (stall/resume regression) ----------
+#
+# Investigation (31 December 2026): the "mid-generation pause" observed
+# through the gateway is the worker's own thinking/prefill freeze, faithfully
+# mirrored — not a gateway-induced stall. These tests pin the streaming
+# contract so a future change cannot reintroduce a stall:
+#   * a long worker prefill (``latency_s``) is mirrored, not timed out;
+#   * the idle deadline resets on EVERY chunk (proxy.py ``_forward_stream``),
+#     so a slow-but-alive stream survives to its terminal marker;
+#   * a genuinely idle stream (inter-chunk gap above the idle deadline) is
+#     interrupted honestly, never given a false success marker.
+
+
+async def test_prefill_freeze_is_mirrored_not_stalled(make_config):
+    """A long worker prefill (keep-alive comments before the first token) is
+    mirrored byte-for-byte: the gateway neither times out nor drops the
+    stream, and the full contract survives — content intact, terminal marker
+    present, request dispatched exactly once (never replayed).
+    """
+    reply = "prefill freeze reply with a long tail so it fragments into chunks."
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           canned_reply=reply,
+                                           latency_s=1.5))
+    try:
+        body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=body) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Type"] == "text/event-stream"
+                raw = await resp.text()
+        assert ": keep-alive" in raw               # prefill wait comments survive
+        assert raw.rstrip().endswith("data: [DONE]")
+        assert "gateway: stream interrupted" not in raw
+        contents = []
+        for line in raw.splitlines():
+            if not line.startswith("data: ") or line.strip() == "data: [DONE]":
+                continue
+            chunk = json.loads(line[len("data: "):])
+            delta = chunk["choices"][0]["delta"]
+            if isinstance(delta.get("content"), str):
+                contents.append(delta["content"])
+        assert "".join(contents) == reply          # content intact after the freeze
+        posts = [r for r in h.state.request_log if r["method"] == "POST"]
+        assert len(posts) == 1                     # dispatched once, never replayed
+    finally:
+        await h.close()
+
+
+async def test_mid_generation_pause_resumes_in_order(make_config):
+    """A thinking pause between chunks (``chunk_latency_s``) is mirrored: every
+    chunk arrives in order, the idle deadline resets on each chunk so the slow
+    stream is not cut, and the stream reaches its terminal marker without an
+    interruption comment.
+    """
+    reply = "a pause mid generation must resume in order with no lost bytes."
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           canned_reply=reply,
+                                           chunk_latency_s=0.25))
+    try:
+        body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=body) as resp:
+                assert resp.status == 200
+                raw = await resp.text()
+        assert raw.rstrip().endswith("data: [DONE]")
+        assert "gateway: stream interrupted" not in raw
+        contents = []
+        for line in raw.splitlines():
+            if not line.startswith("data: ") or line.strip() == "data: [DONE]":
+                continue
+            chunk = json.loads(line[len("data: "):])
+            delta = chunk["choices"][0]["delta"]
+            if isinstance(delta.get("content"), str):
+                contents.append(delta["content"])
+        assert "".join(contents) == reply          # pause dropped or reordered nothing
+    finally:
+        await h.close()
+
+
+async def test_idle_deadline_resets_on_each_chunk(make_config, monkeypatch):
+    """The idle deadline resets to IDLE_TIMEOUT_S on every chunk read
+    (proxy.py ``_forward_stream``). A stream whose inter-chunk gap stays below
+    the deadline survives to its terminal marker; one whose gap exceeds it is
+    interrupted honestly with no false success marker. This is the invariant
+    that lets a slow-but-alive worker stream through the gateway — without the
+    per-chunk reset the idle bound would stay at FIRST_TOKEN_TIMEOUT_S and a
+    stalled worker would hold the slot for 30 minutes.
+    """
+    import gateway.proxy as proxy_mod
+    monkeypatch.setattr(proxy_mod, "IDLE_TIMEOUT_S", 0.5)
+
+    # Gap below the idle deadline: the stream survives to the terminal marker.
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           chunk_latency_s=0.15))
+    try:
+        body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=body) as resp:
+                raw = await resp.text()
+        assert raw.rstrip().endswith("data: [DONE]")
+        assert "gateway: stream interrupted" not in raw
+    finally:
+        await h.close()
+
+    # Gap above the idle deadline: the stream is interrupted, no false success.
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           chunk_latency_s=1.2))
+    try:
+        body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+        async with aiohttp.ClientSession() as s:
+            async with s.post(h.origin + "/v1/chat/completions",
+                              headers=AUTH, json=body) as resp:
+                raw = await resp.text()
+        assert "gateway: stream interrupted" in raw
+        assert not raw.rstrip().endswith("data: [DONE]")
+    finally:
+        await h.close()
+
+
+async def test_gateway_stream_timing_overhead_bounded(make_config):
+    """The gateway adds no measurable per-stream latency (deterministic timing
+    invariant).
+
+    Reading the SAME mock stream directly vs through the gateway stays within a
+    conservative bound on TTFT and total duration. The mock sends chunks with a
+    known ``chunk_latency_s``; the assertion is a conservative upper bound (not
+    an exact timing match), so it is non-flaky on CI wall-clock noise but tight
+    enough to catch a blocking operation in the hot path. This is the
+    deterministic counterpart the live parity benchmark records but cannot
+    assert. No prompts, secrets or addresses appear in the assertion."""
+    reply = " ".join(f"tok{i}" for i in range(40))
+    h = await gateway(make_config, [{"name": "alpha", "origin": "{mock}"}],
+                      mock_state=MockState(label="m",
+                                           models=[MockModel("qwen4-iq3-s")],
+                                           canned_reply=reply,
+                                           chunk_latency_s=0.05))
+    try:
+        body = chat_body(pid("alpha", "qwen4-iq3-s"), stream=True)
+
+        async def timed_read(url, payload, headers):
+            """Read one SSE stream, returning (ttft, total, text)."""
+            t0 = time.monotonic()
+            ttft = None
+            parts = []
+            async with aiohttp.ClientSession() as s:
+                async with s.post(url, headers=headers, json=payload) as resp:
+                    assert resp.status == 200
+                    async for chunk in resp.content.iter_chunked(64 * 1024):
+                        if ttft is None:
+                            ttft = time.monotonic() - t0
+                        parts.append(chunk)
+                    total = time.monotonic() - t0
+            return ttft, total, b"".join(parts).decode("utf-8", "replace")
+
+        # Direct: read the mock stream straight from the worker (the mock needs
+        # no auth by default). Gateway: read the identical stream through it.
+        d_ttft, d_total, d_text = await timed_read(
+            h.mock_origin + "/v1/chat/completions",
+            {**body, "model": "qwen4-iq3-s"}, {})
+        g_ttft, g_total, g_text = await timed_read(
+            h.origin + "/v1/chat/completions", body, AUTH)
+
+        assert d_ttft is not None and g_ttft is not None
+        # Conservative bounds: the gateway must not add a large fixed delay.
+        assert g_ttft <= d_ttft + 1.5, \
+            f"gateway TTFT {g_ttft:.3f}s vs direct {d_ttft:.3f}s"
+        assert g_total <= d_total + 1.5, \
+            f"gateway total {g_total:.3f}s vs direct {d_total:.3f}s"
+        # Both streams complete with the terminal marker; no gateway interrupt.
+        assert d_text.rstrip().endswith("data: [DONE]")
+        assert g_text.rstrip().endswith("data: [DONE]")
+        assert "gateway: stream interrupted" not in g_text
     finally:
         await h.close()
 

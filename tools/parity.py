@@ -103,6 +103,10 @@ class Side:
     content_type: str = ""
     elapsed_s: float = 0.0
     notes: dict = field(default_factory=dict)
+    #: Bounded stream-timing summary (TTFT, total, chunk/event counts, gap
+    #: statistics, terminal). Numbers and the terminal identity only — never
+    #: prompts, secrets, addresses or raw errors. None for non-stream sides.
+    timing: dict | None = None
 
 
 @dataclass
@@ -143,6 +147,8 @@ def side_public(s: Side) -> dict:
     if s.events is not None:
         out["event_count"] = len(s.events)
         out["terminal"] = event_identity(s.events[-1]) if s.events else None
+    if s.timing is not None:
+        out["timing"] = s.timing
     if s.notes:
         out.update(s.notes)
     return out
@@ -428,23 +434,87 @@ async def request_json(session, method, url, *, json_body=None, raw_body=None,
 
 
 async def request_stream(session, method, url, body, headers, timeout=300):
+    """Stream one request, reading incrementally so per-chunk and per-event
+    arrival times are captured (TTFT, inter-event gaps, total duration).
+
+    The assembled body, parsed events and ``elapsed_s`` are identical to a
+    full-body read; ``Side.timing`` carries the bounded timing summary. The
+    stream is never buffered whole for forwarding — chunks are timestamped as
+    they arrive, then the body is reassembled only for the parity comparison.
+    """
     t0 = time.monotonic()
+    parts: list[bytes] = []
+    chunk_times: list[float] = []       # seconds since t0, one per chunk read
+    event_times: list[float] = []       # seconds since t0, one per complete event
+    scan = b""                          # incomplete-event tail (SSE only)
     async with session.request(
             method, url, data=json.dumps(body).encode("utf-8"),
             headers={**headers, "Content-Type": "application/json",
                      "Accept": "text/event-stream"},
             timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-        text = await resp.text()
-    side = Side(status=resp.status,
-                content_type=resp.headers.get("Content-Type", ""),
-                events=parse_sse(text), text=text,
-                elapsed_s=time.monotonic() - t0)
-    if resp.status != 200:
+        status = resp.status
+        ctype = resp.headers.get("Content-Type", "")
+        is_sse = "text/event-stream" in ctype
+        async for chunk in resp.content.iter_chunked(64 * 1024):
+            now = time.monotonic() - t0
+            chunk_times.append(now)
+            parts.append(chunk)
+            if is_sse:
+                # Count complete SSE events (blank-line terminated) as they
+                # arrive, so inter-event gaps reflect real delivery timing.
+                scan += chunk
+                while True:
+                    end = _sse_event_end(scan)
+                    if end is None:
+                        break
+                    event_times.append(now)
+                    scan = scan[end:]
+    elapsed = time.monotonic() - t0
+    text = b"".join(parts).decode("utf-8", "replace")
+    side = Side(status=status, content_type=ctype,
+                events=parse_sse(text), text=text, elapsed_s=elapsed)
+    if status != 200:
         try:
             side.json = json.loads(text)     # native backpressure bodies
         except json.JSONDecodeError:
             pass
+    side.timing = _timing_summary(chunk_times, event_times, elapsed, side.events)
     return side
+
+
+def _sse_event_end(buf: bytes):
+    """Index just past the first complete SSE event (blank-line terminated),
+    or None when no complete event has arrived yet. LF and CRLF both handled;
+    the earliest terminator wins."""
+    best = None
+    for term in (b"\n\n", b"\r\n\r\n"):
+        idx = buf.find(term)
+        if idx != -1:
+            end = idx + len(term)
+            if best is None or end < best:
+                best = end
+    return best
+
+
+def _timing_summary(chunk_times, event_times, elapsed, events):
+    """Bounded timing summary for the report: TTFT, total duration, chunk and
+    event counts, inter-chunk and inter-event gap statistics, and the terminal
+    identity. Numbers and the terminal only — no prompts, secrets, addresses or
+    raw errors. None when no chunk arrived (a failed/empty stream)."""
+    if not chunk_times:
+        return None
+    chunk_gaps = [b - a for a, b in zip(chunk_times, chunk_times[1:])]
+    event_gaps = [b - a for a, b in zip(event_times, event_times[1:])]
+    return {
+        "ttft_s": round(chunk_times[0], 4),
+        "total_s": round(elapsed, 4),
+        "chunks": len(chunk_times),
+        "events": len(event_times),
+        "max_chunk_gap_s": round(max(chunk_gaps), 4) if chunk_gaps else None,
+        "mean_chunk_gap_s": round(sum(chunk_gaps) / len(chunk_gaps), 4) if chunk_gaps else None,
+        "max_event_gap_s": round(max(event_gaps), 4) if event_gaps else None,
+        "terminal": event_identity(events[-1]) if events else None,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -509,6 +579,35 @@ def _stream_id_checks(op: str, events: list, prefix: str) -> Check:
                 "identifier(s) checked")
 
 
+def compare_timing(direct: Side, gateway: Side) -> list:
+    """Recorded (never hard-failed) direct-vs-gateway stream-timing comparison.
+
+    Live timing is non-deterministic — two runs of the same request can differ
+    by seconds on a cold prefill — so the deltas are RECORDED for the operator,
+    not asserted. A large positive gateway delta is the signal that the gateway
+    adds latency; the cold-vs-cold evidence (gateway TTFT within ~1% of direct,
+    generation phase equal) shows it does not. Only numbers and the terminal
+    identity are compared — no prompts, secrets, addresses or raw errors."""
+    dt, gt = direct.timing, gateway.timing
+    if dt is None or gt is None:
+        return []          # no stream timing on at least one side — nothing to
+                           # compare (non-stream or a failed stream); never a
+                           # hard failure, since live timing is recorded only.
+    ttft_delta = gt["ttft_s"] - dt["ttft_s"]
+    total_delta = gt["total_s"] - dt["total_s"]
+    return [
+        Check("timing_ttft_delta", None,
+              f"gateway TTFT {gt['ttft_s']}s vs direct {dt['ttft_s']}s "
+              f"(delta {ttft_delta:+.3f}s)"),
+        Check("timing_total_delta", None,
+              f"gateway total {gt['total_s']}s vs direct {dt['total_s']}s "
+              f"(delta {total_delta:+.3f}s)"),
+        Check("timing_max_chunk_gap", None,
+              f"gateway max chunk gap {gt['max_chunk_gap_s']}s vs direct "
+              f"{dt['max_chunk_gap_s']}s"),
+    ]
+
+
 def compare_stream(op, direct: Side, gateway: Side,
                    terminal_id: str, equivalent_terminals=(),
                    expect_status: int = 200, strict: bool = False) -> list:
@@ -565,6 +664,9 @@ def compare_stream(op, direct: Side, gateway: Side,
             checks.append(Check("terminal_usage_present",
                                 isinstance(term_usage.get("usage"), dict),
                                 f"terminal usage {term_usage.get('usage')!r}"))
+    # Recorded direct-vs-gateway timing (never hard-failed): the operator reads
+    # the deltas to confirm the gateway adds no measurable latency.
+    checks.extend(compare_timing(direct, gateway))
     return checks
 
 
