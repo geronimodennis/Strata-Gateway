@@ -1235,9 +1235,14 @@ production `gateway.json`/`gateway.state.json`/secrets untouched.
 
 ## Release verification
 
-**31 December 2026 — v0.2.14 release in progress.** Release commit and tag
-will be recorded here after GitHub Actions completes the Ubuntu, macOS and
-Windows tests, Trusted Publishing, and PyPI verification.
+**31 December 2026 — v0.2.14 released and verified.** Commit
+`c0130daf724d6f808a09f240adabee2a799ed590`, tag
+[`v0.2.14`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.14),
+and [GitHub Actions run 52945296199](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52945296199).
+The Ubuntu, macOS and Windows suites passed; the build, Trusted Publishing and
+PyPI metadata, distribution-hash and clean-install verification all passed.
+The published package is
+[strata-gateway 0.2.14](https://pypi.org/project/strata-gateway/0.2.14/).
 
 **29 December 2026 — v0.2.13 released and verified.** Commit
 `5849a1695f50f04d2f5c8f92c8586c9d58f738dd`, tag

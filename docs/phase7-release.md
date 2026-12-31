@@ -26,6 +26,15 @@ Validation:
   metadata validation passed
 - `git diff --check`
 
+Release verification:
+
+- Commit: `c0130daf724d6f808a09f240adabee2a799ed590`
+- Tag: [`v0.2.14`](https://github.com/geronimodennis/Strata-Gateway/releases/tag/v0.2.14)
+- GitHub Actions: [run 52945296199](https://github.com/geronimodennis/Strata-Gateway/actions/runs/52945296199)
+- PyPI: [strata-gateway 0.2.14](https://pypi.org/project/strata-gateway/0.2.14/)
+- Ubuntu, macOS and Windows tests, build, Trusted Publishing and PyPI
+  metadata/hash/clean-install verification: passed
+
 ## 0.2.13 — release preparation
 
 Prepared but **not released or published**. This candidate updates the context
