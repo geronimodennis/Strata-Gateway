@@ -1585,17 +1585,26 @@ class _SSEErrorSanitizer:
 
         Returns ``(event_bytes_including_the_terminator, remainder)`` or
         ``(None, None)`` when no blank line has arrived yet. LF and CRLF
-        endings are both handled."""
-        start = 0
-        pos = 0
-        while True:
-            nl = buf.find(b"\n", pos)
-            if nl == -1:
-                return None, None
-            if not buf[start:nl].rstrip(b"\r"):
-                return buf[:nl + 1], buf[nl + 1:]
-            start = nl + 1
-            pos = start
+        endings are both handled. Direct terminator lookup avoids rescanning
+        every preceding line when a read contains many small SSE events."""
+        lf = buf.find(b"\n\n")
+        crlf = buf.find(b"\n\r\n")
+        if lf < 0:
+            end = crlf
+            width = 3
+        elif crlf < 0:
+            end = lf
+            width = 2
+        elif crlf < lf:
+            end = crlf
+            width = 3
+        else:
+            end = lf
+            width = 2
+        if end < 0:
+            return None, None
+        end += width
+        return buf[:end], buf[end:]
 
     def _sanitize_event(self, event: bytes) -> bytes:
         if self._sanitizer is None or not _event_is_error(event):
